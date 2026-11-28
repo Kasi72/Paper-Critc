@@ -148,22 +148,55 @@ service cloud.firestore {
              d.checksum is string && d.checksum.size() <= 128;
     }
 
+    function isValidManuscriptUploadCreate(userId, uploadId) {
+      let d = request.resource.data;
+      return d.keys().hasOnly([
+        'userId', 'uploadId', 'manuscriptText', 'replicationCodeText',
+        'pdfVisionManifestJson', 'declaredManuscriptSha256', 'declaredReplicationCodeSha256',
+        'declaredPdfVisionDigestSha256', 'title', 'authors', 'publicationYear',
+        'venueOrCitation', 'createdAt', 'retentionDeleteAfter'
+      ]) &&
+      d.keys().hasAll([
+        'userId', 'uploadId', 'manuscriptText', 'declaredManuscriptSha256', 'createdAt'
+      ]) &&
+      d.userId == userId &&
+      d.uploadId == uploadId &&
+      d.manuscriptText is string && d.manuscriptText.size() >= 20 && d.manuscriptText.size() <= 250000 &&
+      d.declaredManuscriptSha256 is string && d.declaredManuscriptSha256.matches('^[0-9a-fA-F]{64}$') &&
+      (!('replicationCodeText' in d) || (d.replicationCodeText is string && d.replicationCodeText.size() <= 100000)) &&
+      (!('pdfVisionManifestJson' in d) || (d.pdfVisionManifestJson is string && d.pdfVisionManifestJson.size() <= 40000)) &&
+      (!('declaredReplicationCodeSha256' in d) || (d.declaredReplicationCodeSha256 is string && (d.declaredReplicationCodeSha256 == '' || d.declaredReplicationCodeSha256.matches('^[0-9a-fA-F]{64}$')))) &&
+      (!('declaredPdfVisionDigestSha256' in d) || (d.declaredPdfVisionDigestSha256 is string && (d.declaredPdfVisionDigestSha256 == '' || d.declaredPdfVisionDigestSha256.matches('^[0-9a-fA-F]{64}$')))) &&
+      (!('title' in d) || (d.title is string && d.title.size() <= 500)) &&
+      (!('authors' in d) || (d.authors is string && d.authors.size() <= 500)) &&
+      (!('publicationYear' in d) || (d.publicationYear is string && d.publicationYear.size() <= 32)) &&
+      (!('venueOrCitation' in d) || (d.venueOrCitation is string && d.venueOrCitation.size() <= 500)) &&
+      d.createdAt is timestamp && d.createdAt <= request.time &&
+      (!('retentionDeleteAfter' in d) || (d.retentionDeleteAfter is timestamp && d.retentionDeleteAfter > d.createdAt));
+    }
+
     function isValidAnalysisJobCreate(userId, jobId) {
       let d = request.resource.data;
       return d.keys().hasOnly([
-        'userId', 'jobId', 'status', 'manuscriptSha256', 'consentDigestAtApproval',
+        'userId', 'jobId', 'status', 'manuscriptSha256', 'manuscriptUploadPath',
+        'replicationCodeSha256', 'pdfVisionDigestSha256', 'consentDigestAtApproval',
         'reviewMode', 'nonce', 'attemptCount', 'createdAt', 'consentApprovedAt',
-        'expiresAt', 'retentionDeleteAfter'
+        'expiresAt', 'retentionDeleteAfter', 'revalidationOfReviewId'
       ]) &&
       d.keys().hasAll([
-        'userId', 'jobId', 'status', 'manuscriptSha256', 'consentDigestAtApproval',
-        'reviewMode', 'nonce', 'attemptCount', 'createdAt', 'consentApprovedAt',
-        'expiresAt'
+        'userId', 'jobId', 'status', 'manuscriptSha256', 'manuscriptUploadPath',
+        'consentDigestAtApproval', 'reviewMode', 'nonce', 'attemptCount',
+        'createdAt', 'consentApprovedAt', 'expiresAt'
       ]) &&
       d.userId == userId &&
       d.jobId == jobId &&
       d.status == 'PENDING' &&
       d.manuscriptSha256 is string && d.manuscriptSha256.matches('^[0-9a-fA-F]{64}$') &&
+      d.manuscriptUploadPath is string &&
+      d.manuscriptUploadPath.matches('^users/' + userId + '/manuscript_uploads/[a-zA-Z0-9_\\-]{1,128}$') &&
+      (!('replicationCodeSha256' in d) || (d.replicationCodeSha256 is string && (d.replicationCodeSha256 == '' || d.replicationCodeSha256.matches('^[0-9a-fA-F]{64}$')))) &&
+      (!('pdfVisionDigestSha256' in d) || (d.pdfVisionDigestSha256 is string && (d.pdfVisionDigestSha256 == '' || d.pdfVisionDigestSha256.matches('^[0-9a-fA-F]{64}$')))) &&
+      (!('revalidationOfReviewId' in d) || isValidId(d.revalidationOfReviewId)) &&
       d.consentDigestAtApproval is string && d.consentDigestAtApproval.matches('^[0-9a-fA-F]{64}$') &&
       d.reviewMode in ['POST_PUBLICATION_APPRAISAL', 'JOURNAL_REFEREE', 'CLINICAL_EVIDENCE_APPRAISAL'] &&
       d.nonce is string && d.nonce.matches('^[a-zA-Z0-9_\\-]{16,128}$') &&
@@ -200,6 +233,14 @@ service cloud.firestore {
         allow update: if false;
         allow delete: if isOwner(userId) && isValidId(reviewId) && isValidId(chunkId) && resource.data.userId == request.auth.uid;
       }
+    }
+
+    match /users/{userId}/manuscript_uploads/{uploadId} {
+      allow get: if isOwner(userId) && isValidId(uploadId) && resource.data.userId == request.auth.uid;
+      allow list: if isOwner(userId);
+      allow create: if isOwner(userId) && isValidId(uploadId) && isValidManuscriptUploadCreate(userId, uploadId);
+      allow update: if false;
+      allow delete: if isOwner(userId) && isValidId(uploadId) && resource.data.userId == request.auth.uid;
     }
 
     match /users/{userId}/analysis_jobs/{jobId} {

@@ -119,6 +119,13 @@ class MainActivity : ComponentActivity() {
 
   override fun onCreate(savedInstanceState: Bundle?) {
     super.onCreate(savedInstanceState)
+    com.example.data.ai.referee.AttestationKeyRegistryLoader.ensureProductionInitialized(
+      context = applicationContext,
+      buildConfigPublicKeySpkiB64 = BuildConfig.ATTESTATION_PUBLIC_KEY_SPKI_B64,
+      buildConfigKeyId = BuildConfig.ATTESTATION_KEY_ID,
+      buildConfigIssuer = BuildConfig.ATTESTATION_ISSUER,
+      buildConfigRevokedKeyIds = BuildConfig.ATTESTATION_REVOKED_KEY_IDS
+    )
     configureAppCheck(this, intent)
     enableEdgeToEdge()
     captureIncomingPaperIntent(intent)

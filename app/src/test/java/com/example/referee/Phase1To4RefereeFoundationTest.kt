@@ -12,7 +12,9 @@ import com.example.data.model.EvidenceAnchor
 import com.example.data.model.FindingStatus
 import com.example.data.model.ReviewFinding
 import com.example.data.model.ReviewFindingCodec
+import com.example.data.ai.referee.PdfVisionPageRecord
 import com.example.util.DocumentCoverageReport
+import com.example.util.PdfVisionManifestResult
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
 import org.junit.Assert.assertNotEquals
@@ -144,12 +146,23 @@ class Phase1To4RefereeFoundationTest {
     )
 
     val validVisionSha256 = "a".repeat(64)
+    val validManifest = PdfVisionManifestResult(
+      visionEnabled = true,
+      bitmapCount = 2,
+      selectedPageIndices = listOf(1, 2),
+      pageRecords = listOf(
+        PdfVisionPageRecord(pageNumber = 1, width = 800, height = 1000, config = "ARGB_8888", sha256Hex = "1".repeat(64)),
+        PdfVisionPageRecord(pageNumber = 2, width = 800, height = 1000, config = "ARGB_8888", sha256Hex = "2".repeat(64))
+      ),
+      sha256Hex = validVisionSha256
+    )
     val readyWithSuppNote = DocumentReadinessEvaluator.assess(
       manuscriptText = completePaper,
       coverageReport = completeCov,
       attachedBitmapCount = 2,
       pdfVisionDigestSha256 = validVisionSha256,
       recomputedVisionDigestSha256 = validVisionSha256,
+      recomputedVisionManifest = validManifest,
       supplementAttachedText = "Supplementary Appendix Table S1: Sensitivity model HR 0.51."
     )
     assertEquals(DocumentReadiness.READY, readyWithSuppNote.readiness)
@@ -163,18 +176,19 @@ class Phase1To4RefereeFoundationTest {
     assertTrue(readyWithSuppNote.visionPagesBound)
     assertTrue(readyWithSuppNote.visionDigestVerified)
 
-    // Omitting recomputedVisionDigestSha256 when bitmaps are attached MUST fail closed
-    val blankRecomputed = DocumentReadinessEvaluator.assess(
+    // Omitting recomputedVisionManifest when bitmaps are attached MUST fail closed even if bare strings match
+    val bareStringBypass = DocumentReadinessEvaluator.assess(
       manuscriptText = completePaper,
       coverageReport = completeCov,
       attachedBitmapCount = 2,
       pdfVisionDigestSha256 = validVisionSha256,
-      recomputedVisionDigestSha256 = "",
+      recomputedVisionDigestSha256 = validVisionSha256,
+      recomputedVisionManifest = null,
       supplementAttachedText = "Supplementary Appendix Table S1: Sensitivity model HR 0.51."
     )
-    assertEquals(DocumentReadiness.INCOMPLETE, blankRecomputed.readiness)
-    assertFalse(blankRecomputed.visionDigestVerified)
-    assertFalse(blankRecomputed.visionPagesBound)
+    assertEquals(DocumentReadiness.INCOMPLETE, bareStringBypass.readiness)
+    assertFalse(bareStringBypass.visionDigestVerified)
+    assertFalse(bareStringBypass.visionPagesBound)
 
     val missingSupp = DocumentReadinessEvaluator.assess(
       manuscriptText = completePaper,
@@ -182,6 +196,7 @@ class Phase1To4RefereeFoundationTest {
       attachedBitmapCount = 2,
       pdfVisionDigestSha256 = validVisionSha256,
       recomputedVisionDigestSha256 = validVisionSha256,
+      recomputedVisionManifest = validManifest,
       supplementAttachedText = ""
     )
     assertEquals(DocumentReadiness.READY_WITH_LIMITATIONS, missingSupp.readiness)

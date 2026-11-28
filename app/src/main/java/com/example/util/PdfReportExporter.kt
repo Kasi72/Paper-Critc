@@ -19,6 +19,7 @@ import com.example.data.ai.epistemic.FlawSeverityTier
 import com.example.data.ai.epistemic.ReportingStatus
 import com.example.data.ai.referee.AbstentionResult
 import com.example.data.ai.referee.AnalysisManifest
+import com.example.data.ai.referee.AttestationVerificationState
 import com.example.data.ai.referee.AuditLogVerificationStatus
 import com.example.data.ai.referee.DocumentReadinessAssessment
 import com.example.data.ai.referee.RefereeCoverageMetrics
@@ -1853,16 +1854,25 @@ object PdfReportExporter {
       expectedAnalysisId = analysisManifest?.analysisId.orEmpty(),
       expectedManuscriptSha256 = analysisManifest?.manuscriptSha256.orEmpty()
     )
-    val serverAttestationVerified = ServerAttestation.verifyForReview(review)
+    val attestationResult = ServerAttestation.evaluateVerificationStateForReview(review)
 
     val coverageText = buildString {
       if (refereeDecision != null) {
         append("Referee Decision: ${refereeDecision.displayLabel}  |  ")
       }
-      if (!serverAttestationVerified) {
-        append("Attestation: CLIENT-GENERATED APPRAISAL — NO SERVER ATTESTATION  |  ")
-      } else {
-        append("Attestation: SERVER-ATTESTED  |  ")
+      when (attestationResult.state) {
+        AttestationVerificationState.VERIFIED_ACTIVE -> {
+          append("Attestation: SERVER-ATTESTED (ACTIVE)  |  ")
+        }
+        AttestationVerificationState.EXPIRED_ATTESTATION -> {
+          append("Attestation: EXPIRED SERVER ATTESTATION — REVALIDATION REQUIRED (STALE)  |  ")
+        }
+        AttestationVerificationState.REVOKED_KEY -> {
+          append("Attestation: REVOKED SIGNING KEY — DO NOT CITE AS VERIFIED  |  ")
+        }
+        AttestationVerificationState.UNVERIFIED_OR_PROVISIONAL -> {
+          append("Attestation: CLIENT-GENERATED APPRAISAL — NO SERVER ATTESTATION  |  ")
+        }
       }
       if (refereeCoverage != null) {
         val hasCap = refereeCoverage.extractionCapApplied ||
@@ -1896,13 +1906,32 @@ object PdfReportExporter {
     geometryRecorder?.recordBodyBlock(pageNumber, "coverage_banner", MARGIN_H, cursorY, PAGE_WIDTH - MARGIN_H, cursorY + covH)
     cursorY += covH + 9f
 
-    if (!serverAttestationVerified) {
-      drawBoxedCard(
-        badgeText = "CLIENT-GENERATED APPRAISAL — NO SERVER ATTESTATION",
-        bodyText = "This report was produced on the client without a verified backend server attestation signature. It cannot certify VERIFIED publication readiness and should be treated as a provisional evidence-assisted appraisal.",
-        palette = severityPalette(SeverityLevel.WARN),
-        isCalloutTitle = true
-      )
+    when (attestationResult.state) {
+      AttestationVerificationState.VERIFIED_ACTIVE -> Unit
+      AttestationVerificationState.EXPIRED_ATTESTATION -> {
+        drawBoxedCard(
+          badgeText = "EXPIRED SERVER ATTESTATION — REVALIDATION REQUIRED (STALE)",
+          bodyText = "This report carries a previously valid backend signature (${attestationResult.issuer.ifBlank { "paper-critic-backend" }}, key ${attestationResult.keyId.ifBlank { "unknown" }}) whose attestation validity window has expired. It is marked STALE and must be revalidated on the server before citing as an active attested verification.",
+          palette = severityPalette(SeverityLevel.WARN),
+          isCalloutTitle = true
+        )
+      }
+      AttestationVerificationState.REVOKED_KEY -> {
+        drawBoxedCard(
+          badgeText = "REVOKED ATTESTATION SIGNING KEY — REVALIDATION REQUIRED",
+          bodyText = "The backend signing key (${attestationResult.keyId.ifBlank { "unknown" }}) for this dossier has been revoked. Do not cite this report as server-attested; submit the manuscript for fresh server revalidation.",
+          palette = severityPalette(SeverityLevel.CRITICAL),
+          isCalloutTitle = true
+        )
+      }
+      AttestationVerificationState.UNVERIFIED_OR_PROVISIONAL -> {
+        drawBoxedCard(
+          badgeText = "CLIENT-GENERATED APPRAISAL — NO SERVER ATTESTATION",
+          bodyText = "This report was produced on the client without a verified backend server attestation signature. It cannot certify VERIFIED publication readiness and should be treated as a provisional evidence-assisted appraisal.",
+          palette = severityPalette(SeverityLevel.WARN),
+          isCalloutTitle = true
+        )
+      }
     }
 
     if (abstentionResult != null && abstentionResult.shouldAbstainFromVerifiedVerdict) {

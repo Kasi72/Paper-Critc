@@ -5,13 +5,17 @@ import android.graphics.Color
 import androidx.compose.ui.test.assertIsDisplayed
 import androidx.compose.ui.test.junit4.createComposeRule
 import androidx.compose.ui.test.onNodeWithTag
+import androidx.compose.ui.test.performClick
+import androidx.test.core.app.ApplicationProvider
 import com.example.data.ai.QuantFindingStatus
 import com.example.data.ai.Reviewer2PipelineService
 import com.example.data.ai.StudyDesignArchetype
 import com.example.data.ai.referee.AnalysisManifest
 import com.example.data.ai.referee.AssessmentScope
 import com.example.data.ai.referee.AttestationKeyRegistry
+import com.example.data.ai.referee.AttestationKeyRegistryLoader
 import com.example.data.ai.referee.AttestationPublicKey
+import com.example.data.ai.referee.AttestationVerificationState
 import com.example.data.ai.referee.ChannelInspectionEvidence
 import com.example.data.ai.referee.ChannelInspectionOutcome
 import com.example.data.ai.referee.DiscrepancyCrossCheckChecklist
@@ -771,5 +775,292 @@ class DeepReAuditHardeningTest {
       report.allGatesPassed
     )
     assertFalse(report.externallyValidated)
+  }
+
+  @Test
+  fun productionKeyringLoader_initializesAtStartupSupportsRotationAndRevocation() {
+    val appContext = ApplicationProvider.getApplicationContext<android.content.Context>()
+    val rotatedKeyPair = generateEcdsaP256KeyPair()
+    val rotatedSpki = Base64.getEncoder().encodeToString(rotatedKeyPair.public.encoded)
+    val nowMs = System.currentTimeMillis()
+    try {
+      AttestationKeyRegistryLoader.resetForTesting()
+      val registry = AttestationKeyRegistryLoader.initializeProductionRegistry(
+        context = appContext,
+        buildConfigPublicKeySpkiB64 = rotatedSpki,
+        buildConfigKeyId = "pc-attest-2026-p256-rotated-test",
+        buildConfigIssuer = "paper-critic-backend",
+        buildConfigRevokedKeyIds = "pc-attest-2026-p256-v1"
+      )
+      assertTrue("Production keyring should load bundled + override keys", registry.allKeys().size >= 3)
+      assertFalse("DEFAULT registry must be non-empty after startup initialization", AttestationKeyRegistry.DEFAULT.isEmpty())
+      assertTrue("Bundled revoked key must remain revoked", AttestationKeyRegistry.DEFAULT.isKeyRevoked("paper-critic-backend", "pc-attest-2025-p256-revoked"))
+      assertTrue("CSV-revoked v1 key must be marked revoked", AttestationKeyRegistry.DEFAULT.isKeyRevoked("paper-critic-backend", "pc-attest-2026-p256-v1"))
+      assertNotNull("Bundled v2 rotation key must be active", AttestationKeyRegistry.DEFAULT.findValidKey("paper-critic-backend", "pc-attest-2026-p256-v2", nowMs))
+      assertNotNull("BuildConfig override key must be active", AttestationKeyRegistry.DEFAULT.findValidKey("paper-critic-backend", "pc-attest-2026-p256-rotated-test", nowMs))
+
+      // Runtime revocation must immediately invalidate a previously active key
+      AttestationKeyRegistry.applyDefaultRotationAndRevocation(
+        rotatedKeys = emptyList(),
+        revokedKeyIds = setOf("pc-attest-2026-p256-rotated-test")
+      )
+      assertTrue(AttestationKeyRegistry.DEFAULT.isKeyRevoked("paper-critic-backend", "pc-attest-2026-p256-rotated-test"))
+      assertEquals(null, AttestationKeyRegistry.DEFAULT.findValidKey("paper-critic-backend", "pc-attest-2026-p256-rotated-test", nowMs))
+    } finally {
+      AttestationKeyRegistryLoader.resetForTesting()
+    }
+  }
+
+  @Test
+  fun expiredAndRevokedAttestations_renderDistinctStatesUiBannersRevalidateActionAndPdfStaleWarnings() {
+    val keyPair = generateEcdsaP256KeyPair()
+    val spkiBase64 = Base64.getEncoder().encodeToString(keyPair.public.encoded)
+    val nowMs = System.currentTimeMillis()
+    val issuer = "paper-critic-backend"
+    val keyId = "pc-attest-2026-p256-exp-test"
+    val ownerUid = "uid-exp-1"
+    val analysisId = "ana-exp-1"
+    val manuscriptHash = "a".repeat(64)
+    val auditCommit = "b".repeat(64)
+
+    val manifest = AnalysisManifest(
+      analysisId = analysisId,
+      manuscriptSha256 = manuscriptHash,
+      replicationCodeSha256 = TamperEvidentAuditLog.sha256Hex(""),
+      pdfVisionDigest = "",
+      providerRoute = "PaperCriticBackendWorker",
+      modelId = "server-referee-v2",
+      fallbackHistory = emptyList(),
+      promptVersion = "v5-server",
+      rulesetVersion = "referee-v5",
+      appVersion = "1.0.0",
+      startedAtMs = nowMs - 100_000L,
+      completedAtMs = nowMs - 90_000L,
+      consentDigestAtApproval = "d".repeat(64),
+      consentVerified = true
+    )
+    val baseReview = PaperReview(
+      id = "rev_expired_01",
+      userId = ownerUid,
+      title = "Previously Attested Trial",
+      authors = "Smith et al.",
+      verdict = "HIGH_CREDIBILITY",
+      refereeDecision = RefereeDecision.VERIFIED_NO_MAJOR_CONCERNS.name,
+      validationStatus = "VERIFIED",
+      schemaVersion = 5,
+      credibilityScore = 88L,
+      auditCommitment = auditCommit,
+      analysisManifestJson = manifest.toJson(),
+      abstractSummary = "Verified trial summary."
+    )
+    val narrativeChecksum = ServerAttestation.computeNarrativeChecksum(
+      abstractSummary = baseReview.abstractSummary,
+      blueTeamVerification = baseReview.blueTeamVerification,
+      redTeamCritique = baseReview.redTeamCritique,
+      mathAuditReport = baseReview.mathAuditReport,
+      editorNote = baseReview.editorNote
+    )
+
+    // Cryptographically valid signature, but expiresAtMs is in the past -> EXPIRED_ATTESTATION (NOT generic unattested!)
+    val expiredAttestation = signAttestationWithKey(
+      ServerAttestation(
+        issuer = issuer,
+        keyId = keyId,
+        ownerUid = ownerUid,
+        jobId = "job-exp-1",
+        analysisId = analysisId,
+        manuscriptSha256 = manuscriptHash,
+        replicationCodeSha256 = manifest.replicationCodeSha256,
+        pdfVisionDigestSha256 = "",
+        auditCommitment = auditCommit,
+        findingsChecksum = "",
+        narrativeChecksum = narrativeChecksum,
+        refereeDecision = RefereeDecision.VERIFIED_NO_MAJOR_CONCERNS.name,
+        verdict = "HIGH_CREDIBILITY",
+        validationStatus = "VERIFIED",
+        schemaVersion = 5,
+        attestedAtMs = nowMs - 86_400_000L,
+        expiresAtMs = nowMs - 60_000L,
+        signatureHex = ""
+      ),
+      keyPair
+    )
+    val expiredReview = baseReview.copy(serverAttestationJson = expiredAttestation.toJson())
+
+    val activeKey = AttestationPublicKey(keyId = keyId, issuer = issuer, spkiPublicKeyBase64 = spkiBase64)
+    val activeRegistry = AttestationKeyRegistry.fromPublicKeys(listOf(activeKey))
+    val revokedRegistry = AttestationKeyRegistry.fromPublicKeys(listOf(activeKey.copy(revoked = true)))
+
+    val expState = ServerAttestation.evaluateVerificationStateForReview(expiredReview, activeRegistry, nowMs)
+    assertEquals(AttestationVerificationState.EXPIRED_ATTESTATION, expState.state)
+    assertFalse("Expired attestation must not pass active boolean verifyForReview", ServerAttestation.verifyForReview(expiredReview, activeRegistry, nowMs))
+
+    val revState = ServerAttestation.evaluateVerificationStateForReview(expiredReview, revokedRegistry, nowMs)
+    assertEquals(AttestationVerificationState.REVOKED_KEY, revState.state)
+
+    var revalidationRequested = false
+    try {
+      AttestationKeyRegistry.configureDefault(listOf(activeKey))
+
+      // PDF export must stamp distinct EXPIRED stale warning and NEVER "SERVER-ATTESTED (ACTIVE)"
+      val expiredPdf = PdfReportExporter.renderAndInspectPdf(
+        review = expiredReview,
+        scope = PdfExportScope.SCIENTIFIC_APPRAISAL_REPORT
+      )
+      assertTrue(expiredPdf.diagnostics.isClean)
+      assertTrue(
+        "Expired PDF must stamp EXPIRED SERVER ATTESTATION — REVALIDATION REQUIRED (STALE)",
+        expiredPdf.renderedText.contains("EXPIRED SERVER ATTESTATION — REVALIDATION REQUIRED (STALE)")
+      )
+      assertFalse(
+        "Expired PDF must NOT claim SERVER-ATTESTED (ACTIVE)",
+        expiredPdf.renderedText.contains("SERVER-ATTESTED (ACTIVE)")
+      )
+
+      // Compose UI must display distinct expired banner + clickable Revalidate on Server button
+      composeTestRule.setContent {
+        MyApplicationTheme {
+          DossierDetailView(
+            review = expiredReview,
+            followUpState = FollowUpQaState.Idle,
+            onBackToAnalyze = {},
+            onToggleBookmark = {},
+            onSavePersonalNotes = {},
+            onDelete = {},
+            onAskFollowUp = {},
+            onRequestServerRevalidation = { revalidationRequested = true }
+          )
+        }
+      }
+      composeTestRule.onNodeWithTag("dossier_expired_attestation_banner").assertIsDisplayed()
+      composeTestRule.onNodeWithTag("dossier_revalidate_attestation_button").assertIsDisplayed().performClick()
+      assertTrue("Clicking Revalidate on Server button must invoke callback", revalidationRequested)
+    } finally {
+      AttestationKeyRegistryLoader.resetForTesting()
+    }
+  }
+
+  @Test
+  fun quantitativeChannelEvidence_rejectsSyntheticDigestsAndKeywordOnlyHeuristics() {
+    val quote = "Table 1 and Figure 1 summarize OR 1.50 (95% CI 1.10 to 2.05, p = 0.01) in adults."
+    val manuscriptWithWeakSupplementAndCasualMentions = """
+      Methods
+      Randomized trial evaluating Drug A versus placebo in 400 adults over 12 months.
+      Results
+      $quote
+      Supplementary Appendix
+      Additional study notes covering recruitment site addresses and investigator disclosures without numerical tables.
+      References
+      1. Ref.
+    """.trimIndent()
+
+    val readiness = DocumentReadinessEvaluator.assess(
+      manuscriptText = manuscriptWithWeakSupplementAndCasualMentions,
+      coverageReport = DocumentCoverageReport.forCompleteText(manuscriptWithWeakSupplementAndCasualMentions),
+      attachedBitmapCount = 0
+    )
+    assertEquals(SupplementStatus.PRESENT, readiness.supplementStatus)
+
+    val rec = NumericalReconstructionResult(
+      checkId = "REC-HEURISTIC-01",
+      calculatorName = "CI-Symmetry",
+      reportedValue = "OR 1.50 (95% CI 1.10 to 2.05, p = 0.01) in adults",
+      recomputedValue = "OR 1.50 (1.08 to 2.08)",
+      tolerance = "0.02",
+      sourceEvidence = quote,
+      pageNumber = 1,
+      assumptions = listOf("Normal approximation"),
+      status = QuantFindingStatus.FAIL,
+      findingType = StatisticalFindingType.ARITHMETIC_ERROR,
+      scientificConsequence = "Interval check",
+      detail = "Check"
+    )
+    val statAudit = StatisticalAuditReport(
+      subDesign = AuditSubDesign.RCT,
+      claims = emptyList(),
+      twoByTwoTables = emptyList(),
+      metaStudyEffects = emptyList(),
+      sampleFlowRecords = emptyList(),
+      crossLinks = emptyList(),
+      reconstructions = listOf(rec),
+      domainFindings = emptyList(),
+      unsupportedDisclosures = emptyList()
+    )
+
+    // Unrelated imagesSentCount = 2 + casual "Figure 1" / "Table 1" mentions + 40-char non-quantitative supplement
+    val (checklist, statuses) = Reviewer2PipelineService.evaluateQuantitativeFindingStatuses(
+      manuscriptText = manuscriptWithWeakSupplementAndCasualMentions,
+      readiness = readiness,
+      statAudit = statAudit,
+      extractionConfidence = 5,
+      imagesSentCount = 2,
+      recomputedVisionManifest = null
+    )
+    assertFalse("Casual Table 1 mention without structured table data must remain NOT_INSPECTED", checklist.primaryTablesChecked)
+    assertFalse("Unrelated image + casual Figure 1 text mention must remain NOT_INSPECTED", checklist.figuresChecked)
+    assertFalse("40+ char supplement lacking 'sensitivity analysis'/'alternative model' must remain NOT_INSPECTED", checklist.supplementsChecked)
+    assertEquals(QuantitativeFindingStatus.REQUIRES_SOURCE_RECONCILIATION, statuses.single())
+
+    // Synthetic channel_v1 wrapper digest MUST be rejected by isPositiveVerifiedRecord even with coordinates populated
+    val docSha = TamperEvidentAuditLog.sha256Hex(manuscriptWithWeakSupplementAndCasualMentions)
+    val quoteSha = TamperEvidentAuditLog.sha256Hex(quote)
+    val syntheticRecord = ChannelInspectionEvidence(
+      channel = InspectionChannel.PRIMARY_TABLES,
+      outcome = ChannelInspectionOutcome.RULED_OUT_BY_EVIDENCE,
+      artifactRef = "REC#PRIMARY_TABLES",
+      summary = "Attempted synthetic digest",
+      sourceDigest = TamperEvidentAuditLog.sha256Hex("channel_v1|REC|PRIMARY_TABLES|$quote"),
+      documentSha256 = docSha,
+      pageNumber = 1,
+      section = "Results",
+      startOffset = 10,
+      endOffset = 10 + quote.length,
+      exactQuoteSha256 = quoteSha,
+      comparisonBasis = "Synthetic wrapper hash"
+    )
+    assertFalse("Synthetic channel_v1 wrapper hash MUST fail closed", syntheticRecord.isPositiveVerifiedRecord())
+
+    // Real artifact-bound digest matching exactQuoteSha256 succeeds
+    val realBoundRecord = syntheticRecord.copy(sourceDigest = quoteSha)
+    assertTrue("Artifact-bound digest matching exactQuoteSha256 should validate", realBoundRecord.isPositiveVerifiedRecord())
+  }
+
+  @Test
+  fun documentReadinessEvaluator_blocksBareStringVisionBypassWithoutStructuredManifest() {
+    val completePaper = """
+      [PAGE 1]
+      Methods
+      Randomized trial enrolling 200 adult patients assigned 1:1 to Drug A or placebo with Cox regression.
+      [PAGE 2]
+      Results
+      Table 1 summarizes primary mortality: HR 0.72 (95% CI 0.56 to 0.92, p = 0.008).
+      References
+      1. Trial Paper 2026.
+    """.trimIndent()
+    val fakeMatchingSha = "e".repeat(64)
+    val coverage = DocumentCoverageReport(
+      totalPages = 2,
+      extractedPages = 2,
+      totalChars = completePaper.length,
+      totalWords = completePaper.split(Regex("\\s+")).size,
+      visionPagesAttached = 2,
+      visionPageNumbers = listOf(1, 2),
+      pdfVisionDigestSha256 = fakeMatchingSha,
+      extractionEngine = "PDFBox-Android",
+      extractionConfidence = 5
+    )
+
+    val bypassAttempt = DocumentReadinessEvaluator.assess(
+      manuscriptText = completePaper,
+      coverageReport = coverage,
+      attachedBitmapCount = 2,
+      pdfVisionDigestSha256 = fakeMatchingSha,
+      recomputedVisionDigestSha256 = fakeMatchingSha,
+      recomputedVisionManifest = null
+    )
+    assertEquals(DocumentReadiness.INCOMPLETE, bypassAttempt.readiness)
+    assertFalse("Bare caller strings without PdfVisionManifestResult MUST fail visionDigestVerified", bypassAttempt.visionDigestVerified)
+    assertFalse("Bare caller strings without PdfVisionManifestResult MUST fail visionPagesBound", bypassAttempt.visionPagesBound)
+    assertFalse(bypassAttempt.allowsVerifiedVerdict)
   }
 }

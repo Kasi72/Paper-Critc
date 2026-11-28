@@ -23,6 +23,7 @@ import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
+import androidx.compose.foundation.layout.heightIn
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
@@ -52,6 +53,7 @@ import androidx.compose.material.icons.filled.Language
 import androidx.compose.material.icons.filled.OfflinePin
 import androidx.compose.material.icons.filled.PictureAsPdf
 import androidx.compose.material.icons.filled.Psychology
+import androidx.compose.material.icons.filled.Refresh
 import androidx.compose.material.icons.filled.ReportProblem
 import androidx.compose.material.icons.filled.Search
 import androidx.compose.material.icons.filled.Security
@@ -95,6 +97,7 @@ import com.example.data.ai.epistemic.FlawSeverityTier
 import com.example.data.ai.epistemic.ReportingStatus
 import com.example.data.ai.referee.AbstentionResult
 import com.example.data.ai.referee.AnalysisManifest
+import com.example.data.ai.referee.AttestationVerificationState
 import com.example.data.ai.referee.AuditLogVerificationStatus
 import com.example.data.ai.referee.DocumentReadinessAssessment
 import com.example.data.ai.referee.RefereeCoverageMetrics
@@ -163,7 +166,8 @@ fun OutputTabScreen(
   onUpdateChatSearchGrounding: (Boolean) -> Unit = {},
   onRunGoogleSearchVerification: (PaperReview) -> Unit = {},
   isRetryingHydration: Boolean = false,
-  onRetryHydration: (PaperReview) -> Unit = {}
+  onRetryHydration: (PaperReview) -> Unit = {},
+  onRequestServerRevalidation: ((PaperReview) -> Unit)? = null
 ) {
   val activeReview = review ?: allReviews.firstOrNull()
   var emptyModeTab by rememberSaveable { mutableIntStateOf(0) }
@@ -266,7 +270,8 @@ fun OutputTabScreen(
     onUpdateChatSearchGrounding = onUpdateChatSearchGrounding,
     onRunGoogleSearchVerification = { onRunGoogleSearchVerification(activeReview) },
     isRetryingHydration = isRetryingHydration,
-    onRetryHydration = { onRetryHydration(activeReview) }
+    onRetryHydration = { onRetryHydration(activeReview) },
+    onRequestServerRevalidation = onRequestServerRevalidation?.let { cb -> { cb(activeReview) } }
   )
 }
 
@@ -293,7 +298,8 @@ fun DossierDetailView(
   onUpdateChatSearchGrounding: (Boolean) -> Unit = {},
   onRunGoogleSearchVerification: () -> Unit = {},
   isRetryingHydration: Boolean = false,
-  onRetryHydration: () -> Unit = {}
+  onRetryHydration: () -> Unit = {},
+  onRequestServerRevalidation: (() -> Unit)? = null
 ) {
   BackHandler { onBackToAnalyze() }
 
@@ -648,7 +654,7 @@ fun DossierDetailView(
           }
         }
 
-        val serverAttestationVerified = remember(
+        val attestationResult = remember(
           review.id,
           review.userId,
           review.serverAttestationJson,
@@ -660,36 +666,165 @@ fun DossierDetailView(
           review.validationStatus,
           review.schemaVersion
         ) {
-          ServerAttestation.verifyForReview(review)
+          ServerAttestation.evaluateVerificationStateForReview(review)
         }
 
-        if (!serverAttestationVerified) {
-          Spacer(modifier = Modifier.height(6.dp))
-          val warnShape = SquircleShape(cornerRadius = 8.dp, smoothing = 0.88f)
-          Column(
-            modifier = Modifier
-              .fillMaxWidth()
-              .clip(warnShape)
-              .background(CupertinoAmber.copy(alpha = 0.14f))
-              .border(0.85.dp, CupertinoAmber.copy(alpha = 0.55f), warnShape)
-              .padding(horizontal = 10.dp, vertical = 7.dp)
-              .testTag("dossier_client_unattested_warning"),
-            verticalArrangement = Arrangement.spacedBy(2.dp)
-          ) {
-            Text(
-              text = "CLIENT-GENERATED APPRAISAL — NO SERVER ATTESTATION",
-              style = MaterialTheme.typography.labelSmall,
-              fontFamily = JetBrainsMonoFamily,
-              fontSize = 9.5.sp,
-              fontWeight = FontWeight.Bold,
-              color = CupertinoAmber
-            )
-            Text(
-              text = "Generated and checked client-side without a cryptographic server attestation signature. Treat as provisional appraisal rather than externally attested certification.",
-              style = MaterialTheme.typography.labelSmall,
-              fontSize = 10.sp,
-              color = MaterialTheme.colorScheme.onSurface
-            )
+        Spacer(modifier = Modifier.height(6.dp))
+        val attShape = SquircleShape(cornerRadius = 8.dp, smoothing = 0.88f)
+        when (attestationResult.state) {
+          AttestationVerificationState.VERIFIED_ACTIVE -> {
+            Row(
+              modifier = Modifier
+                .fillMaxWidth()
+                .clip(attShape)
+                .background(CupertinoGreen.copy(alpha = 0.11f))
+                .border(0.75.dp, CupertinoGreen.copy(alpha = 0.40f), attShape)
+                .padding(horizontal = 10.dp, vertical = 6.dp)
+                .testTag("dossier_server_attested_badge"),
+              verticalAlignment = Alignment.CenterVertically,
+              horizontalArrangement = Arrangement.spacedBy(6.dp)
+            ) {
+              Icon(
+                imageVector = Icons.Default.Verified,
+                contentDescription = "Active server attestation",
+                tint = CupertinoGreen,
+                modifier = Modifier.size(15.dp)
+              )
+              Text(
+                text = "SERVER-ATTESTED (ACTIVE) • ${attestationResult.keyId.ifBlank { "verified-key" }}",
+                style = MaterialTheme.typography.labelSmall,
+                fontFamily = JetBrainsMonoFamily,
+                fontSize = 9.5.sp,
+                fontWeight = FontWeight.Bold,
+                color = CupertinoGreen
+              )
+            }
+          }
+
+          AttestationVerificationState.EXPIRED_ATTESTATION -> {
+            Column(
+              modifier = Modifier
+                .fillMaxWidth()
+                .clip(attShape)
+                .background(CupertinoAmber.copy(alpha = 0.16f))
+                .border(0.9.dp, CupertinoAmber.copy(alpha = 0.65f), attShape)
+                .padding(horizontal = 10.dp, vertical = 8.dp)
+                .testTag("dossier_expired_attestation_banner"),
+              verticalArrangement = Arrangement.spacedBy(4.dp)
+            ) {
+              Text(
+                text = "SERVER ATTESTATION EXPIRED — REVALIDATION REQUIRED",
+                style = MaterialTheme.typography.labelSmall,
+                fontFamily = JetBrainsMonoFamily,
+                fontSize = 9.5.sp,
+                fontWeight = FontWeight.Bold,
+                color = CupertinoAmber
+              )
+              Text(
+                text = "This dossier was previously signed by ${attestationResult.issuer.ifBlank { "the backend" }} (key ${attestationResult.keyId.ifBlank { "unknown" }}), but its attestation window has expired. Revalidate on the server before citing as an active verified appraisal.",
+                style = MaterialTheme.typography.labelSmall,
+                fontSize = 10.sp,
+                color = MaterialTheme.colorScheme.onSurface
+              )
+              TextButton(
+                onClick = { onRequestServerRevalidation?.invoke() ?: onBackToAnalyze() },
+                modifier = Modifier
+                  .heightIn(min = 48.dp)
+                  .testTag("dossier_revalidate_attestation_button"),
+                contentPadding = PaddingValues(horizontal = 8.dp, vertical = 4.dp)
+              ) {
+                Icon(
+                  imageVector = Icons.Default.Refresh,
+                  contentDescription = "Revalidate expired server attestation",
+                  tint = CupertinoAmber,
+                  modifier = Modifier.size(16.dp)
+                )
+                Spacer(modifier = Modifier.width(6.dp))
+                Text(
+                  text = "Revalidate on Server",
+                  style = MaterialTheme.typography.labelMedium,
+                  fontWeight = FontWeight.Bold,
+                  color = CupertinoAmber
+                )
+              }
+            }
+          }
+
+          AttestationVerificationState.REVOKED_KEY -> {
+            Column(
+              modifier = Modifier
+                .fillMaxWidth()
+                .clip(attShape)
+                .background(CupertinoRed.copy(alpha = 0.14f))
+                .border(0.9.dp, CupertinoRed.copy(alpha = 0.65f), attShape)
+                .padding(horizontal = 10.dp, vertical = 8.dp)
+                .testTag("dossier_revoked_key_warning"),
+              verticalArrangement = Arrangement.spacedBy(4.dp)
+            ) {
+              Text(
+                text = "ATTESTATION SIGNING KEY REVOKED — REVALIDATION REQUIRED",
+                style = MaterialTheme.typography.labelSmall,
+                fontFamily = JetBrainsMonoFamily,
+                fontSize = 9.5.sp,
+                fontWeight = FontWeight.Bold,
+                color = CupertinoRed
+              )
+              Text(
+                text = "The signing key (${attestationResult.keyId.ifBlank { "unknown" }}) for this dossier has been revoked. Do not rely on this signature; submit for fresh server revalidation.",
+                style = MaterialTheme.typography.labelSmall,
+                fontSize = 10.sp,
+                color = MaterialTheme.colorScheme.onSurface
+              )
+              TextButton(
+                onClick = { onRequestServerRevalidation?.invoke() ?: onBackToAnalyze() },
+                modifier = Modifier
+                  .heightIn(min = 48.dp)
+                  .testTag("dossier_revalidate_revoked_button"),
+                contentPadding = PaddingValues(horizontal = 8.dp, vertical = 4.dp)
+              ) {
+                Icon(
+                  imageVector = Icons.Default.Refresh,
+                  contentDescription = "Revalidate revoked attestation on server",
+                  tint = CupertinoRed,
+                  modifier = Modifier.size(16.dp)
+                )
+                Spacer(modifier = Modifier.width(6.dp))
+                Text(
+                  text = "Revalidate on Server",
+                  style = MaterialTheme.typography.labelMedium,
+                  fontWeight = FontWeight.Bold,
+                  color = CupertinoRed
+                )
+              }
+            }
+          }
+
+          AttestationVerificationState.UNVERIFIED_OR_PROVISIONAL -> {
+            Column(
+              modifier = Modifier
+                .fillMaxWidth()
+                .clip(attShape)
+                .background(CupertinoAmber.copy(alpha = 0.14f))
+                .border(0.85.dp, CupertinoAmber.copy(alpha = 0.55f), attShape)
+                .padding(horizontal = 10.dp, vertical = 7.dp)
+                .testTag("dossier_client_unattested_warning"),
+              verticalArrangement = Arrangement.spacedBy(2.dp)
+            ) {
+              Text(
+                text = "CLIENT-GENERATED APPRAISAL — NO SERVER ATTESTATION",
+                style = MaterialTheme.typography.labelSmall,
+                fontFamily = JetBrainsMonoFamily,
+                fontSize = 9.5.sp,
+                fontWeight = FontWeight.Bold,
+                color = CupertinoAmber
+              )
+              Text(
+                text = "Generated and checked client-side without a cryptographic server attestation signature. Treat as provisional appraisal rather than externally attested certification.",
+                style = MaterialTheme.typography.labelSmall,
+                fontSize = 10.sp,
+                color = MaterialTheme.colorScheme.onSurface
+              )
+            }
           }
         }
 

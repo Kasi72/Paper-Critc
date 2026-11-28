@@ -194,9 +194,6 @@ jobs:
       - name: Install Firestore Rules Test Runner Dependency
         run: npm install --no-save --no-audit --no-fund @firebase/rules-unit-testing
 
-      - name: Run Backend Cloud Functions Worker & Cryptographic Signer Tests (Node)
-        run: node --test functions/test/jobWorker.test.js
-
       - name: Run Firestore Security Rules Emulator Suite (Node)
         run: npx --yes firebase-tools emulators:exec --only firestore "node --test firestore.test.js"
 
@@ -204,3 +201,68 @@ jobs:
         run: >
           npx --yes firebase-tools emulators:exec --only auth,firestore
           './gradlew :app:testDebugUnitTest --no-daemon --tests "com.example.data.repository.ReviewRepositoryRuleTest"'
+
+  functions-ci:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Set up JDK 21 (for Firestore Emulator)
+        uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: "21"
+
+      - name: Set up Node.js 20
+        uses: actions/setup-node@v4
+        with:
+          node-version: "20"
+
+      - name: Install Cloud Functions dependencies
+        working-directory: functions
+        run: |
+          if [ -f package-lock.json ]; then
+            npm ci --no-audit --no-fund
+          else
+            npm install --no-audit --no-fund
+          fi
+
+      - name: Validate Android public keyring & Cloud Functions entrypoint exports
+        run: |
+          node -e '
+            const fs = require("fs");
+            const keyring = JSON.parse(fs.readFileSync("app/src/main/res/raw/attestation_keyring.json", "utf8"));
+            if (!Array.isArray(keyring.keys) || keyring.keys.length === 0) throw new Error("Empty attestation keyring");
+            if (JSON.stringify(keyring).includes("PRIVATE KEY")) throw new Error("Private key leaked in Android keyring");
+            const fn = require("./functions/index.js");
+            for (const name of ["processAnalysisJob", "reapExpiredAnalysisJobs", "getAttestationPublicKeys"]) {
+              if (!fn[name]) throw new Error("Missing Cloud Function export: " + name);
+            }
+            console.log("Verified keyring (" + keyring.keys.length + " entries) and Cloud Function exports.");
+          '
+
+      - name: Run Cloud Functions unit, referee engine & canonical validator tests
+        working-directory: functions
+        run: node --test --test-reporter=spec test/jobWorker.test.js
+
+      - name: Run Cloud Functions live Firestore Emulator Admin SDK integration tests
+        run: >
+          npx --yes firebase-tools emulators:exec --only firestore --project paper-critic-ci-test
+          "node --test --test-reporter=spec functions/test/emulatorIntegration.test.js"
+
+      - name: Validate Cloud Functions packaging & Firebase deploy configuration
+        run: |
+          node -e '
+            const fs = require("fs");
+            const fb = JSON.parse(fs.readFileSync("firebase.json", "utf8"));
+            const fns = Array.isArray(fb.functions) ? fb.functions : [fb.functions];
+            if (!fns.some(f => f && f.source === "functions")) throw new Error("firebase.json missing functions source");
+            const pkg = JSON.parse(fs.readFileSync("functions/package.json", "utf8"));
+            if (!pkg.dependencies["firebase-admin"] || !pkg.dependencies["firebase-functions"]) {
+              throw new Error("functions/package.json missing firebase-admin or firebase-functions");
+            }
+            console.log("firebase.json and functions/package.json packaging checks passed.");
+          '
+          npm --prefix functions pack --dry-run
+

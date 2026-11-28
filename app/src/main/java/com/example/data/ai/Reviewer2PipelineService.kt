@@ -1425,7 +1425,8 @@ class Reviewer2PipelineService {
       readiness = refereeReadiness,
       statAudit = statAuditForCoverage,
       extractionConfidence = extractionConfidence,
-      imagesSentCount = pass2Result.imagesSentCount
+      imagesSentCount = pass2Result.imagesSentCount,
+      recomputedVisionManifest = liveBitmapVisionManifest
     )
     val (detPartition, llmPartition) = adjudicated.adjudicatedFindings.partition {
       it.id.startsWith("Q-") || it.id.startsWith("STAT-") || it.id.startsWith("FORENSIC-") || it.id.startsWith("DET-")
@@ -5015,21 +5016,93 @@ class Reviewer2PipelineService {
       )
     }
 
-    private fun extractSupplementTextBody(manuscriptText: String): String {
+    private data class AnchoredBlockMatch(
+      val exactText: String,
+      val startOffset: Int,
+      val endOffset: Int,
+      val sha256Hex: String,
+      val pageNumber: Int,
+      val section: String
+    )
+
+    private fun resolvePageForOffset(manuscriptText: String, offset: Int): Int {
+      if (offset < 0 || manuscriptText.isEmpty()) return 1
+      val prefix = manuscriptText.substring(0, offset.coerceAtMost(manuscriptText.length))
+      val lastMarker = Regex("""(?i)\[\s*PAGE\s+(\d+)\s*\]""").findAll(prefix).lastOrNull()
+      return lastMarker?.groupValues?.getOrNull(1)?.toIntOrNull()?.coerceAtLeast(1) ?: 1
+    }
+
+    private fun findStructuredPrimaryTableAnchor(manuscriptText: String): AnchoredBlockMatch? {
+      val match = Regex(
+        """(?im)^\s*table\s+\d+\s*[:.\-][^\n]{6,}\n[^\n]*\b\d+(?:\.\d+)?%?\b[^\n]*(?:\n[^\n]*\b\d+(?:\.\d+)?%?\b[^\n]*)?"""
+      ).find(manuscriptText) ?: return null
+      val text = match.value.trim()
+      if (text.length < 24) return null
+      val start = match.range.first
+      val end = start + text.length
+      return AnchoredBlockMatch(
+        exactText = text,
+        startOffset = start,
+        endOffset = end,
+        sha256Hex = TamperEvidentAuditLog.sha256Hex(text),
+        pageNumber = resolvePageForOffset(manuscriptText, start),
+        section = "Primary Table"
+      )
+    }
+
+    private fun findStructuredFigureCaptionAnchor(manuscriptText: String): AnchoredBlockMatch? {
+      val match = Regex(
+        """(?im)^\s*fig(?:ure)?\.?\s+\d+\s*[:.\-][^\n]{12,}(?:\b\d+(?:\.\d+)?%|\bp\s*[<=>≤≥]\s*0?\.\d+|\b(?:hr|or|rr|ci|n)\s*[=:]\s*\d)[^\n]*"""
+      ).find(manuscriptText) ?: return null
+      val text = match.value.trim()
+      val start = match.range.first
+      val end = start + text.length
+      return AnchoredBlockMatch(
+        exactText = text,
+        startOffset = start,
+        endOffset = end,
+        sha256Hex = TamperEvidentAuditLog.sha256Hex(text),
+        pageNumber = resolvePageForOffset(manuscriptText, start),
+        section = "Figure Caption"
+      )
+    }
+
+    private fun findStructuredSupplementAnchor(manuscriptText: String): AnchoredBlockMatch? {
       val suppHeaderMatch = Regex(
         """(?im)^\s*(?:supplementary\s+(?:material|appendix|methods|tables?|results)|appendix\s+[a-z0-9]|online\s+appendix)\b"""
-      ).find(manuscriptText) ?: return ""
-      return manuscriptText.substring(suppHeaderMatch.range.first)
+      ).find(manuscriptText) ?: return null
+      val suppSlice = manuscriptText.substring(suppHeaderMatch.range.first)
+      val structuredTable = Regex(
+        """(?im)^\s*(?:supplementary\s+table\s+\d+|table\s+s\d+|etable\s+\d+)\s*[:.\-][^\n]{8,}(?:\n[^\n]*\b\d+(?:\.\d+)?%?\b[^\n]*)?"""
+      ).find(suppSlice) ?: return null
+      val text = structuredTable.value.trim()
+      val hasQuantValues = Regex("""(?i)(?:\b(?:hr|or|rr|rd|ci|p)\s*[=:<≤>]\s*\d|\b\d+(?:\.\d+)?\s*%|\bn\s*=\s*\d+)""").containsMatchIn(text)
+      val hasPositiveReconciliation = Regex("""(?i)\b(?:consistent|confirmed|unchanged|identical|replicated|matches?\s+primary|sensitivity\s+analysis\s+(?:confirmed|consistent|unchanged))\b""").containsMatchIn(text)
+      val hasConflictingModel = Regex("""(?i)\b(?:alternative\s+model\s+yielded|divergent|inconsistent|attenuated\s+to\s+null|reversed)\b""").containsMatchIn(text)
+      if (!hasQuantValues || !hasPositiveReconciliation || hasConflictingModel) return null
+      val absStart = suppHeaderMatch.range.first + structuredTable.range.first
+      val absEnd = absStart + text.length
+      return AnchoredBlockMatch(
+        exactText = text,
+        startOffset = absStart,
+        endOffset = absEnd,
+        sha256Hex = TamperEvidentAuditLog.sha256Hex(text),
+        pageNumber = resolvePageForOffset(manuscriptText, absStart),
+        section = "Supplementary Appendix"
+      )
     }
 
     private fun buildChannelInspectionEvidence(
       artifactId: String,
       manuscriptText: String,
-      evidenceWindow: String,
+      manuscriptSha256: String,
+      quoteCheck: QuoteVerificationResult,
+      matchedQuote: String,
+      fallbackSection: String,
       readiness: DocumentReadinessAssessment,
       statAudit: StatisticalAuditReport,
-      quoteExact: Boolean,
       imagesSentCount: Int,
+      recomputedVisionManifest: com.example.util.PdfVisionManifestResult?,
       hasScaleLink: Boolean,
       hasAdjShiftLink: Boolean,
       hasSubgroupLink: Boolean,
@@ -5038,53 +5111,192 @@ class Reviewer2PipelineService {
       propCompatible: Boolean,
       assumptionsResolved: Boolean
     ): List<ChannelInspectionEvidence> {
-      val hasTableRef = statAudit.twoByTwoTables.isNotEmpty() ||
-        statAudit.sampleFlowRecords.isNotEmpty() ||
-        Regex("""(?i)\btable\s+\d+""").containsMatchIn(evidenceWindow)
-      val tableOutcome = when {
-        !readiness.tablesAndFiguresDetectable -> ChannelInspectionOutcome.NOT_INSPECTED
-        quoteExact && hasTableRef -> ChannelInspectionOutcome.RULED_OUT_BY_EVIDENCE
-        else -> ChannelInspectionOutcome.NOT_INSPECTED
+      val quoteExact = quoteCheck.matchKind == QuoteMatchKind.EXACT && !quoteCheck.isAmbiguousDuplicate
+      val quoteStart = quoteCheck.startOffset ?: -1
+      val quoteEnd = quoteCheck.endOffset ?: -1
+      val quotePage = quoteCheck.resolvedPage
+      val quoteSection = quoteCheck.resolvedSection?.takeIf { it.isNotBlank() } ?: fallbackSection.ifBlank { "Results" }
+      val exactQuoteSha = when {
+        quoteCheck.exactQuoteSha256.matches(Regex("^[0-9a-fA-F]{64}$")) -> quoteCheck.exactQuoteSha256.lowercase(Locale.US)
+        quoteExact && matchedQuote.isNotBlank() -> TamperEvidentAuditLog.sha256Hex(matchedQuote)
+        else -> ""
+      }
+      val hasValidQuoteAnchor = quoteExact &&
+        exactQuoteSha.length == 64 &&
+        quotePage >= 1 &&
+        quoteStart >= 0 &&
+        quoteEnd > quoteStart
+
+      // 1. PRIMARY_TABLES: require structured table reconstruction or an anchored structured primary table block.
+      // Casual prose mentions like "see Table 1" WITHOUT structured table data remain NOT_INSPECTED.
+      val structuredTableAnchor = if (readiness.tablesAndFiguresDetectable) findStructuredPrimaryTableAnchor(manuscriptText) else null
+      val hasStructuredTableData = statAudit.twoByTwoTables.isNotEmpty() || statAudit.sampleFlowRecords.isNotEmpty()
+      val tableEvidence = when {
+        !readiness.tablesAndFiguresDetectable || !hasValidQuoteAnchor -> ChannelInspectionEvidence(
+          channel = InspectionChannel.PRIMARY_TABLES,
+          outcome = ChannelInspectionOutcome.NOT_INSPECTED,
+          artifactRef = "",
+          summary = "Primary table anchor not positively reconciled."
+        )
+        hasStructuredTableData -> ChannelInspectionEvidence(
+          channel = InspectionChannel.PRIMARY_TABLES,
+          outcome = ChannelInspectionOutcome.RULED_OUT_BY_EVIDENCE,
+          artifactRef = "$artifactId#PRIMARY_TABLES:p$quotePage[$quoteStart:$quoteEnd]",
+          summary = "Structured table reconstruction (${statAudit.twoByTwoTables.size} 2x2 table(s), ${statAudit.sampleFlowRecords.size} flow record(s)) reconciled against verbatim quote.",
+          sourceDigest = exactQuoteSha,
+          documentSha256 = manuscriptSha256,
+          pageNumber = quotePage,
+          section = quoteSection,
+          startOffset = quoteStart,
+          endOffset = quoteEnd,
+          exactQuoteSha256 = exactQuoteSha,
+          comparisonBasis = "Structured table extraction compared against verbatim source anchor on page $quotePage."
+        )
+        structuredTableAnchor != null -> ChannelInspectionEvidence(
+          channel = InspectionChannel.PRIMARY_TABLES,
+          outcome = ChannelInspectionOutcome.RULED_OUT_BY_EVIDENCE,
+          artifactRef = "$artifactId#PRIMARY_TABLES:p${structuredTableAnchor.pageNumber}[${structuredTableAnchor.startOffset}:${structuredTableAnchor.endOffset}]",
+          summary = "Structured primary table block verified at exact manuscript offsets.",
+          sourceDigest = structuredTableAnchor.sha256Hex,
+          documentSha256 = manuscriptSha256,
+          pageNumber = structuredTableAnchor.pageNumber,
+          section = structuredTableAnchor.section,
+          startOffset = structuredTableAnchor.startOffset,
+          endOffset = structuredTableAnchor.endOffset,
+          exactQuoteSha256 = structuredTableAnchor.sha256Hex,
+          comparisonBasis = "Verbatim structured primary table header and numeric row anchored on page ${structuredTableAnchor.pageNumber}."
+        )
+        else -> ChannelInspectionEvidence(
+          channel = InspectionChannel.PRIMARY_TABLES,
+          outcome = ChannelInspectionOutcome.NOT_INSPECTED,
+          artifactRef = "",
+          summary = "No structured primary table data reconciled (casual table mention is insufficient)."
+        )
       }
 
-      val hasFigureRef = Regex("""(?i)\bfig(?:ure)?\.?\s+\d+""").containsMatchIn(evidenceWindow)
-      val figureOutcome = when {
-        quoteExact && readiness.tablesAndFiguresDetectable && hasFigureRef -> ChannelInspectionOutcome.RULED_OUT_BY_EVIDENCE
-        quoteExact && imagesSentCount > 0 && Regex("""(?i)\bfig(?:ure)?\.?\s+\d+""").containsMatchIn(manuscriptText) ->
-          ChannelInspectionOutcome.RULED_OUT_BY_EVIDENCE
-        else -> ChannelInspectionOutcome.NOT_INSPECTED
+      // 2. FIGURES: require BOTH a structured quantitative figure caption anchor AND a matching
+      // verified PDF vision page record when vision images are present. Unrelated images + "Figure 1"
+      // text mentions ALWAYS remain NOT_INSPECTED.
+      val structuredFigureAnchor = if (readiness.tablesAndFiguresDetectable) findStructuredFigureCaptionAnchor(manuscriptText) else null
+      val matchingPdfPageRecord = if (structuredFigureAnchor != null &&
+        imagesSentCount > 0 &&
+        readiness.visionDigestVerified &&
+        recomputedVisionManifest != null
+      ) {
+        recomputedVisionManifest.pageRecords.firstOrNull { it.pageNumber == structuredFigureAnchor.pageNumber }
+      } else {
+        null
+      }
+      val figureEvidence = if (hasValidQuoteAnchor && structuredFigureAnchor != null && matchingPdfPageRecord != null) {
+        ChannelInspectionEvidence(
+          channel = InspectionChannel.FIGURES,
+          outcome = ChannelInspectionOutcome.RULED_OUT_BY_EVIDENCE,
+          artifactRef = "$artifactId#FIGURES:p${matchingPdfPageRecord.pageNumber}[${structuredFigureAnchor.startOffset}:${structuredFigureAnchor.endOffset}]",
+          summary = "Verified figure page bitmap (page ${matchingPdfPageRecord.pageNumber}) and quantitative figure caption anchored.",
+          sourceDigest = matchingPdfPageRecord.sha256Hex,
+          documentSha256 = manuscriptSha256,
+          pageNumber = matchingPdfPageRecord.pageNumber,
+          section = structuredFigureAnchor.section,
+          startOffset = structuredFigureAnchor.startOffset,
+          endOffset = structuredFigureAnchor.endOffset,
+          exactQuoteSha256 = structuredFigureAnchor.sha256Hex,
+          pdfPageRecordSha256 = matchingPdfPageRecord.sha256Hex,
+          comparisonBasis = "Structured quantitative figure caption bound to verified PDF page bitmap record on page ${matchingPdfPageRecord.pageNumber}."
+        )
+      } else {
+        ChannelInspectionEvidence(
+          channel = InspectionChannel.FIGURES,
+          outcome = ChannelInspectionOutcome.NOT_INSPECTED,
+          artifactRef = "",
+          summary = "Figure content not positively reconciled (requires verified page bitmap record bound to quantitative figure caption)."
+        )
       }
 
-      val suppBody = extractSupplementTextBody(manuscriptText)
-      val suppOutcome = when {
-        readiness.supplementStatus != SupplementStatus.PRESENT -> ChannelInspectionOutcome.NOT_INSPECTED
-        quoteExact && suppBody.length >= 40 && !Regex("""(?i)\b(?:sensitivity\s+analysis|alternative\s+model)\b""").containsMatchIn(suppBody) ->
-          ChannelInspectionOutcome.RULED_OUT_BY_EVIDENCE
-        readiness.supplementStatus == SupplementStatus.PRESENT -> ChannelInspectionOutcome.NOT_INSPECTED
-        else -> ChannelInspectionOutcome.NOT_INSPECTED
+      // 3. SUPPLEMENTS: NEVER pass via absence of "sensitivity analysis" / "alternative model" keywords.
+      // Require an anchored structured supplementary table/result block with positive quantitative reconciliation.
+      val structuredSuppAnchor = if (readiness.supplementStatus == SupplementStatus.PRESENT) {
+        findStructuredSupplementAnchor(manuscriptText)
+      } else {
+        null
+      }
+      val suppEvidence = if (hasValidQuoteAnchor && structuredSuppAnchor != null) {
+        ChannelInspectionEvidence(
+          channel = InspectionChannel.SUPPLEMENTS,
+          outcome = ChannelInspectionOutcome.RULED_OUT_BY_EVIDENCE,
+          artifactRef = "$artifactId#SUPPLEMENTS:p${structuredSuppAnchor.pageNumber}[${structuredSuppAnchor.startOffset}:${structuredSuppAnchor.endOffset}]",
+          summary = "Structured supplementary table/result anchor reconciled with primary estimate.",
+          sourceDigest = structuredSuppAnchor.sha256Hex,
+          documentSha256 = manuscriptSha256,
+          pageNumber = structuredSuppAnchor.pageNumber,
+          section = structuredSuppAnchor.section,
+          startOffset = structuredSuppAnchor.startOffset,
+          endOffset = structuredSuppAnchor.endOffset,
+          exactQuoteSha256 = structuredSuppAnchor.sha256Hex,
+          comparisonBasis = "Verbatim supplementary table/result block positively reconciled against primary finding on page ${structuredSuppAnchor.pageNumber}."
+        )
+      } else {
+        ChannelInspectionEvidence(
+          channel = InspectionChannel.SUPPLEMENTS,
+          outcome = ChannelInspectionOutcome.NOT_INSPECTED,
+          artifactRef = "",
+          summary = "Supplementary appendix not positively reconciled with structured quantitative evidence."
+        )
+      }
+
+      fun quoteAnchoredChannel(
+        channel: InspectionChannel,
+        outcome: ChannelInspectionOutcome,
+        refSuffix: String,
+        passSummary: String,
+        failSummary: String,
+        comparisonBasis: String
+      ): ChannelInspectionEvidence {
+        return if (outcome == ChannelInspectionOutcome.RULED_OUT_BY_EVIDENCE && hasValidQuoteAnchor) {
+          ChannelInspectionEvidence(
+            channel = channel,
+            outcome = outcome,
+            artifactRef = "$artifactId#$refSuffix:p$quotePage[$quoteStart:$quoteEnd]",
+            summary = passSummary,
+            sourceDigest = exactQuoteSha,
+            documentSha256 = manuscriptSha256,
+            pageNumber = quotePage,
+            section = quoteSection,
+            startOffset = quoteStart,
+            endOffset = quoteEnd,
+            exactQuoteSha256 = exactQuoteSha,
+            comparisonBasis = comparisonBasis
+          )
+        } else {
+          ChannelInspectionEvidence(
+            channel = channel,
+            outcome = if (hasValidQuoteAnchor) outcome else ChannelInspectionOutcome.NOT_INSPECTED,
+            artifactRef = "",
+            summary = failSummary
+          )
+        }
       }
 
       val scaleOutcome = when {
-        !quoteExact -> ChannelInspectionOutcome.NOT_INSPECTED
+        !hasValidQuoteAnchor -> ChannelInspectionOutcome.NOT_INSPECTED
         hasScaleLink || conflictingQualifier?.contains("scale", ignoreCase = true) == true || !propCompatible ->
           ChannelInspectionOutcome.AMBIGUOUS_OR_INCOMPATIBLE
         else -> ChannelInspectionOutcome.RULED_OUT_BY_EVIDENCE
       }
 
       val roundingOutcome = when {
-        !quoteExact || !toleranceExplicit -> ChannelInspectionOutcome.NOT_INSPECTED
+        !hasValidQuoteAnchor || !toleranceExplicit -> ChannelInspectionOutcome.NOT_INSPECTED
         else -> ChannelInspectionOutcome.RULED_OUT_BY_EVIDENCE
       }
 
       val adjustedOutcome = when {
-        !quoteExact -> ChannelInspectionOutcome.NOT_INSPECTED
+        !hasValidQuoteAnchor -> ChannelInspectionOutcome.NOT_INSPECTED
         hasAdjShiftLink || conflictingQualifier?.contains("weighted/imputed/propensity", ignoreCase = true) == true || !propCompatible ->
           ChannelInspectionOutcome.AMBIGUOUS_OR_INCOMPATIBLE
         else -> ChannelInspectionOutcome.RULED_OUT_BY_EVIDENCE
       }
 
       val subgroupOutcome = when {
-        !quoteExact -> ChannelInspectionOutcome.NOT_INSPECTED
+        !hasValidQuoteAnchor -> ChannelInspectionOutcome.NOT_INSPECTED
         hasSubgroupLink || !propCompatible -> ChannelInspectionOutcome.AMBIGUOUS_OR_INCOMPATIBLE
         else -> ChannelInspectionOutcome.RULED_OUT_BY_EVIDENCE
       }
@@ -5094,70 +5306,54 @@ class Reviewer2PipelineService {
         conflictingQualifier?.contains("Bayesian", ignoreCase = true) == true ||
         conflictingQualifier?.contains("one-sided", ignoreCase = true) == true
       val altOutcome = when {
-        !quoteExact -> ChannelInspectionOutcome.NOT_INSPECTED
+        !hasValidQuoteAnchor -> ChannelInspectionOutcome.NOT_INSPECTED
         altMethodConflict || !propCompatible || !assumptionsResolved -> ChannelInspectionOutcome.AMBIGUOUS_OR_INCOMPATIBLE
         else -> ChannelInspectionOutcome.RULED_OUT_BY_EVIDENCE
       }
 
-      fun channelDigest(channelName: String, payload: String): String =
-        TamperEvidentAuditLog.sha256Hex("channel_v1|$artifactId|$channelName|$payload")
-
       return listOf(
-        ChannelInspectionEvidence(
-          channel = InspectionChannel.PRIMARY_TABLES,
-          outcome = tableOutcome,
-          artifactRef = if (tableOutcome == ChannelInspectionOutcome.RULED_OUT_BY_EVIDENCE) "$artifactId#PRIMARY_TABLES" else "",
-          summary = if (tableOutcome == ChannelInspectionOutcome.RULED_OUT_BY_EVIDENCE) "Matched table anchor verified against source window." else "Primary table anchor not positively reconciled.",
-          sourceDigest = if (tableOutcome == ChannelInspectionOutcome.RULED_OUT_BY_EVIDENCE) channelDigest("PRIMARY_TABLES", evidenceWindow) else ""
-        ),
-        ChannelInspectionEvidence(
-          channel = InspectionChannel.FIGURES,
-          outcome = figureOutcome,
-          artifactRef = if (figureOutcome == ChannelInspectionOutcome.RULED_OUT_BY_EVIDENCE) "$artifactId#FIGURES" else "",
-          summary = if (figureOutcome == ChannelInspectionOutcome.RULED_OUT_BY_EVIDENCE) "Matched figure caption/region verified ($imagesSentCount image(s))." else "Figure content not positively reconciled.",
-          sourceDigest = if (figureOutcome == ChannelInspectionOutcome.RULED_OUT_BY_EVIDENCE) channelDigest("FIGURES", "$imagesSentCount|$evidenceWindow") else ""
-        ),
-        ChannelInspectionEvidence(
-          channel = InspectionChannel.SUPPLEMENTS,
-          outcome = suppOutcome,
-          artifactRef = if (suppOutcome == ChannelInspectionOutcome.RULED_OUT_BY_EVIDENCE) "$artifactId#SUPPLEMENTS" else "",
-          summary = if (suppOutcome == ChannelInspectionOutcome.RULED_OUT_BY_EVIDENCE) "Supplied supplement text inspected without alternative model." else "Supplementary appendix not positively verified.",
-          sourceDigest = if (suppOutcome == ChannelInspectionOutcome.RULED_OUT_BY_EVIDENCE) channelDigest("SUPPLEMENTS", suppBody) else ""
-        ),
-        ChannelInspectionEvidence(
+        tableEvidence,
+        figureEvidence,
+        suppEvidence,
+        quoteAnchoredChannel(
           channel = InspectionChannel.SCALE_TRANSFORMATIONS,
           outcome = scaleOutcome,
-          artifactRef = if (scaleOutcome == ChannelInspectionOutcome.RULED_OUT_BY_EVIDENCE) "$artifactId#SCALE" else "",
-          summary = if (scaleOutcome == ChannelInspectionOutcome.RULED_OUT_BY_EVIDENCE) "Scale and transformation match source proposition." else "Scale transformation conflict or unverified.",
-          sourceDigest = if (scaleOutcome == ChannelInspectionOutcome.RULED_OUT_BY_EVIDENCE) channelDigest("SCALE_TRANSFORMATIONS", evidenceWindow) else ""
+          refSuffix = "SCALE",
+          passSummary = "Scale and transformation match source proposition.",
+          failSummary = "Scale transformation conflict or unverified.",
+          comparisonBasis = "Typed proposition scale/unit compatibility verified against verbatim source quote on page $quotePage."
         ),
-        ChannelInspectionEvidence(
+        quoteAnchoredChannel(
           channel = InspectionChannel.ROUNDING_TOLERANCE,
           outcome = roundingOutcome,
-          artifactRef = if (roundingOutcome == ChannelInspectionOutcome.RULED_OUT_BY_EVIDENCE) "$artifactId#ROUNDING" else "",
-          summary = if (roundingOutcome == ChannelInspectionOutcome.RULED_OUT_BY_EVIDENCE) "Explicit rounding tolerance verified." else "Explicit rounding tolerance unavailable.",
-          sourceDigest = if (roundingOutcome == ChannelInspectionOutcome.RULED_OUT_BY_EVIDENCE) channelDigest("ROUNDING_TOLERANCE", evidenceWindow) else ""
+          refSuffix = "ROUNDING",
+          passSummary = "Explicit rounding tolerance verified.",
+          failSummary = "Explicit rounding tolerance unavailable.",
+          comparisonBasis = "Explicit numerical rounding tolerance verified against verbatim source quote on page $quotePage."
         ),
-        ChannelInspectionEvidence(
+        quoteAnchoredChannel(
           channel = InspectionChannel.ADJUSTED_MODELS,
           outcome = adjustedOutcome,
-          artifactRef = if (adjustedOutcome == ChannelInspectionOutcome.RULED_OUT_BY_EVIDENCE) "$artifactId#ADJUSTMENT" else "",
-          summary = if (adjustedOutcome == ChannelInspectionOutcome.RULED_OUT_BY_EVIDENCE) "Adjustment status verified against source quote." else "Adjustment/covariate conflict or unverified.",
-          sourceDigest = if (adjustedOutcome == ChannelInspectionOutcome.RULED_OUT_BY_EVIDENCE) channelDigest("ADJUSTED_MODELS", evidenceWindow) else ""
+          refSuffix = "ADJUSTMENT",
+          passSummary = "Adjustment status verified against source quote.",
+          failSummary = "Adjustment/covariate conflict or unverified.",
+          comparisonBasis = "Typed adjustment/covariate status verified against verbatim source quote on page $quotePage."
         ),
-        ChannelInspectionEvidence(
+        quoteAnchoredChannel(
           channel = InspectionChannel.SUBGROUP_SCOPE,
           outcome = subgroupOutcome,
-          artifactRef = if (subgroupOutcome == ChannelInspectionOutcome.RULED_OUT_BY_EVIDENCE) "$artifactId#SUBGROUP" else "",
-          summary = if (subgroupOutcome == ChannelInspectionOutcome.RULED_OUT_BY_EVIDENCE) "Overall vs subgroup scope verified." else "Subgroup scope conflict or unverified.",
-          sourceDigest = if (subgroupOutcome == ChannelInspectionOutcome.RULED_OUT_BY_EVIDENCE) channelDigest("SUBGROUP_SCOPE", evidenceWindow) else ""
+          refSuffix = "SUBGROUP",
+          passSummary = "Overall vs subgroup scope verified.",
+          failSummary = "Subgroup scope conflict or unverified.",
+          comparisonBasis = "Typed overall vs subgroup analysis population verified against verbatim source quote on page $quotePage."
         ),
-        ChannelInspectionEvidence(
+        quoteAnchoredChannel(
           channel = InspectionChannel.ALTERNATIVE_METHODS,
           outcome = altOutcome,
-          artifactRef = if (altOutcome == ChannelInspectionOutcome.RULED_OUT_BY_EVIDENCE) "$artifactId#ALT_METHODS" else "",
-          summary = if (altOutcome == ChannelInspectionOutcome.RULED_OUT_BY_EVIDENCE) "Alternative estimator/inference method ruled out." else "Alternative statistical method or unknown assumption present.",
-          sourceDigest = if (altOutcome == ChannelInspectionOutcome.RULED_OUT_BY_EVIDENCE) channelDigest("ALTERNATIVE_METHODS", evidenceWindow) else ""
+          refSuffix = "ALT_METHODS",
+          passSummary = "Alternative estimator/inference method ruled out.",
+          failSummary = "Alternative statistical method or unknown assumption present.",
+          comparisonBasis = "Estimator assumption contract and inference method verified against verbatim source quote on page $quotePage."
         )
       )
     }
@@ -5165,14 +5361,15 @@ class Reviewer2PipelineService {
     /**
      * P0-02 Per-finding quantitative adjudication & evidence-backed DiscrepancyCrossCheckChecklist.
      * Evaluates typed ScientificProposition compatibility on every NumericalReconstructionResult
-     * and builds positive ChannelInspectionEvidence across all 8 channels.
+     * and builds artifact-bound ChannelInspectionEvidence across all 8 channels.
      */
     internal fun evaluateQuantitativeFindingStatuses(
       manuscriptText: String,
       readiness: DocumentReadinessAssessment,
       statAudit: StatisticalAuditReport?,
       extractionConfidence: Int,
-      imagesSentCount: Int
+      imagesSentCount: Int,
+      recomputedVisionManifest: com.example.util.PdfVisionManifestResult? = null
     ): Pair<DiscrepancyCrossCheckChecklist, List<QuantitativeFindingStatus>> {
       if (statAudit == null) {
         val noAuditEvidence = InspectionChannel.entries.map { ch ->
@@ -5186,6 +5383,7 @@ class Reviewer2PipelineService {
         return DiscrepancyCrossCheckChecklist.fromEvidence(noAuditEvidence) to emptyList()
       }
 
+      val manuscriptSha256 = TamperEvidentAuditLog.sha256Hex(manuscriptText)
       val crossLinks = statAudit.crossLinks
       val hasAdjShiftLink = crossLinks.any { it.linkType == "ADJUSTED_UNADJUSTED_SHIFT" }
       val hasSubgroupLink = crossLinks.any { it.linkType == "SUBGROUP_EXCEEDS_TOTAL" }
@@ -5248,11 +5446,14 @@ class Reviewer2PipelineService {
         val channelEvidence = buildChannelInspectionEvidence(
           artifactId = rec.checkId,
           manuscriptText = manuscriptText,
-          evidenceWindow = recWindow,
+          manuscriptSha256 = manuscriptSha256,
+          quoteCheck = quoteCheck,
+          matchedQuote = rec.sourceEvidence,
+          fallbackSection = rec.section,
           readiness = readiness,
           statAudit = statAudit,
-          quoteExact = quoteCheck.matchKind == QuoteMatchKind.EXACT,
           imagesSentCount = imagesSentCount,
+          recomputedVisionManifest = recomputedVisionManifest,
           hasScaleLink = hasScaleLink,
           hasAdjShiftLink = hasAdjShiftLink,
           hasSubgroupLink = hasSubgroupLink,
@@ -5309,11 +5510,14 @@ class Reviewer2PipelineService {
         val dChannelEvidence = buildChannelInspectionEvidence(
           artifactId = d.findingId,
           manuscriptText = manuscriptText,
-          evidenceWindow = dWindow,
+          manuscriptSha256 = manuscriptSha256,
+          quoteCheck = quoteCheck,
+          matchedQuote = d.evidenceQuote,
+          fallbackSection = d.domainModule,
           readiness = readiness,
           statAudit = statAudit,
-          quoteExact = quoteCheck.matchKind == QuoteMatchKind.EXACT,
           imagesSentCount = imagesSentCount,
+          recomputedVisionManifest = recomputedVisionManifest,
           hasScaleLink = hasScaleLink,
           hasAdjShiftLink = hasAdjShiftLink,
           hasSubgroupLink = hasSubgroupLink,
@@ -5350,8 +5554,8 @@ class Reviewer2PipelineService {
             cl.channelEvidence.firstOrNull { it.channel == channel }
           }
           val allPassed = perChannel.isNotEmpty() &&
-            perChannel.all { it.outcome == ChannelInspectionOutcome.RULED_OUT_BY_EVIDENCE }
-          val firstBlocking = perChannel.firstOrNull { it.outcome != ChannelInspectionOutcome.RULED_OUT_BY_EVIDENCE }
+            perChannel.all { it.outcome == ChannelInspectionOutcome.RULED_OUT_BY_EVIDENCE && it.isPositiveVerifiedRecord() }
+          val firstBlocking = perChannel.firstOrNull { it.outcome != ChannelInspectionOutcome.RULED_OUT_BY_EVIDENCE || !it.isPositiveVerifiedRecord() }
           if (allPassed) {
             perChannel.first()
           } else {

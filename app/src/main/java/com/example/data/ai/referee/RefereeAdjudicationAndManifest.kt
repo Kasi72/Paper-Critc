@@ -166,13 +166,55 @@ data class AttestationPublicKey(
 }
 
 /**
- * Registry of pinned backend signing public keys.
+ * Distinct cryptographic verification states for [ServerAttestation].
+ * Separates [EXPIRED_ATTESTATION] and [REVOKED_KEY] from [UNVERIFIED_OR_PROVISIONAL] so stale
+ * server-signed reports cannot masquerade as current verified outputs and expose a revalidation path.
+ */
+enum class AttestationVerificationState(val displayLabel: String) {
+  VERIFIED_ACTIVE("Server-Attested (Active)"),
+  EXPIRED_ATTESTATION("Server Attestation Expired — Revalidation Required"),
+  REVOKED_KEY("Attestation Signing Key Revoked"),
+  UNVERIFIED_OR_PROVISIONAL("Client-Generated Appraisal — No Server Attestation")
+}
+
+data class AttestationVerificationResult(
+  val state: AttestationVerificationState,
+  val attestation: ServerAttestation?,
+  val detail: String
+) {
+  val keyId: String
+    get() = attestation?.keyId.orEmpty()
+
+  val issuer: String
+    get() = attestation?.issuer.orEmpty()
+
+  val isCurrentlyVerified: Boolean
+    get() = state == AttestationVerificationState.VERIFIED_ACTIVE
+
+  val isExpiredAttestation: Boolean
+    get() = state == AttestationVerificationState.EXPIRED_ATTESTATION
+}
+
+/**
+ * Registry of pinned backend signing public keys with rotation & revocation support.
  * Fails closed by default when no production public key is pinned so that unattested/forged
  * client payloads can NEVER pass cryptographic verification.
  */
 class AttestationKeyRegistry(
   private val keys: List<AttestationPublicKey>
 ) {
+  fun allKeys(): List<AttestationPublicKey> = keys.toList()
+
+  fun isEmpty(): Boolean = keys.isEmpty()
+
+  fun findKeyIgnoringRevocation(issuer: String, keyId: String): AttestationPublicKey? =
+    keys.firstOrNull {
+      it.issuer == issuer.trim() && it.keyId == keyId.trim()
+    }
+
+  fun isKeyRevoked(issuer: String, keyId: String): Boolean =
+    findKeyIgnoringRevocation(issuer, keyId)?.revoked == true
+
   fun findValidKey(issuer: String, keyId: String, nowMs: Long): AttestationPublicKey? =
     keys.firstOrNull {
       it.issuer == issuer.trim() &&
@@ -180,10 +222,28 @@ class AttestationKeyRegistry(
         it.isActiveAt(nowMs)
     }
 
+  /**
+   * Produces a rotated/updated registry by adding/updating [rotatedKeys] and marking every key
+   * listed in [revokedKeyIds] as revoked without dropping audit visibility of revoked pins.
+   */
+  fun applyRotationAndRevocation(
+    rotatedKeys: List<AttestationPublicKey>,
+    revokedKeyIds: Set<String> = emptySet()
+  ): AttestationKeyRegistry {
+    val merged = linkedMapOf<Pair<String, String>, AttestationPublicKey>()
+    keys.forEach { k -> merged[k.issuer to k.keyId] = k }
+    rotatedKeys.forEach { k -> merged[k.issuer to k.keyId] = k }
+    val finalKeys = merged.values.map { k ->
+      if (k.keyId in revokedKeyIds) k.copy(revoked = true) else k
+    }
+    return AttestationKeyRegistry(finalKeys)
+  }
+
   companion object {
     /**
-     * Production default registry. Contains no private key material and fails closed unless
-     * populated with pinned KMS/backend public keys via [fromPublicKeys] or [configureDefault].
+     * Production default registry. Initialized at startup by [AttestationKeyRegistryLoader] from
+     * versioned app resources (`R.raw.attestation_keyring`) and optional build-time public pins.
+     * Contains zero private key material and fails closed if empty.
      */
     @Volatile
     var DEFAULT: AttestationKeyRegistry = AttestationKeyRegistry(emptyList())
@@ -195,6 +255,142 @@ class AttestationKeyRegistry(
     fun configureDefault(keys: List<AttestationPublicKey>) {
       DEFAULT = AttestationKeyRegistry(keys.toList())
     }
+
+    fun applyDefaultRotationAndRevocation(
+      rotatedKeys: List<AttestationPublicKey>,
+      revokedKeyIds: Set<String> = emptySet()
+    ) {
+      DEFAULT = DEFAULT.applyRotationAndRevocation(rotatedKeys, revokedKeyIds)
+    }
+  }
+}
+
+/**
+ * Production public-key registry loader.
+ * Parses versioned JSON keyrings (`R.raw.attestation_keyring`), validates every X.509 SPKI ECDSA
+ * P-256 public key structurally via JCA [java.security.KeyFactory], merges optional build-time
+ * public-key pins/revocations, and configures [AttestationKeyRegistry.DEFAULT].
+ */
+object AttestationKeyRegistryLoader {
+  @Volatile
+  var productionInitialized: Boolean = false
+    private set
+
+  fun isValidEcSpkiPublicKey(spkiPublicKeyBase64: String): Boolean = runCatching {
+    val cleanBase64 = spkiPublicKeyBase64
+      .replace("-----BEGIN PUBLIC KEY-----", "")
+      .replace("-----END PUBLIC KEY-----", "")
+      .replace(Regex("""\s+"""), "")
+    val keyBytes = ServerAttestation.decodeBase64(cleanBase64) ?: return false
+    val keyFactory = java.security.KeyFactory.getInstance("EC")
+    keyFactory.generatePublic(java.security.spec.X509EncodedKeySpec(keyBytes)) != null
+  }.getOrDefault(false)
+
+  fun parseKeyringJson(
+    rawJson: String,
+    extraRevokedKeyIds: Set<String> = emptySet()
+  ): List<AttestationPublicKey> {
+    if (rawJson.isBlank()) return emptyList()
+    return runCatching {
+      val root = JSONObject(rawJson)
+      val defaultIssuer = root.optString("issuer", "paper-critic-backend").trim()
+      val revokedSet = mutableSetOf<String>().apply { addAll(extraRevokedKeyIds) }
+      val revokedArr = root.optJSONArray("revokedKeyIds")
+      if (revokedArr != null) {
+        for (i in 0 until revokedArr.length()) {
+          revokedArr.optString(i).trim().takeIf { it.isNotBlank() }?.let { revokedSet.add(it) }
+        }
+      }
+      val keysArr = root.optJSONArray("keys") ?: return emptyList()
+      buildList {
+        for (i in 0 until keysArr.length()) {
+          val ko = keysArr.optJSONObject(i) ?: continue
+          val keyId = ko.optString("keyId", "").trim()
+          val issuer = ko.optString("issuer", defaultIssuer).trim()
+          val alg = ko.optString("algorithm", "SHA256withECDSA").trim()
+          val spki = ko.optString("spkiPublicKeyBase64", "").trim()
+          if (keyId.isBlank() || issuer.isBlank() || alg != "SHA256withECDSA") continue
+          if (!isValidEcSpkiPublicKey(spki)) continue
+          val revoked = ko.optBoolean("revoked", false) || keyId in revokedSet
+          add(
+            AttestationPublicKey(
+              keyId = keyId,
+              issuer = issuer,
+              algorithm = alg,
+              spkiPublicKeyBase64 = spki,
+              notBeforeMs = ko.optLong("notBeforeMs", 0L),
+              notAfterMs = ko.optLong("notAfterMs", Long.MAX_VALUE),
+              revoked = revoked
+            )
+          )
+        }
+      }
+    }.getOrDefault(emptyList())
+  }
+
+  fun initializeProductionRegistry(
+    context: android.content.Context,
+    buildConfigPublicKeySpkiB64: String = "",
+    buildConfigKeyId: String = "pc-attest-2026-p256-v1",
+    buildConfigIssuer: String = "paper-critic-backend",
+    buildConfigRevokedKeyIds: String = ""
+  ): AttestationKeyRegistry {
+    val extraRevoked = buildConfigRevokedKeyIds
+      .split(",")
+      .map { it.trim() }
+      .filter { it.isNotBlank() && !it.equals("NONE", ignoreCase = true) }
+      .toSet()
+
+    val resourceJson = runCatching {
+      context.resources.openRawResource(com.example.R.raw.attestation_keyring)
+        .bufferedReader(Charsets.UTF_8)
+        .use { it.readText() }
+    }.getOrDefault("")
+
+    val parsedFromResource = parseKeyringJson(resourceJson, extraRevoked)
+    var registry = AttestationKeyRegistry.fromPublicKeys(parsedFromResource)
+
+    val trimmedOverride = buildConfigPublicKeySpkiB64.trim().takeUnless { it.equals("NONE", ignoreCase = true) }.orEmpty()
+    if (trimmedOverride.isNotBlank() && isValidEcSpkiPublicKey(trimmedOverride)) {
+      val overrideKey = AttestationPublicKey(
+        keyId = buildConfigKeyId.trim().ifBlank { "pc-attest-2026-p256-v1" },
+        issuer = buildConfigIssuer.trim().ifBlank { "paper-critic-backend" },
+        algorithm = "SHA256withECDSA",
+        spkiPublicKeyBase64 = trimmedOverride,
+        revoked = buildConfigKeyId.trim() in extraRevoked
+      )
+      registry = registry.applyRotationAndRevocation(listOf(overrideKey), extraRevoked)
+    } else if (extraRevoked.isNotEmpty()) {
+      registry = registry.applyRotationAndRevocation(emptyList(), extraRevoked)
+    }
+
+    AttestationKeyRegistry.configureDefault(registry.allKeys())
+    productionInitialized = true
+    return registry
+  }
+
+  fun ensureProductionInitialized(
+    context: android.content.Context,
+    buildConfigPublicKeySpkiB64: String = "",
+    buildConfigKeyId: String = "pc-attest-2026-p256-v1",
+    buildConfigIssuer: String = "paper-critic-backend",
+    buildConfigRevokedKeyIds: String = ""
+  ): AttestationKeyRegistry {
+    if (productionInitialized && !AttestationKeyRegistry.DEFAULT.isEmpty()) {
+      return AttestationKeyRegistry.DEFAULT
+    }
+    return initializeProductionRegistry(
+      context = context,
+      buildConfigPublicKeySpkiB64 = buildConfigPublicKeySpkiB64,
+      buildConfigKeyId = buildConfigKeyId,
+      buildConfigIssuer = buildConfigIssuer,
+      buildConfigRevokedKeyIds = buildConfigRevokedKeyIds
+    )
+  }
+
+  fun resetForTesting() {
+    productionInitialized = false
+    AttestationKeyRegistry.configureDefault(emptyList())
   }
 }
 
@@ -265,66 +461,114 @@ data class ServerAttestation(
   ).joinToString("\n")
 
   /**
-   * Full cryptographic verification: validates expiry, key registry pinning/revocation,
-   * ASN.1 DER ECDSA P-256 signature over [canonicalSigningPayload], and exact equality on every
-   * bound immutable field supplied in [expected].
+   * Detailed cryptographic verification separating [AttestationVerificationState.VERIFIED_ACTIVE],
+   * [AttestationVerificationState.EXPIRED_ATTESTATION], [AttestationVerificationState.REVOKED_KEY],
+   * and [AttestationVerificationState.UNVERIFIED_OR_PROVISIONAL].
+   * Tampered or unsigned payloads NEVER receive [AttestationVerificationState.EXPIRED_ATTESTATION].
+   */
+  fun evaluateVerificationState(
+    expected: ExpectedAttestationBinding,
+    keyRegistry: AttestationKeyRegistry = AttestationKeyRegistry.DEFAULT,
+    nowMs: Long = System.currentTimeMillis()
+  ): AttestationVerificationResult {
+    fun fail(detail: String) = AttestationVerificationResult(
+      state = AttestationVerificationState.UNVERIFIED_OR_PROVISIONAL,
+      attestation = this,
+      detail = detail
+    )
+
+    if (issuer.isBlank() || keyId.isBlank() || ownerUid.isBlank() || jobId.isBlank() || analysisId.isBlank()) {
+      return fail("Missing required attestation identity fields.")
+    }
+    if (algorithm != "SHA256withECDSA") return fail("Unsupported attestation algorithm '$algorithm'.")
+    if (attestedAtMs <= 0L || expiresAtMs <= attestedAtMs) return fail("Invalid attestation timestamp bounds.")
+    if (schemaVersion < 5) return fail("Unsupported schemaVersion $schemaVersion.")
+    if (!HEX64_REGEX.matches(manuscriptSha256.trim())) return fail("Invalid manuscriptSha256.")
+    if (!HEX64_REGEX.matches(auditCommitment.trim())) return fail("Invalid auditCommitment.")
+    if (replicationCodeSha256.isNotBlank() && !HEX64_REGEX.matches(replicationCodeSha256.trim())) return fail("Invalid replicationCodeSha256.")
+    if (pdfVisionDigestSha256.isNotBlank() && !HEX64_REGEX.matches(pdfVisionDigestSha256.trim())) return fail("Invalid pdfVisionDigestSha256.")
+    if (findingsChecksum.isNotBlank() && !HEX64_REGEX.matches(findingsChecksum.trim())) return fail("Invalid findingsChecksum.")
+    if (narrativeChecksum.isNotBlank() && !HEX64_REGEX.matches(narrativeChecksum.trim())) return fail("Invalid narrativeChecksum.")
+    if (validationStatus !in setOf("VERIFIED", "ADJUDICATED_WITH_CAVEATS")) return fail("Invalid attested validationStatus.")
+    if (refereeDecision.isBlank() || verdict.isBlank()) return fail("Missing refereeDecision or verdict.")
+    if (!DER_SIGNATURE_HEX_REGEX.matches(signatureHex.trim())) return fail("Malformed DER ECDSA signature hex.")
+
+    if (expected.ownerUid.isNotBlank() && ownerUid != expected.ownerUid.trim()) return fail("ownerUid binding mismatch.")
+    if (expected.jobId.isNotBlank() && jobId != expected.jobId.trim()) return fail("jobId binding mismatch.")
+    if (expected.analysisId.isNotBlank() && analysisId != expected.analysisId.trim()) return fail("analysisId binding mismatch.")
+    if (expected.manuscriptSha256.isNotBlank() && !manuscriptSha256.equals(expected.manuscriptSha256.trim(), ignoreCase = true)) {
+      return fail("manuscriptSha256 binding mismatch.")
+    }
+    if (expected.replicationCodeSha256.isNotBlank() && !replicationCodeSha256.equals(expected.replicationCodeSha256.trim(), ignoreCase = true)) {
+      return fail("replicationCodeSha256 binding mismatch.")
+    }
+    if (expected.pdfVisionDigestSha256.isNotBlank() && !pdfVisionDigestSha256.equals(expected.pdfVisionDigestSha256.trim(), ignoreCase = true)) {
+      return fail("pdfVisionDigestSha256 binding mismatch.")
+    }
+    if (expected.auditCommitment.isNotBlank() && !auditCommitment.equals(expected.auditCommitment.trim(), ignoreCase = true)) {
+      return fail("auditCommitment binding mismatch.")
+    }
+    if (expected.findingsChecksum.isNotBlank() && !findingsChecksum.equals(expected.findingsChecksum.trim(), ignoreCase = true)) {
+      return fail("findingsChecksum binding mismatch.")
+    }
+    if (expected.narrativeChecksum.isNotBlank() && !narrativeChecksum.equals(expected.narrativeChecksum.trim(), ignoreCase = true)) {
+      return fail("narrativeChecksum binding mismatch.")
+    }
+    if (expected.refereeDecision.isNotBlank() && refereeDecision != expected.refereeDecision.trim()) return fail("refereeDecision binding mismatch.")
+    if (expected.verdict.isNotBlank() && verdict != expected.verdict.trim()) return fail("verdict binding mismatch.")
+    if (expected.validationStatus.isNotBlank() && validationStatus != expected.validationStatus.trim()) return fail("validationStatus binding mismatch.")
+    if (expected.schemaVersion != null && schemaVersion != expected.schemaVersion) return fail("schemaVersion binding mismatch.")
+
+    val candidateKey = keyRegistry.findKeyIgnoringRevocation(issuer = issuer, keyId = keyId)
+      ?: return fail("No pinned public key found for issuer='$issuer', keyId='$keyId'.")
+    if (candidateKey.algorithm != algorithm) return fail("Pinned key algorithm mismatch.")
+    if (candidateKey.revoked) {
+      return AttestationVerificationResult(
+        state = AttestationVerificationState.REVOKED_KEY,
+        attestation = this,
+        detail = "Signing key '$keyId' has been revoked; revalidation with an active server key is required."
+      )
+    }
+
+    val sigOk = verifyEcdsaSignature(
+      canonicalPayload = canonicalSigningPayload(),
+      signatureHex = signatureHex.trim(),
+      spkiPublicKeyBase64 = candidateKey.spkiPublicKeyBase64
+    )
+    if (!sigOk) {
+      return fail("ECDSA P-256 signature verification failed.")
+    }
+
+    if (nowMs > expiresAtMs) {
+      return AttestationVerificationResult(
+        state = AttestationVerificationState.EXPIRED_ATTESTATION,
+        attestation = this,
+        detail = "Authentic server attestation signed by '$keyId' expired at epoch $expiresAtMs; revalidate on server before citing as current."
+      )
+    }
+    if (!candidateKey.isActiveAt(nowMs)) {
+      return AttestationVerificationResult(
+        state = AttestationVerificationState.EXPIRED_ATTESTATION,
+        attestation = this,
+        detail = "Pinned signing key '$keyId' is outside its validity window; server revalidation required."
+      )
+    }
+
+    return AttestationVerificationResult(
+      state = AttestationVerificationState.VERIFIED_ACTIVE,
+      attestation = this,
+      detail = "Cryptographically verified ECDSA P-256 server attestation (keyId=$keyId)."
+    )
+  }
+
+  /**
+   * Full cryptographic verification: returns true ONLY when state is [AttestationVerificationState.VERIFIED_ACTIVE].
    */
   fun verify(
     expected: ExpectedAttestationBinding,
     keyRegistry: AttestationKeyRegistry = AttestationKeyRegistry.DEFAULT,
     nowMs: Long = System.currentTimeMillis()
-  ): Boolean {
-    if (issuer.isBlank() || keyId.isBlank() || ownerUid.isBlank() || jobId.isBlank() || analysisId.isBlank()) {
-      return false
-    }
-    if (algorithm != "SHA256withECDSA") return false
-    if (attestedAtMs <= 0L || expiresAtMs <= attestedAtMs || nowMs > expiresAtMs) return false
-    if (schemaVersion < 5) return false
-    if (!HEX64_REGEX.matches(manuscriptSha256.trim())) return false
-    if (!HEX64_REGEX.matches(auditCommitment.trim())) return false
-    if (replicationCodeSha256.isNotBlank() && !HEX64_REGEX.matches(replicationCodeSha256.trim())) return false
-    if (pdfVisionDigestSha256.isNotBlank() && !HEX64_REGEX.matches(pdfVisionDigestSha256.trim())) return false
-    if (findingsChecksum.isNotBlank() && !HEX64_REGEX.matches(findingsChecksum.trim())) return false
-    if (narrativeChecksum.isNotBlank() && !HEX64_REGEX.matches(narrativeChecksum.trim())) return false
-    if (validationStatus !in setOf("VERIFIED", "ADJUDICATED_WITH_CAVEATS")) return false
-    if (refereeDecision.isBlank() || verdict.isBlank()) return false
-    if (!DER_SIGNATURE_HEX_REGEX.matches(signatureHex.trim())) return false
-
-    if (expected.ownerUid.isNotBlank() && ownerUid != expected.ownerUid.trim()) return false
-    if (expected.jobId.isNotBlank() && jobId != expected.jobId.trim()) return false
-    if (expected.analysisId.isNotBlank() && analysisId != expected.analysisId.trim()) return false
-    if (expected.manuscriptSha256.isNotBlank() && !manuscriptSha256.equals(expected.manuscriptSha256.trim(), ignoreCase = true)) {
-      return false
-    }
-    if (expected.replicationCodeSha256.isNotBlank() && !replicationCodeSha256.equals(expected.replicationCodeSha256.trim(), ignoreCase = true)) {
-      return false
-    }
-    if (expected.pdfVisionDigestSha256.isNotBlank() && !pdfVisionDigestSha256.equals(expected.pdfVisionDigestSha256.trim(), ignoreCase = true)) {
-      return false
-    }
-    if (expected.auditCommitment.isNotBlank() && !auditCommitment.equals(expected.auditCommitment.trim(), ignoreCase = true)) {
-      return false
-    }
-    if (expected.findingsChecksum.isNotBlank() && !findingsChecksum.equals(expected.findingsChecksum.trim(), ignoreCase = true)) {
-      return false
-    }
-    if (expected.narrativeChecksum.isNotBlank() && !narrativeChecksum.equals(expected.narrativeChecksum.trim(), ignoreCase = true)) {
-      return false
-    }
-    if (expected.refereeDecision.isNotBlank() && refereeDecision != expected.refereeDecision.trim()) return false
-    if (expected.verdict.isNotBlank() && verdict != expected.verdict.trim()) return false
-    if (expected.validationStatus.isNotBlank() && validationStatus != expected.validationStatus.trim()) return false
-    if (expected.schemaVersion != null && schemaVersion != expected.schemaVersion) return false
-
-    val pinnedKey = keyRegistry.findValidKey(issuer = issuer, keyId = keyId, nowMs = nowMs) ?: return false
-    if (pinnedKey.algorithm != algorithm) return false
-
-    return verifyEcdsaSignature(
-      canonicalPayload = canonicalSigningPayload(),
-      signatureHex = signatureHex.trim(),
-      spkiPublicKeyBase64 = pinnedKey.spkiPublicKeyBase64
-    )
-  }
+  ): Boolean = evaluateVerificationState(expected, keyRegistry, nowMs).isCurrentlyVerified
 
   /**
    * Convenience overload that delegates to full cryptographic verification.
@@ -490,18 +734,27 @@ data class ServerAttestation(
     }
 
     /**
-     * Verifies that [review]'s stored [ServerAttestation] is cryptographically signed by a trusted
-     * backend key AND matches EVERY immutable review field (owner, analysisId, manuscript digest,
-     * replication code digest, PDF vision digest, audit commitment, findings checksum, narrative
-     * checksum, referee decision, verdict, validation status, and schema version).
+     * Evaluates the full [AttestationVerificationResult] for [review], distinguishing
+     * [AttestationVerificationState.VERIFIED_ACTIVE], [AttestationVerificationState.EXPIRED_ATTESTATION],
+     * [AttestationVerificationState.REVOKED_KEY], and [AttestationVerificationState.UNVERIFIED_OR_PROVISIONAL].
      */
-    fun verifyForReview(
+    fun evaluateVerificationStateForReview(
       review: com.example.data.model.PaperReview,
       keyRegistry: AttestationKeyRegistry = AttestationKeyRegistry.DEFAULT,
       nowMs: Long = System.currentTimeMillis()
-    ): Boolean {
-      val parsed = fromJson(review.serverAttestationJson) ?: return false
-      val manifest = AnalysisManifest.fromJson(review.analysisManifestJson) ?: return false
+    ): AttestationVerificationResult {
+      val parsed = fromJson(review.serverAttestationJson)
+        ?: return AttestationVerificationResult(
+          state = AttestationVerificationState.UNVERIFIED_OR_PROVISIONAL,
+          attestation = null,
+          detail = "No server attestation payload attached to this review."
+        )
+      val manifest = AnalysisManifest.fromJson(review.analysisManifestJson)
+        ?: return AttestationVerificationResult(
+          state = AttestationVerificationState.UNVERIFIED_OR_PROVISIONAL,
+          attestation = parsed,
+          detail = "Missing or malformed AnalysisManifest prevents attestation binding verification."
+        )
       val findingsDigest = if (review.findingsChecksum.isNotBlank()) {
         review.findingsChecksum
       } else if (review.structuredFindingsJson.isNotBlank()) {
@@ -516,7 +769,7 @@ data class ServerAttestation(
         mathAuditReport = review.mathAuditReport,
         editorNote = review.editorNote
       )
-      return parsed.verify(
+      return parsed.evaluateVerificationState(
         expected = ExpectedAttestationBinding(
           ownerUid = review.userId,
           analysisId = manifest.analysisId,
@@ -535,6 +788,16 @@ data class ServerAttestation(
         nowMs = nowMs
       )
     }
+
+    /**
+     * Verifies that [review]'s stored [ServerAttestation] is cryptographically signed by a trusted
+     * active backend key AND matches EVERY immutable review field.
+     */
+    fun verifyForReview(
+      review: com.example.data.model.PaperReview,
+      keyRegistry: AttestationKeyRegistry = AttestationKeyRegistry.DEFAULT,
+      nowMs: Long = System.currentTimeMillis()
+    ): Boolean = evaluateVerificationStateForReview(review, keyRegistry, nowMs).isCurrentlyVerified
   }
 }
 

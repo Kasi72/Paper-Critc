@@ -1,0 +1,37 @@
+{
+  "schemaVersion": 1,
+  "issuer": "paper-critic-backend",
+  "keyringVersion": "2026.11.28-v1",
+  "revokedKeyIds": [
+    "pc-attest-2025-p256-revoked"
+  ],
+  "keys": [
+    {
+      "keyId": "pc-attest-2026-p256-v1",
+      "issuer": "paper-critic-backend",
+      "algorithm": "SHA256withECDSA",
+      "spkiPublicKeyBase64": "MFkwEwYHKoZIzj0CAQYIKoZIzj0DAQcDQgAEaT9YigaLZih1psX33xdMTztf3CYlVegr3WrR02XjhA46t+KK1zeT/ub7bm9tuLviI3vSqHLgvSMNJ3Y8fXAc7Q==",
+      "notBeforeMs": 1700000000000,
+      "notAfterMs": 2208988800000,
+      "revoked": false
+    },
+    {
+      "keyId": "pc-attest-2026-p256-v2",
+      "issuer": "paper-critic-backend",
+      "algorithm": "SHA256withECDSA",
+      "spkiPublicKeyBase64": "MFkwEwYHKoZIzj0CAQYIKoZIzj0DAQcDQgAES7jPKx1TO5Q7BlvUlefPcMx9OLpt5iqb8u7aexb/jHQBwUpAv3GNBPeNAYyzMjEifhPRaBgNk+NV+QSyj/hUSg==",
+      "notBeforeMs": 1700000000000,
+      "notAfterMs": 2208988800000,
+      "revoked": false
+    },
+    {
+      "keyId": "pc-attest-2025-p256-revoked",
+      "issuer": "paper-critic-backend",
+      "algorithm": "SHA256withECDSA",
+      "spkiPublicKeyBase64": "MFkwEwYHKoZIzj0CAQYIKoZIzj0DAQcDQgAEvbF1qxAKfJ07taYPIGKIOSFYlFK2jUIBt5/ZdBtADZHr3fQGUEIFPdD3nGAAvwBi2NVBvwK0t+KsvcFBXtS7sg==",
+      "notBeforeMs": 1700000000000,
+      "notAfterMs": 2208988800000,
+      "revoked": true
+    }
+  ]
+}

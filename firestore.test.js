@@ -728,14 +728,33 @@ test("Referee provenance, manifest, abstention, auditCommitment immutability, an
     )
   );
 
-  // Hardened analysis_jobs/{jobId} rules (nonce, attemptCount, consent freshness, future expiresAt)
-  const jobsCol = aliceDb.collection("users").doc(ALICE_UID).collection("analysis_jobs");
+  // Immutable owner-isolated manuscript_uploads/{uploadId} rules
+  const uploadsCol = aliceDb.collection("users").doc(ALICE_UID).collection("manuscript_uploads");
   const nowMs = Date.now();
+  const validUpload = {
+    userId: ALICE_UID,
+    uploadId: "upload_001",
+    manuscriptText: "Methods: Randomized controlled trial of 400 adults comparing Drug A vs placebo.\nResults: HR 0.72 (95% CI 0.56 to 0.92, p = 0.01).",
+    declaredManuscriptSha256: "a".repeat(64),
+    createdAt: new Date(nowMs - 3000),
+    retentionDeleteAfter: new Date(nowMs + 7 * 24 * 60 * 60 * 1000),
+  };
+  await assertSucceeds(uploadsCol.doc("upload_001").set(validUpload));
+  // Uploads are immutable after creation (prevents post-consent tampering)
+  await assertFails(uploadsCol.doc("upload_001").update({ manuscriptText: "Tampered manuscript body text here." }));
+  // Bob cannot read Alice's manuscript upload
+  await assertFails(
+    bobDb.collection("users").doc(ALICE_UID).collection("manuscript_uploads").doc("upload_001").get()
+  );
+
+  // Hardened analysis_jobs/{jobId} rules (owner-bound manuscriptUploadPath, nonce, attemptCount, consent freshness, future expiresAt)
+  const jobsCol = aliceDb.collection("users").doc(ALICE_UID).collection("analysis_jobs");
   const validJob = {
     userId: ALICE_UID,
     jobId: "job_001",
     status: "PENDING",
     manuscriptSha256: "a".repeat(64),
+    manuscriptUploadPath: `users/${ALICE_UID}/manuscript_uploads/upload_001`,
     consentDigestAtApproval: "b".repeat(64),
     reviewMode: "POST_PUBLICATION_APPRAISAL",
     nonce: "nonce_secure_random_123456",
@@ -746,6 +765,17 @@ test("Referee provenance, manifest, abstention, auditCommitment immutability, an
     retentionDeleteAfter: new Date(nowMs + 7 * 24 * 60 * 60 * 1000),
   };
   await assertSucceeds(jobsCol.doc("job_001").set(validJob));
+  // Missing manuscriptUploadPath MUST fail
+  const { manuscriptUploadPath: _omit, ...jobWithoutUpload } = validJob;
+  await assertFails(jobsCol.doc("job_no_upload").set({ ...jobWithoutUpload, jobId: "job_no_upload" }));
+  // Cross-user manuscriptUploadPath MUST fail
+  await assertFails(
+    jobsCol.doc("job_cross_upload").set({
+      ...validJob,
+      jobId: "job_cross_upload",
+      manuscriptUploadPath: `users/${BOB_UID}/manuscript_uploads/upload_001`,
+    })
+  );
   await assertFails(
     jobsCol.doc("job_bad_status").set({ ...validJob, jobId: "job_bad_status", status: "COMPLETED" })
   );
@@ -790,6 +820,7 @@ test("Referee provenance, manifest, abstention, auditCommitment immutability, an
   await assertFails(noncesCol.doc("nonce_secure_random_123456").get());
   await assertFails(noncesCol.get());
 
+  await assertSucceeds(uploadsCol.doc("upload_001").delete());
   await assertSucceeds(jobsCol.doc("job_001").delete());
   await assertSucceeds(maxRef.delete());
   await assertSucceeds(provRef.delete());

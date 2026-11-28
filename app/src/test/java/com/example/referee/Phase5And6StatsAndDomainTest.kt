@@ -147,15 +147,39 @@ class Phase5And6StatsAndDomainTest {
       )
     )
 
-    // With verified anchors, compatible estimand, and full 8-channel positive SHA-256 evidence -> CONFIRMED_ERROR
-    val completeChecklist = DiscrepancyCrossCheckChecklist.fromEvidence(
+    // Bare sourceDigest without real document/quote/coordinate binding MUST fail closed
+    val syntheticOnlyChecklist = DiscrepancyCrossCheckChecklist.fromEvidence(
       InspectionChannel.entries.map { ch ->
         ChannelInspectionEvidence(
           channel = ch,
           outcome = ChannelInspectionOutcome.RULED_OUT_BY_EVIDENCE,
           artifactRef = "ART-${ch.name}",
-          summary = "Positive inspection ruled out alternative explanation on ${ch.displayLabel}.",
+          summary = "Synthetic wrapper digest without coordinates.",
           sourceDigest = "d".repeat(64)
+        )
+      }
+    )
+    assertFalse("Synthetic digest without artifact coordinates must fail closed", syntheticOnlyChecklist.allChannelsChecked)
+
+    // With verified anchors, compatible estimand, and full 8-channel real artifact-bound SHA-256 evidence -> CONFIRMED_ERROR
+    val docSha = "a".repeat(64)
+    val quoteSha = "d".repeat(64)
+    val completeChecklist = DiscrepancyCrossCheckChecklist.fromEvidence(
+      InspectionChannel.entries.map { ch ->
+        ChannelInspectionEvidence(
+          channel = ch,
+          outcome = ChannelInspectionOutcome.RULED_OUT_BY_EVIDENCE,
+          artifactRef = "ART-${ch.name}:p2[10:48]",
+          summary = "Positive inspection ruled out alternative explanation on ${ch.displayLabel}.",
+          sourceDigest = quoteSha,
+          documentSha256 = docSha,
+          pageNumber = 2,
+          section = "Results",
+          startOffset = 10,
+          endOffset = 48,
+          exactQuoteSha256 = quoteSha,
+          pdfPageRecordSha256 = if (ch == InspectionChannel.FIGURES) quoteSha else "",
+          comparisonBasis = "Structured ${ch.displayLabel} figure/table comparison against exact quote."
         )
       }
     )

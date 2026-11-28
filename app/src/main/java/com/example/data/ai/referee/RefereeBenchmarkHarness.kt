@@ -103,6 +103,11 @@ object RefereeBenchmarkHarness {
       )
     )
 
+    val cleanDocSha = TamperEvidentAuditLog.sha256Hex(cleanMethodsText)
+    val cleanQuote = "Table 1 summarizes primary 90-day mortality among 200 randomized patients: HR 0.82 (95% CI 0.70 to 0.96, p = 0.014)."
+    val cleanQuoteStart = cleanMethodsText.indexOf(cleanQuote).coerceAtLeast(0)
+    val cleanQuoteEnd = cleanQuoteStart + cleanQuote.length
+    val cleanQuoteSha = TamperEvidentAuditLog.sha256Hex(cleanQuote)
     val positiveChecklist = DiscrepancyCrossCheckChecklist.fromEvidence(
       InspectionChannel.entries.map { ch ->
         ChannelInspectionEvidence(
@@ -110,7 +115,14 @@ object RefereeBenchmarkHarness {
           outcome = ChannelInspectionOutcome.RULED_OUT_BY_EVIDENCE,
           artifactRef = "fx-01#${ch.name}",
           summary = "Fixture verified channel ${ch.displayLabel}.",
-          sourceDigest = TamperEvidentAuditLog.sha256Hex("fx-01|${ch.name}|$cleanMethodsText")
+          sourceDigest = cleanQuoteSha,
+          documentSha256 = cleanDocSha,
+          pageNumber = 1,
+          section = "Results",
+          startOffset = cleanQuoteStart,
+          endOffset = cleanQuoteEnd,
+          exactQuoteSha256 = cleanQuoteSha,
+          comparisonBasis = "Internal benchmark fixture: structured ${ch.displayLabel} figure/table/model comparison against verbatim Results quote."
         )
       }
     )

@@ -216,22 +216,29 @@ object DocumentReadinessEvaluator {
     val refMatch = REFERENCES_HEADER_REGEX.findAll(trimmed).lastOrNull()
     val referencesSeparated = refMatch != null && refMatch.range.first >= (trimmed.length * 0.25).toInt()
 
-    // PDF vision pages must be cryptographically bound via a recomputed manifest or non-blank
-    // recomputed SHA-256 digest matching both caller-supplied digest and coverage provenance.
-    // A blank recomputed digest NEVER verifies attached bitmaps.
+    // PDF vision pages MUST be cryptographically bound via a non-null recomputed
+    // PdfVisionManifestResult whenever attachedBitmapCount > 0. Bare caller-supplied
+    // recomputedVisionDigestSha256 strings without a structured manifest NEVER verify bitmaps.
     val normalizedProvidedDigest = pdfVisionDigestSha256.trim().lowercase(Locale.US)
     val coverageDigest = coverageReport?.pdfVisionDigestSha256?.trim()?.lowercase(Locale.US).orEmpty()
-    val normalizedRecomputedDigest = (recomputedVisionManifest?.sha256Hex ?: recomputedVisionDigestSha256)
-      .trim()
-      .lowercase(Locale.US)
-    val manifestRecordsValid = if (recomputedVisionManifest == null) {
+    val normalizedExplicitRecomputedString = recomputedVisionDigestSha256.trim().lowercase(Locale.US)
+    val manifestDigest = recomputedVisionManifest?.sha256Hex?.trim()?.lowercase(Locale.US).orEmpty()
+    val manifestRecordsValid = if (attachedBitmapCount <= 0) {
       true
+    } else if (recomputedVisionManifest == null) {
+      false
     } else {
       val orderedPageNums = recomputedVisionManifest.pageRecords.map { it.pageNumber }
       val expectedPages = coverageReport?.visionPageNumbers.orEmpty()
+      val uniquePageNums = orderedPageNums.distinct().size == orderedPageNums.size
+      val explicitStringMatches = normalizedExplicitRecomputedString.isBlank() ||
+        normalizedExplicitRecomputedString == manifestDigest
       recomputedVisionManifest.visionEnabled &&
         recomputedVisionManifest.bitmapCount == attachedBitmapCount &&
         recomputedVisionManifest.pageRecords.size == attachedBitmapCount &&
+        uniquePageNums &&
+        explicitStringMatches &&
+        PdfVisionHasher.isValidSha256Hex(manifestDigest) &&
         recomputedVisionManifest.pageRecords.all { rec ->
           rec.pageNumber > 0 &&
             rec.width > 0 &&
@@ -244,11 +251,10 @@ object DocumentReadinessEvaluator {
       true
     } else {
       val validProvided = PdfVisionHasher.isValidSha256Hex(normalizedProvidedDigest)
-      val validRecomputed = PdfVisionHasher.isValidSha256Hex(normalizedRecomputedDigest)
-      val recomputedMatches = validRecomputed && normalizedRecomputedDigest == normalizedProvidedDigest
+      val recomputedMatches = manifestRecordsValid && manifestDigest == normalizedProvidedDigest
       val coverageMatches = coverageDigest.isBlank() ||
         (PdfVisionHasher.isValidSha256Hex(coverageDigest) && coverageDigest == normalizedProvidedDigest)
-      validProvided && recomputedMatches && coverageMatches && manifestRecordsValid
+      validProvided && recomputedMatches && coverageMatches
     }
     val visionPagesBound = if (attachedBitmapCount <= 0) {
       true

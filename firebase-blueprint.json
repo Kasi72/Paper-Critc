@@ -300,6 +300,22 @@
           "type": "string",
           "description": "64-hex SHA-256 digest of manuscript content"
         },
+        "manuscriptUploadPath": {
+          "type": "string",
+          "description": "Owner-bound Firestore document path to immutable ManuscriptUpload payload (users/{userId}/manuscript_uploads/{uploadId})"
+        },
+        "replicationCodeSha256": {
+          "type": "string",
+          "description": "Optional 64-hex SHA-256 digest of attached replication code"
+        },
+        "pdfVisionDigestSha256": {
+          "type": "string",
+          "description": "Optional 64-hex SHA-256 digest of PDF page vision manifest"
+        },
+        "revalidationOfReviewId": {
+          "type": "string",
+          "description": "Optional existing review ID requesting fresh server attestation revalidation"
+        },
         "consentDigestAtApproval": {
           "type": "string",
           "description": "64-hex SHA-256 digest of remote inference consent snapshot"
@@ -320,6 +336,11 @@
         "leaseOwner": {
           "type": "string",
           "description": "Server-assigned Cloud Function worker lease identifier"
+        },
+        "leaseExpiresAt": {
+          "type": "string",
+          "format": "date-time",
+          "description": "Server-managed lease expiration timestamp enabling atomic stale-RUNNING reclamation"
         },
         "createdAt": {
           "type": "string",
@@ -359,6 +380,7 @@
         "jobId",
         "status",
         "manuscriptSha256",
+        "manuscriptUploadPath",
         "consentDigestAtApproval",
         "reviewMode",
         "nonce",
@@ -367,6 +389,43 @@
         "consentApprovedAt",
         "expiresAt"
       ]
+    },
+    "ManuscriptUpload": {
+      "title": "ManuscriptUpload",
+      "description": "Immutable owner-isolated manuscript content and optional PDF vision manifest uploaded for server-side referee execution and digest recomputation.",
+      "type": "object",
+      "properties": {
+        "userId": {
+          "type": "string",
+          "description": "Owner UID"
+        },
+        "uploadId": {
+          "type": "string",
+          "description": "Unique upload identifier"
+        },
+        "manuscriptText": {
+          "type": "string",
+          "description": "Full manuscript text verified server-side against declaredManuscriptSha256"
+        },
+        "replicationCodeText": {
+          "type": "string",
+          "description": "Optional replication script text"
+        },
+        "pdfVisionManifestJson": {
+          "type": "string",
+          "description": "Optional canonical PDF vision page-hash manifest JSON"
+        },
+        "declaredManuscriptSha256": {
+          "type": "string",
+          "description": "64-hex SHA-256 digest of manuscriptText"
+        },
+        "createdAt": {
+          "type": "string",
+          "format": "date-time",
+          "description": "Upload creation timestamp"
+        }
+      },
+      "required": ["userId", "uploadId", "manuscriptText", "declaredManuscriptSha256", "createdAt"]
     },
     "AnalysisNonce": {
       "title": "AnalysisNonce",
@@ -402,11 +461,17 @@
       },
       "description": "Per-user subcollection of critical journal paper reviews and source-anchored appraisal dossiers. Client creates are restricted to provisional/unattested states; VERIFIED reviews are written exclusively by the backend Admin SDK worker."
     },
+    "/users/{userId}/manuscript_uploads/{uploadId}": {
+      "schema": {
+        "$ref": "#/entities/ManuscriptUpload"
+      },
+      "description": "Immutable owner-isolated manuscript upload objects referenced by AnalysisJobs for server-side SHA-256 recomputation and referee execution."
+    },
     "/users/{userId}/analysis_jobs/{jobId}": {
       "schema": {
         "$ref": "#/entities/AnalysisJob"
       },
-      "description": "Per-user subcollection of server-orchestrated referee analysis jobs with expiry, nonce replay protection, and consent freshness bounds."
+      "description": "Per-user subcollection of server-orchestrated referee analysis jobs with expiry, nonce replay protection, owner-bound upload reference, and consent freshness bounds."
     },
     "/users/{userId}/analysis_nonces/{nonce}": {
       "schema": {

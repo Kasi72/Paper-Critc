@@ -279,8 +279,16 @@ object ReleaseReadinessEvaluator {
       coverageReport = DocumentCoverageReport.forCompleteText(benchFixtures.first().input.manuscriptText),
       attachedBitmapCount = 1,
       pdfVisionDigestSha256 = "a".repeat(64),
-      recomputedVisionDigestSha256 = ""
+      recomputedVisionDigestSha256 = "a".repeat(64),
+      recomputedVisionManifest = null
     ).visionDigestVerified
+    val syntheticChannelRejected = !ChannelInspectionEvidence(
+      channel = InspectionChannel.SUPPLEMENTS,
+      outcome = ChannelInspectionOutcome.RULED_OUT_BY_EVIDENCE,
+      artifactRef = "GATE-12#SUPPLEMENTS",
+      summary = "Synthetic channel wrapper digest",
+      sourceDigest = TamperEvidentAuditLog.sha256Hex("channel_v1|GATE-12|SUPPLEMENTS|synthetic")
+    ).isPositiveVerifiedRecord()
     val clientStatus = Reviewer2PipelineService.computeValidationStatus(
       resolvedVerdict = "HIGH_CREDIBILITY",
       adjudicatedFindings = listOf(
@@ -306,6 +314,7 @@ object ReleaseReadinessEvaluator {
       forgedRejected &&
       bareBooleanChecklistRejected &&
       blankRecomputedVisionRejected &&
+      syntheticChannelRejected &&
       failClosedManifest?.consentVerified == false &&
       failClosedReadiness?.visionPagesBound == false
     results.add(
@@ -313,7 +322,7 @@ object ReleaseReadinessEvaluator {
         12,
         "Trust Boundary, Cryptographic Fail-Closed & Release Verification",
         architectureDocPresent && pipelineAvailable && trustBoundaryOk,
-        "architectureDocPresent=$architectureDocPresent, clientStatus=$clientStatus, forgedRejected=$forgedRejected, bareChecklistRejected=$bareBooleanChecklistRejected, blankVisionRejected=$blankRecomputedVisionRejected"
+        "architectureDocPresent=$architectureDocPresent, clientStatus=$clientStatus, forgedRejected=$forgedRejected, bareChecklistRejected=$bareBooleanChecklistRejected, visionBypassRejected=$blankRecomputedVisionRejected, syntheticChannelRejected=$syntheticChannelRejected"
       )
     )
 

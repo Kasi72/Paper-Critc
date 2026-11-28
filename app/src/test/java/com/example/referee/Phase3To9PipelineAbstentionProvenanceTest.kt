@@ -148,9 +148,17 @@ class Phase3To9PipelineAbstentionProvenanceTest {
         ChannelInspectionEvidence(
           channel = ch,
           outcome = ChannelInspectionOutcome.RULED_OUT_BY_EVIDENCE,
-          artifactRef = "ART-${ch.name}",
+          artifactRef = "ART-${ch.name}:p1[0:40]",
           summary = "Verified positive inspection on ${ch.displayLabel}.",
-          sourceDigest = "e".repeat(64)
+          sourceDigest = "e".repeat(64),
+          documentSha256 = "f".repeat(64),
+          pageNumber = 1,
+          section = "Results",
+          startOffset = 0,
+          endOffset = 40,
+          exactQuoteSha256 = "e".repeat(64),
+          pdfPageRecordSha256 = if (ch == InspectionChannel.FIGURES) "e".repeat(64) else "",
+          comparisonBasis = "Structured ${ch.displayLabel} figure/table comparison against exact quote."
         )
       }
     ),

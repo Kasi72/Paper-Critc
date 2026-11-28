@@ -8,7 +8,9 @@
     "node": "20"
   },
   "scripts": {
-    "test": "node --test test/jobWorker.test.js"
+    "test": "node --test test/jobWorker.test.js test/emulatorIntegration.test.js",
+    "test:unit": "node --test test/jobWorker.test.js",
+    "test:emulator": "node --test test/emulatorIntegration.test.js"
   },
   "dependencies": {
     "firebase-admin": "^13.0.0",

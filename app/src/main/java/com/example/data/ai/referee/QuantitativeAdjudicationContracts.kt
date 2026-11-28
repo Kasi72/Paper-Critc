@@ -48,13 +48,55 @@ data class ChannelInspectionEvidence(
   val outcome: ChannelInspectionOutcome,
   val artifactRef: String,
   val summary: String,
-  val sourceDigest: String = ""
+  val sourceDigest: String = "",
+  val documentSha256: String = "",
+  val pageNumber: Int = 0,
+  val section: String = "",
+  val startOffset: Int = -1,
+  val endOffset: Int = -1,
+  val exactQuoteSha256: String = "",
+  val pdfPageRecordSha256: String = "",
+  val comparisonBasis: String = ""
 ) {
-  fun isPositiveVerifiedRecord(): Boolean =
-    outcome == ChannelInspectionOutcome.RULED_OUT_BY_EVIDENCE &&
-      artifactRef.isNotBlank() &&
-      summary.isNotBlank() &&
-      HEX64_REGEX.matches(sourceDigest.trim())
+  /**
+   * Positive verification requires real artifact-bound digests and source coordinates:
+   * - [documentSha256] MUST be a valid 64-hex SHA-256 of the inspected source manuscript.
+   * - Either an exact verbatim quote anchor ([exactQuoteSha256], [pageNumber] >= 1, [section],
+   *   [startOffset] >= 0, [endOffset] > [startOffset]) OR a verified PDF page record anchor
+   *   ([pdfPageRecordSha256], [pageNumber] >= 1) MUST be present.
+   * - [sourceDigest] MUST strictly equal a real artifact hash ([exactQuoteSha256],
+   *   [pdfPageRecordSha256], or [documentSha256]) — synthetic wrapper digests (e.g.
+   *   `sha256("channel_v1|...")`) fail closed.
+   * - [comparisonBasis] MUST document the concrete structured comparison performed.
+   */
+  fun isPositiveVerifiedRecord(): Boolean {
+    if (outcome != ChannelInspectionOutcome.RULED_OUT_BY_EVIDENCE) return false
+    if (artifactRef.isBlank() || summary.isBlank() || comparisonBasis.isBlank()) return false
+    val normalizedSource = sourceDigest.trim().lowercase(java.util.Locale.US)
+    val normalizedDoc = documentSha256.trim().lowercase(java.util.Locale.US)
+    val normalizedQuote = exactQuoteSha256.trim().lowercase(java.util.Locale.US)
+    val normalizedPdfPage = pdfPageRecordSha256.trim().lowercase(java.util.Locale.US)
+    if (!HEX64_REGEX.matches(normalizedSource) || !HEX64_REGEX.matches(normalizedDoc)) return false
+
+    val hasQuoteAnchor = HEX64_REGEX.matches(normalizedQuote) &&
+      pageNumber >= 1 &&
+      section.isNotBlank() &&
+      startOffset >= 0 &&
+      endOffset > startOffset
+    val hasPdfPageAnchor = HEX64_REGEX.matches(normalizedPdfPage) && pageNumber >= 1
+    if (!hasQuoteAnchor && !hasPdfPageAnchor) return false
+
+    val boundToRealArtifactDigest = (hasQuoteAnchor && normalizedSource == normalizedQuote) ||
+      (hasPdfPageAnchor && normalizedSource == normalizedPdfPage) ||
+      (hasQuoteAnchor && normalizedSource == normalizedDoc)
+    if (!boundToRealArtifactDigest) return false
+
+    if (channel == InspectionChannel.FIGURES && !hasPdfPageAnchor) {
+      // Non-vision figure reconciliation still requires an explicit structured figure caption anchor.
+      if (!hasQuoteAnchor || !comparisonBasis.contains("figure", ignoreCase = true)) return false
+    }
+    return true
+  }
 
   companion object {
     private val HEX64_REGEX = Regex("^[0-9a-fA-F]{64}$")
@@ -70,7 +112,8 @@ data class ChannelInspectionEvidence(
  * Security / epistemic invariant: bare boolean flags with empty [channelEvidence] NEVER satisfy
  * [allChannelsChecked]. Every channel must have exactly one positive [ChannelInspectionEvidence]
  * record with [ChannelInspectionOutcome.RULED_OUT_BY_EVIDENCE], non-blank [artifactRef], non-blank
- * [summary], and a valid 64-hex SHA-256 [ChannelInspectionEvidence.sourceDigest].
+ * [summary], non-blank [ChannelInspectionEvidence.comparisonBasis], valid artifact coordinates, and
+ * a [ChannelInspectionEvidence.sourceDigest] matching a real artifact SHA-256 digest.
  */
 data class DiscrepancyCrossCheckChecklist(
   val primaryTablesChecked: Boolean = false,

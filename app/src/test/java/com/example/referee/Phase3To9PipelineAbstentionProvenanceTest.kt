@@ -5,12 +5,15 @@ import com.example.data.ai.referee.AbstentionTrigger
 import com.example.data.ai.referee.AnalysisManifest
 import com.example.data.ai.referee.AppraisalDomain
 import com.example.data.ai.referee.AutonomousRefereeOrchestrator
+import com.example.data.ai.referee.ChannelInspectionEvidence
+import com.example.data.ai.referee.ChannelInspectionOutcome
 import com.example.data.ai.referee.DiscrepancyCrossCheckChecklist
 import com.example.data.ai.referee.DocumentReadiness
 import com.example.data.ai.referee.DocumentReadinessAssessment
 import com.example.data.ai.referee.DomainAppraisalReport
 import com.example.data.ai.referee.DomainCriterionEvaluation
 import com.example.data.ai.referee.DomainCriterionRating
+import com.example.data.ai.referee.InspectionChannel
 import com.example.data.ai.referee.InterPassDisagreement
 import com.example.data.ai.referee.LocalReferenceCleanupHook
 import com.example.data.ai.referee.PassComparisonInput
@@ -140,15 +143,16 @@ class Phase3To9PipelineAbstentionProvenanceTest {
     llmFindings = findings,
     passComparisons = passes,
     quantitativeStatuses = quantStatuses,
-    crossCheckChecklist = DiscrepancyCrossCheckChecklist(
-      primaryTablesChecked = true,
-      figuresChecked = true,
-      supplementsChecked = true,
-      scaleTransformationsChecked = true,
-      roundingToleranceChecked = true,
-      adjustedModelsChecked = true,
-      subgroupScopeChecked = true,
-      alternativeMethodsChecked = true
+    crossCheckChecklist = DiscrepancyCrossCheckChecklist.fromEvidence(
+      InspectionChannel.entries.map { ch ->
+        ChannelInspectionEvidence(
+          channel = ch,
+          outcome = ChannelInspectionOutcome.RULED_OUT_BY_EVIDENCE,
+          artifactRef = "ART-${ch.name}",
+          summary = "Verified positive inspection on ${ch.displayLabel}.",
+          sourceDigest = "e".repeat(64)
+        )
+      }
     ),
     domainAppraisal = domainAppraisal,
     unexpectedProviderFallback = unexpectedFallback,

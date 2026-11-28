@@ -152,16 +152,48 @@ class EnterpriseAndScientificTruthGateTest {
   // =========================================================================
   @Test
   fun p0_02_computeValidationStatus_blocksVerifiedForEmptyLedgerOrLowExtraction() {
-    val validAttestation = com.example.data.ai.referee.ServerAttestation(
-      issuer = "papercritic-referee-signer",
-      keyId = "k-2026-11",
-      analysisId = "ana-p0-02",
-      manuscriptSha256 = "a".repeat(64),
-      auditCommitment = "b".repeat(64),
-      validationStatus = "VERIFIED",
-      attestedAtMs = 1_700_000_000_000L,
-      signatureHex = "c".repeat(64)
+    val keyPair = java.security.KeyPairGenerator.getInstance("EC").apply {
+      initialize(java.security.spec.ECGenParameterSpec("secp256r1"))
+    }.generateKeyPair()
+    val spkiBase64 = java.util.Base64.getEncoder().encodeToString(keyPair.public.encoded)
+    val nowMs = 1_700_000_000_000L
+    val keyRegistry = com.example.data.ai.referee.AttestationKeyRegistry.fromPublicKeys(
+      listOf(
+        com.example.data.ai.referee.AttestationPublicKey(
+          keyId = "k-2026-11",
+          issuer = "papercritic-referee-signer",
+          spkiPublicKeyBase64 = spkiBase64
+        )
+      )
     )
+
+    fun signTestAttestation(validationStatus: String): com.example.data.ai.referee.ServerAttestation {
+      val draft = com.example.data.ai.referee.ServerAttestation(
+        issuer = "papercritic-referee-signer",
+        keyId = "k-2026-11",
+        ownerUid = "uid-p0-02",
+        jobId = "job-p0-02",
+        analysisId = "ana-p0-02",
+        manuscriptSha256 = "a".repeat(64),
+        auditCommitment = "b".repeat(64),
+        refereeDecision = "VERIFIED_NO_MAJOR_CONCERNS",
+        verdict = "MINOR_REVISION",
+        validationStatus = validationStatus,
+        schemaVersion = 5,
+        attestedAtMs = nowMs - 1_000L,
+        expiresAtMs = nowMs + 60_000L,
+        signatureHex = ""
+      )
+      val sig = java.security.Signature.getInstance("SHA256withECDSA").apply {
+        initSign(keyPair.private)
+        update(draft.canonicalSigningPayload().toByteArray(Charsets.UTF_8))
+      }.sign()
+      return draft.copy(signatureHex = com.example.data.ai.referee.ServerAttestation.encodeHex(sig))
+    }
+
+    val validCaveatsAttestation = signTestAttestation("ADJUDICATED_WITH_CAVEATS")
+    val validVerifiedAttestation = signTestAttestation("VERIFIED")
+
     val emptyWithProse = Reviewer2PipelineService.computeValidationStatus(
       resolvedVerdict = "MINOR_REVISION",
       adjudicatedFindings = emptyList(),
@@ -170,7 +202,9 @@ class EnterpriseAndScientificTruthGateTest {
       wasPromptTrimmed = false,
       extractionConfidence = 5,
       hasSubstantiveEditorialProse = true,
-      serverAttestation = validAttestation.copy(validationStatus = "ADJUDICATED_WITH_CAVEATS")
+      serverAttestation = validCaveatsAttestation,
+      keyRegistry = keyRegistry,
+      nowMs = nowMs
     )
     assertEquals("ADJUDICATED_WITH_CAVEATS", emptyWithProse)
 
@@ -189,7 +223,9 @@ class EnterpriseAndScientificTruthGateTest {
       wasPromptTrimmed = false,
       extractionConfidence = 3,
       hasSubstantiveEditorialProse = true,
-      serverAttestation = validAttestation.copy(validationStatus = "ADJUDICATED_WITH_CAVEATS")
+      serverAttestation = validCaveatsAttestation,
+      keyRegistry = keyRegistry,
+      nowMs = nowMs
     )
     assertEquals("ADJUDICATED_WITH_CAVEATS", lowExtraction)
 
@@ -201,9 +237,26 @@ class EnterpriseAndScientificTruthGateTest {
       wasPromptTrimmed = false,
       extractionConfidence = 5,
       hasSubstantiveEditorialProse = true,
-      serverAttestation = validAttestation
+      serverAttestation = validVerifiedAttestation,
+      keyRegistry = keyRegistry,
+      nowMs = nowMs
     )
     assertEquals("VERIFIED", cleanVerified)
+
+    // Forged hex signature MUST fail closed -> PROVISIONAL
+    val forgedSignature = Reviewer2PipelineService.computeValidationStatus(
+      resolvedVerdict = "MINOR_REVISION",
+      adjudicatedFindings = listOf(verifiedFinding),
+      anyJsonRepaired = false,
+      omittedOrPartialPromptPagesCount = 0,
+      wasPromptTrimmed = false,
+      extractionConfidence = 5,
+      hasSubstantiveEditorialProse = true,
+      serverAttestation = validVerifiedAttestation.copy(signatureHex = "c".repeat(140)),
+      keyRegistry = keyRegistry,
+      nowMs = nowMs
+    )
+    assertEquals("PROVISIONAL", forgedSignature)
 
     val unattestedClientRun = Reviewer2PipelineService.computeValidationStatus(
       resolvedVerdict = "MINOR_REVISION",
@@ -213,7 +266,9 @@ class EnterpriseAndScientificTruthGateTest {
       wasPromptTrimmed = false,
       extractionConfidence = 5,
       hasSubstantiveEditorialProse = true,
-      serverAttestation = null
+      serverAttestation = null,
+      keyRegistry = keyRegistry,
+      nowMs = nowMs
     )
     assertEquals("PROVISIONAL", unattestedClientRun)
 
@@ -1054,14 +1109,37 @@ class EnterpriseAndScientificTruthGateTest {
     )
     assertFalse("10-page scanned PDF without bound vision digest must be blocked", unboundGate.isReady)
 
-    val fullGate = Reviewer2PipelineService.evaluateDocumentReadinessGate(
+    val tenBitmaps = (1..10).map { idx ->
+      Bitmap.createBitmap(2, 2, Bitmap.Config.ARGB_8888).apply {
+        eraseColor(android.graphics.Color.rgb(180 + idx, 200, 210))
+      }
+    }
+    val tenManifest = com.example.util.PdfVisionHasher.computeManifest(
+      bitmaps = tenBitmaps,
+      visionEnabled = true,
+      selectedPageIndices = (1..10).toList()
+    )
+
+    val missingBitmapsGate = Reviewer2PipelineService.evaluateDocumentReadinessGate(
       manuscriptText = "PDF MANUSCRIPT (SCANNED / IMAGE-BASED): ten_page_scan.pdf",
-      coverageReport = scanned10Coverage.copy(visionPagesAttached = 10),
+      coverageReport = scanned10Coverage.copy(visionPagesAttached = 10, visionPageNumbers = (1..10).toList()),
       attachedBitmapCount = 10,
       useExternalTextOnlyProvider = false,
-      pdfVisionDigestSha256 = "d".repeat(64)
+      pdfVisionDigestSha256 = tenManifest.sha256Hex,
+      pdfPageBitmaps = emptyList()
     )
-    assertTrue("10-page scanned PDF with all 10 page images attached and bound digest passes multimodal readiness gate", fullGate.isReady)
+    assertFalse("Digest without recomputed bitmaps must fail closed", missingBitmapsGate.isReady)
+
+    val fullGate = Reviewer2PipelineService.evaluateDocumentReadinessGate(
+      manuscriptText = "PDF MANUSCRIPT (SCANNED / IMAGE-BASED): ten_page_scan.pdf",
+      coverageReport = scanned10Coverage.copy(visionPagesAttached = 10, visionPageNumbers = (1..10).toList()),
+      attachedBitmapCount = 10,
+      useExternalTextOnlyProvider = false,
+      pdfVisionDigestSha256 = tenManifest.sha256Hex,
+      pdfPageBitmaps = tenBitmaps
+    )
+    assertTrue("10-page scanned PDF with all 10 page images attached and recomputed digest passes multimodal readiness gate", fullGate.isReady)
+    tenBitmaps.forEach { it.recycle() }
   }
 
   @Test

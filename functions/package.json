@@ -1,0 +1,17 @@
+{
+  "name": "paper-critic-functions",
+  "description": "Trusted backend Cloud Functions worker for Paper Critic AnalysisJob execution and ECDSA P-256 ServerAttestation signing.",
+  "version": "1.0.0",
+  "private": true,
+  "main": "index.js",
+  "engines": {
+    "node": "20"
+  },
+  "scripts": {
+    "test": "node --test test/jobWorker.test.js"
+  },
+  "dependencies": {
+    "firebase-admin": "^13.0.0",
+    "firebase-functions": "^6.0.0"
+  }
+}

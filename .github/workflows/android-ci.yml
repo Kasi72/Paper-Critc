@@ -98,11 +98,12 @@ jobs:
           --tests "com.example.Phase9TrustValidationRevisionTest"
           --tests "com.example.Phase10PdfIdentityApplicabilityTest"
 
-      - name: Run Robolectric & End-to-End Integration Test Suites
+      - name: Run Robolectric, Referee & End-to-End Integration Test Suites
         run: >
           ./gradlew :app:testDebugUnitTest --no-daemon
           --tests "com.example.ExampleRobolectricTest"
           --tests "com.example.EnterpriseAndScientificTruthGateTest"
+          --tests "com.example.referee.*"
 
       - name: Run Android Lint
         run: ./gradlew :app:lintDebug --no-daemon
@@ -192,6 +193,9 @@ jobs:
 
       - name: Install Firestore Rules Test Runner Dependency
         run: npm install --no-save --no-audit --no-fund @firebase/rules-unit-testing
+
+      - name: Run Backend Cloud Functions Worker & Cryptographic Signer Tests (Node)
+        run: node --test functions/test/jobWorker.test.js
 
       - name: Run Firestore Security Rules Emulator Suite (Node)
         run: npx --yes firebase-tools emulators:exec --only firestore "node --test firestore.test.js"

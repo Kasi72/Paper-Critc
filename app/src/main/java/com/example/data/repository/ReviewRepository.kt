@@ -147,8 +147,19 @@ class ReviewRepository(
       ).getOrThrow()
     }
 
+    val clientSafeReview = if (review.validationStatus.uppercase(Locale.US) in setOf("VERIFIED", "ADJUDICATED_WITH_CAVEATS") ||
+      review.serverAttestationJson.isNotBlank()
+    ) {
+      review.copy(
+        validationStatus = "PROVISIONAL",
+        serverAttestationJson = ""
+      )
+    } else {
+      review
+    }
+
     val payload = buildFirestorePayload(
-      review = review,
+      review = clientSafeReview,
       uid = uid,
       createdAtValue = createdAtValue,
       updatedAtValue = updatedAtValue,
@@ -777,6 +788,95 @@ class ReviewRepository(
         "refereeCoverageJson" to review.refereeCoverageJson.trim().take(4000).ifBlank { "{}" }
       )
       return basePayload
+    }
+
+    /**
+     * Builds a hardened, rule-compliant `analysis_jobs/{jobId}` payload with cryptographic
+     * replay-protection nonce, consent freshness timestamp, job expiration, and retention TTL.
+     */
+    internal fun buildAnalysisJobPayload(
+      uid: String,
+      jobId: String,
+      manuscriptSha256: String,
+      consentDigestAtApproval: String,
+      reviewMode: ReviewMode,
+      nonce: String,
+      consentApprovedAt: Timestamp,
+      expiresAt: Timestamp,
+      createdAtValue: Any = FieldValue.serverTimestamp(),
+      retentionDeleteAfter: Timestamp? = null
+    ): Map<String, Any> {
+      require(HEX64_REGEX.matches(manuscriptSha256.trim())) { "manuscriptSha256 must be 64-char hex." }
+      require(HEX64_REGEX.matches(consentDigestAtApproval.trim())) { "consentDigestAtApproval must be 64-char hex." }
+      require(NONCE_REGEX.matches(nonce.trim())) { "nonce must be 16-128 URL-safe characters." }
+      val payload = mutableMapOf<String, Any>(
+        "userId" to uid,
+        "jobId" to jobId,
+        "status" to "PENDING",
+        "manuscriptSha256" to manuscriptSha256.trim().lowercase(Locale.US),
+        "consentDigestAtApproval" to consentDigestAtApproval.trim().lowercase(Locale.US),
+        "reviewMode" to reviewMode.name,
+        "nonce" to nonce.trim(),
+        "attemptCount" to 0,
+        "createdAt" to createdAtValue,
+        "consentApprovedAt" to consentApprovedAt,
+        "expiresAt" to expiresAt
+      )
+      if (retentionDeleteAfter != null) {
+        payload["retentionDeleteAfter"] = retentionDeleteAfter
+      }
+      return payload
+    }
+
+    private val HEX64_REGEX = Regex("^[0-9a-fA-F]{64}$")
+    private val NONCE_REGEX = Regex("^[a-zA-Z0-9_\\-]{16,128}$")
+
+    fun generateSecureNonce(): String {
+      val bytes = ByteArray(24)
+      java.security.SecureRandom().nextBytes(bytes)
+      return bytes.joinToString("") { "%02x".format(it) }
+    }
+  }
+
+  /**
+   * Enqueues a server-attested analysis job under `users/{uid}/analysis_jobs/{jobId}` with
+   * replay-protection nonce, consent timestamp binding, and bounded expiry.
+   */
+  suspend fun enqueueAnalysisJob(
+    manuscriptSha256: String,
+    consentDigestAtApproval: String,
+    reviewMode: ReviewMode,
+    consentApprovedAtMs: Long = System.currentTimeMillis(),
+    ttlMinutes: Long = 60L,
+    expectedUserId: String? = null
+  ): String {
+    val uid = requireUserId(expectedUserId)
+    val jobRef = db.collection("users").document(uid).collection("analysis_jobs").document()
+    val nowMs = System.currentTimeMillis()
+    val safeConsentMs = consentApprovedAtMs.coerceAtMost(nowMs)
+    val boundedTtlMs = ttlMinutes.coerceIn(5L, 24L * 60L - 5L) * 60_000L
+    val expiresAt = Timestamp(java.util.Date(nowMs + boundedTtlMs))
+    val retentionAt = Timestamp(java.util.Date(nowMs + 30L * 24L * 60L * 60_000L))
+    val payload = buildAnalysisJobPayload(
+      uid = uid,
+      jobId = jobRef.id,
+      manuscriptSha256 = manuscriptSha256,
+      consentDigestAtApproval = consentDigestAtApproval,
+      reviewMode = reviewMode,
+      nonce = generateSecureNonce(),
+      consentApprovedAt = Timestamp(java.util.Date(safeConsentMs)),
+      expiresAt = expiresAt,
+      createdAtValue = FieldValue.serverTimestamp(),
+      retentionDeleteAfter = retentionAt
+    )
+    try {
+      jobRef.set(payload).await()
+      return jobRef.id
+    } catch (e: CancellationException) {
+      throw e
+    } catch (e: Exception) {
+      handleFirestoreError(e, OperationType.CREATE, "users/$uid/analysis_jobs/${jobRef.id}")
+      throw e
     }
   }
 }

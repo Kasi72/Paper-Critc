@@ -1,5 +1,7 @@
 package com.example.referee
 
+import android.graphics.Bitmap
+import android.graphics.Color
 import com.example.data.ai.QuantFindingStatus
 import com.example.data.ai.Reviewer2PipelineService
 import com.example.data.ai.StudyDesignArchetype
@@ -32,6 +34,7 @@ import com.example.data.ai.stats.StatisticalFindingType
 import com.example.data.model.FindingStatus
 import com.example.data.model.ReviewFinding
 import com.example.util.DocumentCoverageReport
+import com.example.util.PdfVisionHasher
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
 import org.junit.Assert.assertNotEquals
@@ -204,13 +207,36 @@ class ReAuditInvariantsTest {
     )
     assertFalse("Attached bitmaps without vision digest must be rejected", unbound.isReady)
 
-    val validDigest = "b".repeat(64)
+    val bitmaps = (1..3).map { idx ->
+      Bitmap.createBitmap(4, 4, Bitmap.Config.ARGB_8888).apply {
+        eraseColor(Color.rgb(200 + idx, 210, 220))
+      }
+    }
+    val recomputedManifest = PdfVisionHasher.computeManifest(
+      bitmaps = bitmaps,
+      visionEnabled = true,
+      selectedPageIndices = listOf(1, 2, 3)
+    )
+    val validDigest = recomputedManifest.sha256Hex
+
+    // Supplying digest WITHOUT bitmaps / recomputed manifest MUST fail closed
+    val missingRecomputeGate = Reviewer2PipelineService.evaluateDocumentReadinessGate(
+      manuscriptText = scannedText,
+      coverageReport = coverage,
+      attachedBitmapCount = 3,
+      useExternalTextOnlyProvider = false,
+      pdfVisionDigestSha256 = validDigest,
+      pdfPageBitmaps = emptyList()
+    )
+    assertFalse("Digest without recomputed bitmap manifest must fail closed", missingRecomputeGate.isReady)
+
     val bound = Reviewer2PipelineService.evaluateDocumentReadinessGate(
       manuscriptText = scannedText,
       coverageReport = coverage,
       attachedBitmapCount = 3,
       useExternalTextOnlyProvider = false,
-      pdfVisionDigestSha256 = validDigest
+      pdfVisionDigestSha256 = validDigest,
+      pdfPageBitmaps = bitmaps
     )
     assertTrue("Bound vision pages on multimodal route should proceed as READY_WITH_LIMITATIONS", bound.isReady)
 
@@ -218,7 +244,8 @@ class ReAuditInvariantsTest {
       manuscriptText = scannedText,
       coverageReport = coverage,
       attachedBitmapCount = 3,
-      pdfVisionDigestSha256 = validDigest
+      pdfVisionDigestSha256 = validDigest,
+      recomputedVisionManifest = recomputedManifest
     )
     assertEquals(DocumentReadiness.READY_WITH_LIMITATIONS, assessment.readiness)
     assertFalse(assessment.allowsVerifiedVerdict)
@@ -233,6 +260,7 @@ class ReAuditInvariantsTest {
     assertEquals(DocumentReadiness.INCOMPLETE, tamperedDigest.readiness)
     assertFalse(tamperedDigest.visionPagesBound)
     assertFalse(tamperedDigest.visionDigestVerified)
+    bitmaps.forEach { it.recycle() }
   }
 
   @Test

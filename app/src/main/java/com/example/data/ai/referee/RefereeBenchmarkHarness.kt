@@ -16,6 +16,31 @@ data class BenchmarkFixtureCase(
   val input: RefereeAdjudicationInput
 )
 
+data class ExternalBenchmarkAuditCriteria(
+  val corpusVersion: String,
+  val blindedExpertLabeled: Boolean,
+  val unseenExternalManuscriptCount: Int,
+  val cohensKappaInterRater: Double,
+  val falsePositiveRate: Double,
+  val falseNegativeRate: Double,
+  val expectedCalibrationError: Double,
+  val abstentionRate: Double,
+  val minSubgroupPrecision: Double,
+  val minSubgroupRecall: Double
+) {
+  fun meetsExternalValidationThresholds(): Boolean =
+    corpusVersion.isNotBlank() &&
+      blindedExpertLabeled &&
+      unseenExternalManuscriptCount >= 100 &&
+      cohensKappaInterRater >= 0.75 &&
+      falsePositiveRate <= 0.05 &&
+      falseNegativeRate <= 0.10 &&
+      expectedCalibrationError <= 0.08 &&
+      abstentionRate in 0.01..0.40 &&
+      minSubgroupPrecision >= 0.85 &&
+      minSubgroupRecall >= 0.80
+}
+
 data class BenchmarkMetricsReport(
   val totalFixtures: Int,
   val precision: Double,
@@ -43,11 +68,11 @@ object RefereeBenchmarkHarness {
   fun defaultInternalFixtures(): List<BenchmarkFixtureCase> {
     val cleanMethodsText = """
       Methods
-      Randomized controlled trial enrolling 200 adult ICU patients with concealed 1:1 allocation.
+      Randomized controlled trial enrolling 200 adult ICU patients with concealed 1:1 allocation to drug versus placebo using multivariable Cox proportional hazards regression.
       Results
-      Table 1 summarizes primary mortality: HR 0.82 (95% CI 0.70 to 0.96, p = 0.014).
+      Table 1 summarizes primary 90-day mortality among 200 randomized patients: HR 0.82 (95% CI 0.70 to 0.96, p = 0.014).
       Supplementary Appendix
-      Table S1 shows sensitivity analysis.
+      Table S1 shows sensitivity analysis for primary outcome consistency.
       References
       1. Author A. Trial Design. NEJM 2024.
     """.trimIndent()
@@ -69,13 +94,25 @@ object RefereeBenchmarkHarness {
           documentId = "fx-1",
           pageNumber = 1,
           section = "Results",
-          exactQuote = "Table 1 summarizes primary mortality: HR 0.82 (95% CI 0.70 to 0.96, p = 0.014).",
+          exactQuote = "Table 1 summarizes primary 90-day mortality among 200 randomized patients: HR 0.82 (95% CI 0.70 to 0.96, p = 0.014).",
           startOffset = 0,
-          endOffset = 79,
+          endOffset = 118,
           extractionMethod = "TextCoordinateMatch",
-          sourceChecksum = "chk-clean"
+          sourceChecksum = TamperEvidentAuditLog.sha256Hex(cleanMethodsText)
         )
       )
+    )
+
+    val positiveChecklist = DiscrepancyCrossCheckChecklist.fromEvidence(
+      InspectionChannel.entries.map { ch ->
+        ChannelInspectionEvidence(
+          channel = ch,
+          outcome = ChannelInspectionOutcome.RULED_OUT_BY_EVIDENCE,
+          artifactRef = "fx-01#${ch.name}",
+          summary = "Fixture verified channel ${ch.displayLabel}.",
+          sourceDigest = TamperEvidentAuditLog.sha256Hex("fx-01|${ch.name}|$cleanMethodsText")
+        )
+      }
     )
 
     val caseCleanPass = BenchmarkFixtureCase(
@@ -106,16 +143,7 @@ object RefereeBenchmarkHarness {
           PassComparisonInput("Pass2", "RCT", "Mortality", "VERIFIED_WITH_MINOR_CONCERNS")
         ),
         quantitativeStatuses = listOf(QuantitativeFindingStatus.PASS),
-        crossCheckChecklist = DiscrepancyCrossCheckChecklist(
-          primaryTablesChecked = true,
-          figuresChecked = true,
-          supplementsChecked = true,
-          scaleTransformationsChecked = true,
-          roundingToleranceChecked = true,
-          adjustedModelsChecked = true,
-          subgroupScopeChecked = true,
-          alternativeMethodsChecked = true
-        ),
+        crossCheckChecklist = positiveChecklist,
         domainAppraisal = cleanDomain
       )
     )
@@ -292,4 +320,13 @@ object RefereeBenchmarkHarness {
     }
     return ece
   }
+
+  /**
+   * Strictly fail-closed external corpus validation check.
+   * Synthetic/internal fixtures NEVER set `externallyValidated = true`. Only a versioned,
+   * blinded expert-labeled unseen external corpus meeting inter-rater agreement, calibration,
+   * FPR/FNR, abstention, and subgroup thresholds can pass external validation.
+   */
+  fun evaluateExternalCorpusValidation(criteria: ExternalBenchmarkAuditCriteria?): Boolean =
+    criteria?.meetsExternalValidationThresholds() == true
 }

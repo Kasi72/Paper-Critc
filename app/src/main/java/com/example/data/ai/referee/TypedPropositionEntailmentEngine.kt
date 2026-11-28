@@ -5,10 +5,83 @@ import java.util.Locale
 import kotlin.math.abs
 
 /**
+ * Span-aware candidate numeric/estimand record extracted from a single contiguous phrase within
+ * a clause, preventing `firstOrNull()` from silently misbinding one estimand's estimate/CI/p-value
+ * to a different adjustment model, arm, or outcome in multi-estimate sentences.
+ */
+data class NumericClaimCandidate(
+  val spanStart: Int,
+  val spanEnd: Int,
+  val rawSpan: String,
+  val effectMeasure: String?,
+  val estimate: Double?,
+  val lowerBound: Double?,
+  val upperBound: Double?,
+  val confidenceLevel: Double?,
+  val pValue: Double?,
+  val adjustmentStatus: String?,
+  val analysisPopulation: String?
+)
+
+/**
  * Phase 1 & Phase 4 Canonical Typed Scientific Proposition Extractor & Clause-Isolated Entailment Gate.
- * Strictly prohibits token/lexical overlap or cross-clause fact merging from acting as proof of entailment.
+ * Strictly prohibits token/lexical overlap, cross-clause fact merging, or ambiguous multi-estimate
+ * first-match misbinding from acting as proof of entailment.
  */
 object TypedPropositionEntailmentEngine {
+
+  private val SPAN_ESTIMATE_CANDIDATE_REGEX = Regex(
+    """(?i)(?:(unadjusted|crude|adjusted|multivariable|multivariate|age[\s-]?adjusted|covariate[\s-]?adjusted|propensity[\s-]?matched)\s+)?(?:(per[\s-]?protocol|itt|intention[\s-]?to[\s-]?treat|subgroup|overall)\s+)?\b(hazard\s+ratio|odds\s+ratio|risk\s+ratio|relative\s+risk|incidence\s+rate\s+ratio|mean\s+difference|standardized\s+mean\s+difference|hr|or|rr|irr|md|smd|wmd|auc|beta|β)\s*(?:=|:|\bof\b)?\s*(-?\d+(?:\.\d+)?)(?:\s*(?:\(|\[|,)?\s*(?:(\d{2}(?:\.\d+)?)\s*%\s*(?:ci|cri|confidence\s+interval|credible\s+interval)\s*[:=]?\s*)?(-?\d+(?:\.\d+)?)\s*(?:to|–|—|-|,)\s*(-?\d+(?:\.\d+)?)(?:\s*[,;]\s*p\s*[<=>≤≥]\s*(0?\.\d+))?\s*[\)\]]?)?"""
+  )
+  private val STANDALONE_PVALUE_REGEX = Regex("""(?i)\bp\s*[<=>≤≥]\s*(0?\.\d+)\b""")
+
+  fun extractSpanCandidates(text: String): List<NumericClaimCandidate> {
+    if (text.isBlank()) return emptyList()
+    return SPAN_ESTIMATE_CANDIDATE_REGEX.findAll(text).mapNotNull { m ->
+      val adjRaw = m.groupValues[1].lowercase(Locale.US).trim()
+      val popRaw = m.groupValues[2].lowercase(Locale.US).trim()
+      val measureRaw = m.groupValues[3].lowercase(Locale.US).trim()
+      val est = m.groupValues[4].toDoubleOrNull() ?: return@mapNotNull null
+      val ciLvl = m.groupValues[5].toDoubleOrNull()
+      val lo = m.groupValues[6].toDoubleOrNull()
+      val hi = m.groupValues[7].toDoubleOrNull()
+      val pInline = m.groupValues[8].toDoubleOrNull()
+      val normMeasure = when {
+        measureRaw == "hr" || measureRaw.contains("hazard") -> "HR"
+        measureRaw == "or" || measureRaw.contains("odds") -> "OR"
+        measureRaw == "rr" || measureRaw.contains("risk") -> "RR"
+        measureRaw == "irr" || measureRaw.contains("incidence") -> "IRR"
+        measureRaw == "smd" || measureRaw.contains("standardized") -> "SMD"
+        measureRaw == "md" || measureRaw == "wmd" || measureRaw.contains("mean difference") -> "MD"
+        measureRaw == "auc" -> "AUC"
+        measureRaw == "beta" || measureRaw == "β" -> "BETA"
+        else -> measureRaw.uppercase(Locale.US)
+      }
+      val adjStatus = when {
+        adjRaw.startsWith("unadj") || adjRaw == "crude" -> "UNADJUSTED"
+        adjRaw.isNotBlank() -> "ADJUSTED"
+        else -> null
+      }
+      val analysisPop = when {
+        popRaw.contains("per") || popRaw.contains("subgroup") -> "SUBGROUP_OR_PER_PROTOCOL"
+        popRaw.contains("itt") || popRaw.contains("intention") || popRaw == "overall" -> "OVERALL_ITT"
+        else -> null
+      }
+      NumericClaimCandidate(
+        spanStart = m.range.first,
+        spanEnd = m.range.last + 1,
+        rawSpan = m.value.trim(),
+        effectMeasure = normMeasure,
+        estimate = est,
+        lowerBound = lo,
+        upperBound = hi,
+        confidenceLevel = ciLvl,
+        pValue = pInline,
+        adjustmentStatus = adjStatus,
+        analysisPopulation = analysisPop
+      )
+    }.toList()
+  }
 
   private val BAYESIAN_CUE_REGEX = Regex(
     """(?i)\b(?:bayesian|credible\s+interval|\bcri\b|posterior\s+(?:interval|distribution|mean|median|odds|hazard|risk)|mcmc)\b"""
@@ -99,31 +172,66 @@ object TypedPropositionEntailmentEngine {
     val clean = text.replace(Regex("""\[[A-Z]-\d{1,3}\]"""), " ").trim()
     val parsed = Reviewer2PipelineService.extractScientificProposition(clean)
 
+    val spanCandidates = extractSpanCandidates(clean)
+    val hasAmbiguousMultipleCandidates = spanCandidates.size > 1 ||
+      parsed.comparatorPairs.size > 1 ||
+      parsed.effectEstimates.size > 1 ||
+      parsed.intervals.size > 1
+    val singleCandidate = spanCandidates.singleOrNull()
+
     val population = when {
       parsed.populations.isEmpty() -> null
       parsed.populations.size == 1 -> parsed.populations.first()
       else -> parsed.populations.sorted().joinToString("+")
     }
-    val intervention = parsed.comparatorPairs.firstOrNull()?.first
-      ?: parsed.interventions.firstOrNull()
-    val comparator = parsed.comparatorPairs.firstOrNull()?.second
-      ?: parsed.namedComparators.firstOrNull()
-      ?: parsed.comparators.firstOrNull()
+    val intervention = if (parsed.comparatorPairs.size == 1) {
+      parsed.comparatorPairs.first().first
+    } else if (parsed.comparatorPairs.isEmpty()) {
+      parsed.interventions.singleOrNull() ?: parsed.interventions.firstOrNull()
+    } else {
+      null
+    }
+    val comparator = if (parsed.comparatorPairs.size == 1) {
+      parsed.comparatorPairs.first().second
+    } else if (parsed.comparatorPairs.isEmpty()) {
+      parsed.namedComparators.singleOrNull() ?: parsed.comparators.singleOrNull()
+        ?: parsed.namedComparators.firstOrNull() ?: parsed.comparators.firstOrNull()
+    } else {
+      null
+    }
     val outcome = parsed.outcomes.sorted().takeIf { it.isNotEmpty() }?.joinToString("+")
-    val effectMeasure = parsed.effectMeasures.sorted().takeIf { it.isNotEmpty() }?.joinToString("+")
-    val estimate = parsed.effectEstimates.firstOrNull() ?: parsed.percentages.firstOrNull()
-    val interval = parsed.intervals.firstOrNull()
-    val pValue = parsed.pValues.firstOrNull()
+    val effectMeasure = singleCandidate?.effectMeasure
+      ?: parsed.effectMeasures.sorted().takeIf { it.isNotEmpty() }?.joinToString("+")
+    val estimate = when {
+      singleCandidate?.estimate != null -> singleCandidate.estimate
+      spanCandidates.size > 1 -> null
+      parsed.effectEstimates.size == 1 -> parsed.effectEstimates.first()
+      parsed.effectEstimates.size > 1 -> null
+      else -> parsed.percentages.firstOrNull()
+    }
+    val interval = when {
+      singleCandidate?.lowerBound != null && singleCandidate.upperBound != null ->
+        singleCandidate.lowerBound to singleCandidate.upperBound
+      spanCandidates.size > 1 -> null
+      parsed.intervals.size == 1 -> parsed.intervals.first()
+      else -> null
+    }
+    val pValue = when {
+      singleCandidate?.pValue != null -> singleCandidate.pValue
+      parsed.pValues.size == 1 -> parsed.pValues.first()
+      else -> null
+    }
 
     val timePoint = TIMEPOINT_REGEX.find(clean)?.let {
       "${it.groupValues[1]} ${it.groupValues[2].lowercase(Locale.US)}"
     }
 
-    val analysisPop = when (parsed.subgroupScope) {
+    val analysisPop = singleCandidate?.analysisPopulation ?: when (parsed.subgroupScope) {
       "SUBGROUP" -> "SUBGROUP_OR_PER_PROTOCOL"
       "OVERALL" -> "OVERALL_ITT"
       else -> null
     }
+    val effectiveAdjustment = singleCandidate?.adjustmentStatus ?: parsed.adjustmentStatus
     val inferenceParadigm = when {
       BAYESIAN_CUE_REGEX.containsMatchIn(clean) && !FREQUENTIST_CI_CUE_REGEX.containsMatchIn(clean) -> "BAYESIAN_CRI"
       FREQUENTIST_CI_CUE_REGEX.containsMatchIn(clean) && !BAYESIAN_CUE_REGEX.containsMatchIn(clean) -> "FREQUENTIST_CI"
@@ -133,7 +241,7 @@ object TypedPropositionEntailmentEngine {
       effectMeasure,
       parsed.scaleTransform,
       inferenceParadigm,
-      parsed.adjustmentStatus
+      effectiveAdjustment
     ).takeIf { it.isNotEmpty() }?.joinToString("|")
 
     val direction = when (parsed.direction) {
@@ -148,6 +256,7 @@ object TypedPropositionEntailmentEngine {
     }
 
     val unresolvedFields = buildList {
+      if (hasAmbiguousMultipleCandidates) add("ambiguousMultipleCandidates")
       if (population == null) add("population")
       if (intervention == null) add("interventionOrExposure")
       if (comparator == null) add("comparator")
@@ -162,7 +271,7 @@ object TypedPropositionEntailmentEngine {
       if (pValue == null) add("pValue")
       if (timePoint == null) add("timePoint")
       if (analysisPop == null) add("analysisPopulation")
-      if (parsed.adjustmentStatus == null) add("adjustmentStatus")
+      if (effectiveAdjustment == null) add("adjustmentStatus")
       if (direction == null) add("direction")
     }
 
@@ -194,11 +303,11 @@ object TypedPropositionEntailmentEngine {
       estimate = estimate,
       lowerBound = interval?.first,
       upperBound = interval?.second,
-      confidenceLevel = parsed.ciLevelPct,
+      confidenceLevel = singleCandidate?.confidenceLevel ?: parsed.ciLevelPct,
       pValue = pValue,
       timePoint = timePoint,
       analysisPopulation = analysisPop,
-      adjustmentStatus = parsed.adjustmentStatus,
+      adjustmentStatus = effectiveAdjustment,
       direction = direction,
       polarity = polarity,
       sourceAnchorIds = sourceAnchorIds,
@@ -242,15 +351,104 @@ object TypedPropositionEntailmentEngine {
     return null
   }
 
+  private data class BoundCandidateClause(
+    val proposition: ScientificProposition,
+    val isAmbiguous: Boolean,
+    val effectiveEvidenceClause: String
+  )
+
+  private fun bindCandidateForEvidenceClause(
+    claimProp: ScientificProposition,
+    evidenceClause: String,
+    evidenceProp: ScientificProposition
+  ): BoundCandidateClause {
+    val candidates = extractSpanCandidates(evidenceClause)
+    if (candidates.size <= 1) {
+      val stillAmbiguous = "ambiguousMultipleCandidates" in evidenceProp.unresolvedFields &&
+        (claimProp.estimate != null || claimProp.lowerBound != null || claimProp.comparator != null)
+      return BoundCandidateClause(evidenceProp, stillAmbiguous, evidenceClause)
+    }
+
+    // Multiple distinct numeric/estimand candidates in the same clause: filter strictly by
+    // claim's effectMeasure, adjustmentStatus, and analysisPopulation.
+    val filtered = candidates.filter { cand ->
+      val measureOk = claimProp.effectMeasure == null || cand.effectMeasure == null ||
+        claimProp.effectMeasure.split("+").any { it.equals(cand.effectMeasure, ignoreCase = true) }
+      val adjOk = when {
+        claimProp.adjustmentStatus != null && cand.adjustmentStatus != null ->
+          claimProp.adjustmentStatus.equals(cand.adjustmentStatus, ignoreCase = true)
+        claimProp.adjustmentStatus == null && candidates.mapNotNull { it.adjustmentStatus }.distinct().size > 1 ->
+          // Claim did not specify adjusted vs unadjusted, while evidence reports BOTH -> ambiguous!
+          true
+        else -> true
+      }
+      val popOk = claimProp.analysisPopulation == null || cand.analysisPopulation == null ||
+        claimProp.analysisPopulation.equals(cand.analysisPopulation, ignoreCase = true)
+      measureOk && adjOk && popOk
+    }
+
+    // Unambiguous ONLY if exactly one candidate survives AND claim specified any distinguishing qualifier
+    // when multiple candidates share the same measure (e.g., adjusted vs unadjusted).
+    val distinctAdjInCandidates = candidates.mapNotNull { it.adjustmentStatus }.distinct()
+    val requiresAdjustmentQualifier = distinctAdjInCandidates.size > 1 && claimProp.adjustmentStatus == null
+    if (filtered.size == 1 && !requiresAdjustmentQualifier) {
+      val chosen = filtered.first()
+      val trailingP = chosen.pValue ?: STANDALONE_PVALUE_REGEX.findAll(evidenceClause).toList()
+        .singleOrNull()?.groupValues?.get(1)?.toDoubleOrNull()
+      val boundProp = evidenceProp.copy(
+        effectMeasure = chosen.effectMeasure ?: evidenceProp.effectMeasure,
+        estimate = chosen.estimate,
+        lowerBound = chosen.lowerBound,
+        upperBound = chosen.upperBound,
+        confidenceLevel = chosen.confidenceLevel ?: evidenceProp.confidenceLevel,
+        pValue = trailingP ?: evidenceProp.pValue,
+        adjustmentStatus = chosen.adjustmentStatus ?: evidenceProp.adjustmentStatus,
+        analysisPopulation = chosen.analysisPopulation ?: evidenceProp.analysisPopulation,
+        unresolvedFields = evidenceProp.unresolvedFields.filterNot { it == "ambiguousMultipleCandidates" }
+      )
+      // Remove only sibling candidate spans so shared clause context (population, arms, polarity)
+      // remains intact while non-selected candidate numbers/models cannot contaminate legacy checks.
+      val disambiguated = StringBuilder(evidenceClause)
+      candidates
+        .filter { it !== chosen }
+        .sortedByDescending { it.spanStart }
+        .forEach { sibling ->
+          if (sibling.spanStart in 0..disambiguated.length && sibling.spanEnd in sibling.spanStart..disambiguated.length) {
+            disambiguated.delete(sibling.spanStart, sibling.spanEnd)
+          }
+        }
+      val effectiveClause = disambiguated.toString().replace(Regex("""\s+"""), " ").trim()
+      return BoundCandidateClause(boundProp, false, effectiveClause.ifBlank { evidenceClause })
+    }
+    return BoundCandidateClause(evidenceProp, true, evidenceClause)
+  }
+
   private fun checkClausePair(
     claimClause: String,
     claimProp: ScientificProposition,
     evidenceClause: String,
-    evidenceProp: ScientificProposition
+    rawEvidenceProp: ScientificProposition
   ): EntailmentAssessment {
     val mismatched = mutableListOf<String>()
     val unresolvedCritical = mutableListOf<String>()
     val isDiscrepancyClaim = DISCREPANCY_CLAIM_REGEX.containsMatchIn(claimClause)
+
+    val (evidenceProp, candidateAmbiguous, effectiveEvidenceClause) = bindCandidateForEvidenceClause(
+      claimProp = claimProp,
+      evidenceClause = evidenceClause,
+      evidenceProp = rawEvidenceProp
+    )
+    if (candidateAmbiguous && !isDiscrepancyClaim) {
+      return EntailmentAssessment(
+        status = EntailmentStatus.UNRESOLVED,
+        claimProposition = claimProp,
+        evidenceProposition = evidenceProp,
+        mismatchedFields = emptyList(),
+        unresolvedCriticalFields = listOf("ambiguousMultipleCandidates"),
+        exactQuoteMatched = true,
+        reason = "Evidence clause contains multiple distinct candidate estimates/models that cannot be unambiguously bound to the claim without explicit adjustment/arm/outcome disambiguation."
+      )
+    }
 
     // 1. Polarity & Direction opposition
     if ((claimProp.polarity == "POSITIVE_PRESENT" && evidenceProp.polarity == "NEGATIVE_ABSENT") ||
@@ -430,8 +628,8 @@ object TypedPropositionEntailmentEngine {
     )
     val legacyStatus = Reviewer2PipelineService.evaluateQuoteEntailment(
       finding = legacyFinding,
-      matchedQuote = evidenceClause,
-      surroundingWindow = evidenceClause
+      matchedQuote = effectiveEvidenceClause,
+      surroundingWindow = effectiveEvidenceClause
     )
 
     if (pSignContradicted || legacyStatus == Reviewer2PipelineService.Companion.EntailmentStatus.CONTRADICTED_BY_POLARITY) {

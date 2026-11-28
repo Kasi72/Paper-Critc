@@ -10,6 +10,8 @@ import com.example.data.ai.Reviewer2PipelineService
 import com.example.data.ai.StudyDesignArchetype
 import com.example.data.ai.referee.AnalysisManifest
 import com.example.data.ai.referee.AssessmentScope
+import com.example.data.ai.referee.AttestationKeyRegistry
+import com.example.data.ai.referee.AttestationPublicKey
 import com.example.data.ai.referee.ChannelInspectionEvidence
 import com.example.data.ai.referee.ChannelInspectionOutcome
 import com.example.data.ai.referee.DiscrepancyCrossCheckChecklist
@@ -19,20 +21,32 @@ import com.example.data.ai.referee.DocumentReadinessEvaluator
 import com.example.data.ai.referee.DomainAppraisalAdapters
 import com.example.data.ai.referee.DomainCriterionRating
 import com.example.data.ai.referee.EntailmentStatus
+import com.example.data.ai.referee.ExpectedAttestationBinding
+import com.example.data.ai.referee.ExternalBenchmarkAuditCriteria
 import com.example.data.ai.referee.InspectionChannel
 import com.example.data.ai.referee.QuantitativeFindingStatus
+import com.example.data.ai.referee.RefereeBenchmarkHarness
 import com.example.data.ai.referee.RefereeDecision
 import com.example.data.ai.referee.ReleaseReadinessEvaluator
 import com.example.data.ai.referee.ServerAttestation
 import com.example.data.ai.referee.SupplementStatus
+import com.example.data.ai.referee.TamperEvidentAuditLog
+import com.example.data.ai.referee.TypedEvidenceAnchor
 import com.example.data.ai.referee.TypedPropositionEntailmentEngine
 import com.example.data.ai.stats.AuditSubDesign
 import com.example.data.ai.stats.NumericalReconstructionResult
 import com.example.data.ai.stats.StatisticalAuditReport
 import com.example.data.ai.stats.StatisticalFindingType
+import com.example.data.model.EvidenceAnchor
 import com.example.data.model.FindingStatus
 import com.example.data.model.PaperReview
 import com.example.data.model.ReviewFinding
+import com.example.data.model.ReviewMode
+import java.security.KeyPair
+import java.security.KeyPairGenerator
+import java.security.Signature
+import java.security.spec.ECGenParameterSpec
+import java.util.Base64
 import com.example.ui.screens.DossierDetailView
 import com.example.ui.theme.MyApplicationTheme
 import com.example.ui.viewmodel.FollowUpQaState
@@ -58,8 +72,21 @@ class DeepReAuditHardeningTest {
   @get:Rule
   val composeTestRule = createComposeRule()
 
+  private fun generateEcdsaP256KeyPair(): KeyPair =
+    KeyPairGenerator.getInstance("EC").apply {
+      initialize(ECGenParameterSpec("secp256r1"))
+    }.generateKeyPair()
+
+  private fun signAttestationWithKey(draft: ServerAttestation, keyPair: KeyPair): ServerAttestation {
+    val sig = Signature.getInstance("SHA256withECDSA").apply {
+      initSign(keyPair.private)
+      update(draft.canonicalSigningPayload().toByteArray(Charsets.UTF_8))
+    }.sign()
+    return draft.copy(signatureHex = ServerAttestation.encodeHex(sig))
+  }
+
   @Test
-  fun serverAttestation_enforcesTrustBoundaryOnValidationStatusPdfAndDossierUi() {
+  fun serverAttestation_enforcesCryptographicTrustBoundaryOnValidationStatusPdfAndDossierUi() {
     val verifiedFinding = ReviewFinding(
       id = "V-01",
       title = "Verified sample size",
@@ -67,9 +94,25 @@ class DeepReAuditHardeningTest {
       severity = "MINOR",
       status = FindingStatus.VERIFIED
     )
+    val keyPair = generateEcdsaP256KeyPair()
+    val wrongKeyPair = generateEcdsaP256KeyPair()
+    val spkiBase64 = Base64.getEncoder().encodeToString(keyPair.public.encoded)
+    val nowMs = System.currentTimeMillis()
+    val issuer = "paper-critic-backend"
+    val keyId = "pc-attest-2026-p256-v1"
+    val ownerUid = "uid-researcher-1"
+    val jobId = "job-trust-01"
     val analysisId = "ana-trust-01"
     val manuscriptHash = "a".repeat(64)
     val auditCommit = "b".repeat(64)
+
+    val activeKey = AttestationPublicKey(
+      keyId = keyId,
+      issuer = issuer,
+      spkiPublicKeyBase64 = spkiBase64
+    )
+    val keyRegistry = AttestationKeyRegistry.fromPublicKeys(listOf(activeKey))
+    val revokedRegistry = AttestationKeyRegistry.fromPublicKeys(listOf(activeKey.copy(revoked = true)))
 
     // Client-only run (serverAttestation = null) NEVER emits VERIFIED or ADJUDICATED_WITH_CAVEATS
     assertEquals(
@@ -85,55 +128,33 @@ class DeepReAuditHardeningTest {
         serverAttestation = null,
         expectedAnalysisId = analysisId,
         expectedManuscriptSha256 = manuscriptHash,
-        expectedAuditCommitment = auditCommit
-      )
-    )
-    assertEquals(
-      "PROVISIONAL",
-      Reviewer2PipelineService.computeValidationStatus(
-        resolvedVerdict = "SOUND_WITH_CAVEATS",
-        adjudicatedFindings = listOf(verifiedFinding),
-        anyJsonRepaired = false,
-        omittedOrPartialPromptPagesCount = 0,
-        wasPromptTrimmed = false,
-        extractionConfidence = 5,
-        refereeDecision = RefereeDecision.MATERIAL_CONCERNS,
-        serverAttestation = null,
-        expectedAnalysisId = analysisId,
-        expectedManuscriptSha256 = manuscriptHash,
-        expectedAuditCommitment = auditCommit
+        expectedAuditCommitment = auditCommit,
+        keyRegistry = keyRegistry,
+        nowMs = nowMs
       )
     )
 
-    // Forged / mismatched analysisId fails attestation verification -> PROVISIONAL
-    val validAttestation = ServerAttestation(
-      issuer = "papercritic-referee-signer",
-      keyId = "k-2026-11",
-      analysisId = analysisId,
-      manuscriptSha256 = manuscriptHash,
-      auditCommitment = auditCommit,
-      validationStatus = "VERIFIED",
-      attestedAtMs = 1_700_000_000_000L,
-      signatureHex = "c".repeat(64)
-    )
-    assertEquals(
-      "PROVISIONAL",
-      Reviewer2PipelineService.computeValidationStatus(
-        resolvedVerdict = "HIGH_CREDIBILITY",
-        adjudicatedFindings = listOf(verifiedFinding),
-        anyJsonRepaired = false,
-        omittedOrPartialPromptPagesCount = 0,
-        wasPromptTrimmed = false,
-        extractionConfidence = 5,
-        refereeDecision = RefereeDecision.VERIFIED_NO_MAJOR_CONCERNS,
-        serverAttestation = validAttestation.copy(analysisId = "different-id"),
-        expectedAnalysisId = analysisId,
-        expectedManuscriptSha256 = manuscriptHash,
-        expectedAuditCommitment = auditCommit
-      )
+    val validAttestation = signAttestationWithKey(
+      ServerAttestation(
+        issuer = issuer,
+        keyId = keyId,
+        ownerUid = ownerUid,
+        jobId = jobId,
+        analysisId = analysisId,
+        manuscriptSha256 = manuscriptHash,
+        auditCommitment = auditCommit,
+        refereeDecision = RefereeDecision.VERIFIED_NO_MAJOR_CONCERNS.name,
+        verdict = "HIGH_CREDIBILITY",
+        validationStatus = "VERIFIED",
+        schemaVersion = 5,
+        attestedAtMs = nowMs - 5_000L,
+        expiresAtMs = nowMs + 60_000L,
+        signatureHex = ""
+      ),
+      keyPair
     )
 
-    // Matching valid attestation allows VERIFIED
+    // Matching ECDSA-signed attestation allows VERIFIED
     assertEquals(
       "VERIFIED",
       Reviewer2PipelineService.computeValidationStatus(
@@ -147,18 +168,67 @@ class DeepReAuditHardeningTest {
         serverAttestation = validAttestation,
         expectedAnalysisId = analysisId,
         expectedManuscriptSha256 = manuscriptHash,
-        expectedAuditCommitment = auditCommit
+        expectedAuditCommitment = auditCommit,
+        keyRegistry = keyRegistry,
+        nowMs = nowMs
       )
     )
 
-    // PDF export displays prominent client trust-boundary notice when unattested
+    // Forged signature, wrong key, revoked key, expired timestamp, or tampered verdict MUST all fail closed
+    assertFalse("Forged hex must fail", validAttestation.copy(signatureHex = "c".repeat(142)).verify(ExpectedAttestationBinding(), keyRegistry, nowMs))
+    val wrongKeySigned = signAttestationWithKey(validAttestation.copy(signatureHex = ""), wrongKeyPair)
+    assertFalse("Wrong private key must fail", wrongKeySigned.verify(ExpectedAttestationBinding(), keyRegistry, nowMs))
+    assertFalse("Revoked key must fail", validAttestation.verify(ExpectedAttestationBinding(), revokedRegistry, nowMs))
+    assertFalse("Expired attestation must fail", validAttestation.verify(ExpectedAttestationBinding(), keyRegistry, nowMs + 120_000L))
+    assertFalse("Empty default registry must fail closed", validAttestation.verify(ExpectedAttestationBinding(), AttestationKeyRegistry.fromPublicKeys(emptyList()), nowMs))
+    assertEquals(
+      "PROVISIONAL",
+      Reviewer2PipelineService.computeValidationStatus(
+        resolvedVerdict = "HIGH_CREDIBILITY",
+        adjudicatedFindings = listOf(verifiedFinding),
+        anyJsonRepaired = false,
+        omittedOrPartialPromptPagesCount = 0,
+        wasPromptTrimmed = false,
+        extractionConfidence = 5,
+        refereeDecision = RefereeDecision.VERIFIED_NO_MAJOR_CONCERNS,
+        serverAttestation = validAttestation.copy(analysisId = "different-id"),
+        expectedAnalysisId = analysisId,
+        expectedManuscriptSha256 = manuscriptHash,
+        expectedAuditCommitment = auditCommit,
+        keyRegistry = keyRegistry,
+        nowMs = nowMs
+      )
+    )
+
+    // Full review binding (owner, manifest, findings checksum, narrative checksum, verdict, decision)
+    val manifest = AnalysisManifest(
+      analysisId = analysisId,
+      manuscriptSha256 = manuscriptHash,
+      replicationCodeSha256 = TamperEvidentAuditLog.sha256Hex(""),
+      pdfVisionDigest = "",
+      providerRoute = "PaperCriticBackendWorker",
+      modelId = "server-referee-v2",
+      fallbackHistory = emptyList(),
+      promptVersion = "v5-server",
+      rulesetVersion = "referee-v5",
+      appVersion = "1.0.0",
+      startedAtMs = nowMs - 10_000L,
+      completedAtMs = nowMs - 5_000L,
+      consentDigestAtApproval = "d".repeat(64),
+      consentVerified = true
+    )
     val unattestedReview = PaperReview(
       id = "rev_unattested_01",
+      userId = ownerUid,
       title = "Client-Side Trial Appraisal",
       authors = "Doe et al.",
       verdict = "PROVISIONAL_APPRAISAL",
+      refereeDecision = RefereeDecision.PROVISIONAL_APPRAISAL.name,
       validationStatus = "PROVISIONAL",
+      schemaVersion = 5,
       credibilityScore = 72L,
+      auditCommitment = auditCommit,
+      analysisManifestJson = manifest.toJson(),
       serverAttestationJson = "",
       abstractSummary = "Summary."
     )
@@ -172,18 +242,64 @@ class DeepReAuditHardeningTest {
       unattestedPdf.renderedText.contains("CLIENT-GENERATED APPRAISAL — NO SERVER ATTESTATION")
     )
 
-    val attestedPdf = PdfReportExporter.renderAndInspectPdf(
-      review = unattestedReview.copy(
+    val narrativeChecksum = ServerAttestation.computeNarrativeChecksum(
+      abstractSummary = unattestedReview.abstractSummary,
+      blueTeamVerification = unattestedReview.blueTeamVerification,
+      redTeamCritique = unattestedReview.redTeamCritique,
+      mathAuditReport = unattestedReview.mathAuditReport,
+      editorNote = unattestedReview.editorNote
+    )
+    val reviewBoundAttestation = signAttestationWithKey(
+      ServerAttestation(
+        issuer = issuer,
+        keyId = keyId,
+        ownerUid = ownerUid,
+        jobId = jobId,
+        analysisId = analysisId,
+        manuscriptSha256 = manuscriptHash,
+        replicationCodeSha256 = manifest.replicationCodeSha256,
+        pdfVisionDigestSha256 = "",
+        auditCommitment = auditCommit,
+        findingsChecksum = "",
+        narrativeChecksum = narrativeChecksum,
+        refereeDecision = RefereeDecision.VERIFIED_NO_MAJOR_CONCERNS.name,
+        verdict = "HIGH_CREDIBILITY",
         validationStatus = "VERIFIED",
-        serverAttestationJson = validAttestation.toJson()
+        schemaVersion = 5,
+        attestedAtMs = nowMs - 5_000L,
+        expiresAtMs = nowMs + 60_000L,
+        signatureHex = ""
       ),
-      scope = PdfExportScope.SCIENTIFIC_APPRAISAL_REPORT
+      keyPair
     )
-    assertTrue(attestedPdf.diagnostics.isClean)
-    assertFalse(
-      "Attested PDF should not display unattested client warning",
-      attestedPdf.renderedText.contains("CLIENT-GENERATED APPRAISAL — NO SERVER ATTESTATION")
+    val attestedReview = unattestedReview.copy(
+      verdict = "HIGH_CREDIBILITY",
+      refereeDecision = RefereeDecision.VERIFIED_NO_MAJOR_CONCERNS.name,
+      validationStatus = "VERIFIED",
+      serverAttestationJson = reviewBoundAttestation.toJson()
     )
+
+    // Tampering verdict or owner on attested review MUST invalidate verifyForReview
+    assertTrue(ServerAttestation.verifyForReview(attestedReview, keyRegistry, nowMs))
+    assertFalse(ServerAttestation.verifyForReview(attestedReview.copy(verdict = "SOUND_WITH_CAVEATS"), keyRegistry, nowMs))
+    assertFalse(ServerAttestation.verifyForReview(attestedReview.copy(userId = "attacker-uid"), keyRegistry, nowMs))
+    assertFalse(ServerAttestation.verifyForReview(attestedReview.copy(abstractSummary = "Tampered summary"), keyRegistry, nowMs))
+
+    // Configure default registry temporarily for PdfReportExporter test, then restore fail-closed empty registry
+    try {
+      AttestationKeyRegistry.configureDefault(listOf(activeKey))
+      val attestedPdf = PdfReportExporter.renderAndInspectPdf(
+        review = attestedReview,
+        scope = PdfExportScope.SCIENTIFIC_APPRAISAL_REPORT
+      )
+      assertTrue(attestedPdf.diagnostics.isClean)
+      assertFalse(
+        "Cryptographically attested PDF should not display unattested client warning",
+        attestedPdf.renderedText.contains("CLIENT-GENERATED APPRAISAL — NO SERVER ATTESTATION")
+      )
+    } finally {
+      AttestationKeyRegistry.configureDefault(emptyList())
+    }
 
     // Compose UI surfaces unattested warning card with dedicated testTag
     composeTestRule.setContent {
@@ -339,18 +455,26 @@ class DeepReAuditHardeningTest {
     assertEquals(QuantitativeFindingStatus.REQUIRES_SOURCE_RECONCILIATION, statuses.single())
     assertFalse("Presence of images alone without Figure verification must not pass FIGURES channel", checklist.figuresChecked)
 
-    // 2. Mere SupplementStatus.PRESENT / bare flags CANNOT satisfy DiscrepancyCrossCheckChecklist when channelEvidence says NOT_INSPECTED
+    // 2. Mere SupplementStatus.PRESENT / bare flags / missing sourceDigest CANNOT satisfy DiscrepancyCrossCheckChecklist
     val bareSupplementsNotInspected = DiscrepancyCrossCheckChecklist.fromEvidence(
       InspectionChannel.entries.map { ch ->
         if (ch == InspectionChannel.SUPPLEMENTS) {
-          ChannelInspectionEvidence(ch, ChannelInspectionOutcome.NOT_INSPECTED, "", "Supplement present but not inspected")
+          ChannelInspectionEvidence(ch, ChannelInspectionOutcome.NOT_INSPECTED, "", "Supplement present but not inspected", "")
         } else {
-          ChannelInspectionEvidence(ch, ChannelInspectionOutcome.RULED_OUT_BY_EVIDENCE, "ART-${ch.name}", "Checked")
+          ChannelInspectionEvidence(ch, ChannelInspectionOutcome.RULED_OUT_BY_EVIDENCE, "ART-${ch.name}", "Checked", "f".repeat(64))
         }
       }
     )
     assertFalse(bareSupplementsNotInspected.allChannelsChecked)
     assertTrue(bareSupplementsNotInspected.uncheckedChannels().contains("supplements"))
+
+    // 3. Missing or non-hex sourceDigest MUST fail closed even when all 8 channels report RULED_OUT_BY_EVIDENCE
+    val missingDigestChecklist = DiscrepancyCrossCheckChecklist.fromEvidence(
+      InspectionChannel.entries.map { ch ->
+        ChannelInspectionEvidence(ch, ChannelInspectionOutcome.RULED_OUT_BY_EVIDENCE, "ART-${ch.name}", "Checked", sourceDigest = "")
+      }
+    )
+    assertFalse("Missing 64-hex sourceDigest must fail closed", missingDigestChecklist.allChannelsChecked)
   }
 
   @Test
@@ -439,6 +563,203 @@ class DeepReAuditHardeningTest {
       DomainCriterionRating.HIGH_CONCERN,
       d4.rating
     )
+  }
+
+  @Test
+  fun documentReadinessEvaluator_rejectsStubMethodsAndResultsSections() {
+    val stubPaper = """
+      [PAGE 1]
+      Methods: absent.
+      Results: none.
+      References
+      1. Placeholder.
+    """.trimIndent()
+    val assessment = DocumentReadinessEvaluator.assess(
+      manuscriptText = stubPaper,
+      coverageReport = DocumentCoverageReport.forCompleteText(stubPaper),
+      attachedBitmapCount = 0
+    )
+    assertEquals(DocumentReadiness.INCOMPLETE, assessment.readiness)
+    assertFalse("Stub 'Methods: absent.' must not pass methodsPresent", assessment.methodsPresent)
+    assertFalse("Stub 'Results: none.' must not pass resultsPresent", assessment.resultsPresent)
+    assertFalse(assessment.allowsVerifiedVerdict)
+  }
+
+  @Test
+  fun spanAwareMultiCandidateEntailment_returnsUnresolvedOnAmbiguousClauseAndResolvesExplicitModel() {
+    val multiEstimateClause =
+      "In hospitalized adults (N = 400), Drug A vs placebo had adjusted HR 0.72 (95% CI 0.50 to 0.90, p = 0.01) and unadjusted HR 0.80 (95% CI 0.60 to 1.05, p = 0.09)."
+
+    // Claim omitting adjustment status when clause contains two distinct HR estimates -> UNRESOLVED (never false ENTAILED)
+    val ambiguousResult = TypedPropositionEntailmentEngine.evaluateEntailment(
+      claimText = "In hospitalized adults, Drug A vs placebo showed HR 0.72 (95% CI 0.50 to 0.90).",
+      matchedQuote = multiEstimateClause,
+      surroundingWindow = multiEstimateClause,
+      exactQuoteMatched = true
+    )
+    assertEquals(
+      "Ambiguous multi-estimate clause must return UNRESOLVED instead of guessing: ${ambiguousResult.reason}",
+      EntailmentStatus.UNRESOLVED,
+      ambiguousResult.status
+    )
+
+    // Explicit adjusted claim binds uniquely to the adjusted candidate -> ENTAILED
+    val explicitAdjusted = TypedPropositionEntailmentEngine.evaluateEntailment(
+      claimText = "In hospitalized adults, Drug A vs placebo showed adjusted HR 0.72 (95% CI 0.50 to 0.90, p = 0.01).",
+      matchedQuote = multiEstimateClause,
+      surroundingWindow = multiEstimateClause,
+      exactQuoteMatched = true
+    )
+    assertEquals(EntailmentStatus.ENTAILED, explicitAdjusted.status)
+
+    // Explicit adjusted claim quoting the unadjusted number -> NOT_ENTAILED / CONTRADICTED (never ENTAILED)
+    val swappedEstimate = TypedPropositionEntailmentEngine.evaluateEntailment(
+      claimText = "In hospitalized adults, Drug A vs placebo showed adjusted HR 0.80 (95% CI 0.60 to 1.05, p = 0.09).",
+      matchedQuote = multiEstimateClause,
+      surroundingWindow = multiEstimateClause,
+      exactQuoteMatched = true
+    )
+    assertNotEquals(EntailmentStatus.ENTAILED, swappedEstimate.status)
+  }
+
+  @Test
+  fun duplicateSourceQuoteAmbiguity_rejectsUnqualifiedAnchorAndPopulatesImmutableAnchorIdWhenUnique() {
+    val repeatedQuote = "Drug A reduced adult mortality by 15% at 12 months (adjusted HR 0.85, 95% CI 0.74 to 0.97)."
+    val duplicatedManuscript = """
+      [PAGE 1]
+      Methods
+      $repeatedQuote
+      [PAGE 3]
+      Results
+      $repeatedQuote
+      References
+      1. Ref.
+    """.trimIndent()
+
+    // No page or section specified -> ambiguous duplicate occurrence MUST be flagged and fail VERIFIED adjudication
+    val ambiguousCheck = Reviewer2PipelineService.verifyQuoteInManuscript(
+      quote = repeatedQuote,
+      manuscriptText = duplicatedManuscript,
+      claimedPage = 0,
+      claimedSection = null
+    )
+    assertTrue("Repeated quote without page/section must flag isAmbiguousDuplicate", ambiguousCheck.isAmbiguousDuplicate)
+
+    val unanchoredFinding = ReviewFinding(
+      id = "DUP-01",
+      title = "Ambiguous repeated quote",
+      allegation = repeatedQuote,
+      severity = "MAJOR",
+      status = FindingStatus.VERIFIED,
+      supportingEvidence = listOf(
+        EvidenceAnchor(
+          pageNumber = 0,
+          section = null,
+          exactQuote = repeatedQuote
+        )
+      )
+    )
+    val adjudicatedAmbiguous = Reviewer2PipelineService.adjudicateFindingsAndScores(
+      rawFindings = listOf(unanchoredFinding),
+      manuscriptText = duplicatedManuscript,
+      forensicReport = null,
+      methodologyScore = 7,
+      significanceScore = 7,
+      clarityScore = 7,
+      originalityScore = 7,
+      mathRigorScore = 7,
+      reproducibilityScore = 7,
+      rawVerdict = "SOUND_WITH_CAVEATS",
+      reviewMode = ReviewMode.POST_PUBLICATION_APPRAISAL,
+      extractionConfidence = 5
+    )
+    assertNotEquals(
+      "Ambiguous duplicate quote must NEVER stay VERIFIED",
+      FindingStatus.VERIFIED,
+      adjudicatedAmbiguous.adjudicatedFindings.single().status
+    )
+
+    // Providing exact page 3 + section Results disambiguates uniquely and stamps immutable SHA-256 anchorId
+    val uniqueCheck = Reviewer2PipelineService.verifyQuoteInManuscript(
+      quote = repeatedQuote,
+      manuscriptText = duplicatedManuscript,
+      claimedPage = 3,
+      claimedSection = "Results"
+    )
+    assertEquals(Reviewer2PipelineService.QuoteMatchKind.EXACT, uniqueCheck.matchKind)
+    assertFalse(uniqueCheck.isAmbiguousDuplicate)
+    assertEquals(3, uniqueCheck.resolvedPage)
+    assertTrue("Expected ANC-<16-hex> anchorId, got ${uniqueCheck.anchorId}", uniqueCheck.anchorId.startsWith("ANC-") && uniqueCheck.anchorId.length == 20)
+    assertEquals(64, uniqueCheck.exactQuoteSha256.length)
+    assertTrue(
+      TypedEvidenceAnchor(
+        documentId = "doc-1",
+        pageNumber = 3,
+        section = "Results",
+        startOffset = uniqueCheck.startOffset,
+        endOffset = uniqueCheck.endOffset,
+        exactQuote = repeatedQuote,
+        boundingBox = null,
+        extractionMethod = "PDFBox-Android",
+        sourceChecksum = uniqueCheck.exactQuoteSha256,
+        anchorId = uniqueCheck.anchorId,
+        documentSha256 = TamperEvidentAuditLog.sha256Hex(duplicatedManuscript),
+        exactQuoteSha256 = uniqueCheck.exactQuoteSha256
+      ).hasImmutableCoordinateBinding()
+    )
+  }
+
+  @Test
+  fun externalBenchmarkAuditCriteria_failsClosedWithoutBlindedExpertLabeledCorpus() {
+    assertFalse("Null criteria must fail closed", RefereeBenchmarkHarness.evaluateExternalCorpusValidation(null))
+
+    val internalOnly = RefereeBenchmarkHarness.evaluateExternalCorpusValidation(
+      criteria = ExternalBenchmarkAuditCriteria(
+        corpusVersion = "internal-synthetic-v1",
+        blindedExpertLabeled = false,
+        unseenExternalManuscriptCount = 120,
+        cohensKappaInterRater = 0.90,
+        falsePositiveRate = 0.01,
+        falseNegativeRate = 0.02,
+        expectedCalibrationError = 0.03,
+        abstentionRate = 0.12,
+        minSubgroupPrecision = 0.92,
+        minSubgroupRecall = 0.88
+      )
+    )
+    assertFalse("Non-blinded internal fixture suite must fail closed", internalOnly)
+
+    val insufficientN = RefereeBenchmarkHarness.evaluateExternalCorpusValidation(
+      criteria = ExternalBenchmarkAuditCriteria(
+        corpusVersion = "external-pilot-v1",
+        blindedExpertLabeled = true,
+        unseenExternalManuscriptCount = 25,
+        cohensKappaInterRater = 0.82,
+        falsePositiveRate = 0.02,
+        falseNegativeRate = 0.04,
+        expectedCalibrationError = 0.04,
+        abstentionRate = 0.15,
+        minSubgroupPrecision = 0.90,
+        minSubgroupRecall = 0.85
+      )
+    )
+    assertFalse("External corpus below minimum N=100 must fail closed", insufficientN)
+
+    val qualifiedExternal = RefereeBenchmarkHarness.evaluateExternalCorpusValidation(
+      criteria = ExternalBenchmarkAuditCriteria(
+        corpusVersion = "blinded-multicenter-2026.1",
+        blindedExpertLabeled = true,
+        unseenExternalManuscriptCount = 140,
+        cohensKappaInterRater = 0.81,
+        falsePositiveRate = 0.02,
+        falseNegativeRate = 0.05,
+        expectedCalibrationError = 0.04,
+        abstentionRate = 0.14,
+        minSubgroupPrecision = 0.91,
+        minSubgroupRecall = 0.86
+      )
+    )
+    assertTrue("Blinded external corpus passing all thresholds should qualify", qualifiedExternal)
   }
 
   @Test

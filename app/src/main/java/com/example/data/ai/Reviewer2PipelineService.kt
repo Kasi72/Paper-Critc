@@ -8,6 +8,7 @@ import com.example.data.ai.epistemic.EpistemicSafeguardReport
 import com.example.data.ai.epistemic.FlawSeverityTier
 import com.example.data.ai.epistemic.ReportingStatus
 import com.example.data.ai.referee.AppraisalDomain
+import com.example.data.ai.referee.AttestationKeyRegistry
 import com.example.data.ai.referee.AutonomousRefereeOrchestrator
 import com.example.data.ai.referee.ChannelInspectionEvidence
 import com.example.data.ai.referee.ChannelInspectionOutcome
@@ -18,6 +19,7 @@ import com.example.data.ai.referee.DocumentReadinessEvaluator
 import com.example.data.ai.referee.DomainAppraisalAdapters
 import com.example.data.ai.referee.DomainAppraisalReport
 import com.example.data.ai.referee.EntailmentStatus as TypedEntailmentStatus
+import com.example.data.ai.referee.ExpectedAttestationBinding
 import com.example.data.ai.referee.InspectionChannel
 import com.example.data.ai.referee.PassComparisonInput
 import com.example.data.ai.referee.QuantitativeAdjudicationContracts
@@ -27,6 +29,8 @@ import com.example.data.ai.referee.RefereeDecision
 import com.example.data.ai.referee.RemotePayloadCleanupHook
 import com.example.data.ai.referee.ServerAttestation
 import com.example.data.ai.referee.SupplementStatus
+import com.example.data.ai.referee.TamperEvidentAuditLog
+import com.example.data.ai.referee.TypedEvidenceAnchor
 import com.example.data.ai.referee.TypedPropositionEntailmentEngine
 import com.example.data.ai.stats.AuditSubDesign
 import com.example.data.ai.stats.EvidenceDerivedScoreGate
@@ -854,15 +858,16 @@ class Reviewer2PipelineService {
         )
       }
       val liveBitmaps = pdfPageBitmaps.filter { !it.isRecycled }
-      val liveBitmapVisionDigest = if (liveBitmaps.isNotEmpty()) {
+      val liveBitmapVisionManifest = if (liveBitmaps.isNotEmpty()) {
         PdfVisionHasher.computeManifest(
           bitmaps = liveBitmaps,
           visionEnabled = true,
           selectedPageIndices = effectiveCoverageReport.visionPageNumbers
-        ).sha256Hex
+        )
       } else {
-        ""
+        null
       }
+      val liveBitmapVisionDigest = liveBitmapVisionManifest?.sha256Hex.orEmpty()
       val visionTamperDetected = liveBitmaps.isNotEmpty() &&
         (!PdfVisionHasher.isValidSha256Hex(pdfVisionDigestSha256) ||
           !pdfVisionDigestSha256.equals(liveBitmapVisionDigest, ignoreCase = true))
@@ -874,7 +879,8 @@ class Reviewer2PipelineService {
         attachedBitmapCount = liveBitmaps.size,
         pdfVisionDigestSha256 = pdfVisionDigestSha256,
         useExternalTextOnlyProvider = useExternalProvider,
-        recomputedVisionDigestSha256 = liveBitmapVisionDigest
+        recomputedVisionDigestSha256 = liveBitmapVisionDigest,
+        recomputedVisionManifest = liveBitmapVisionManifest
       )
       val domainAppraisal = DomainAppraisalAdapters.appraise(
         text = manuscriptText,
@@ -2525,7 +2531,11 @@ class Reviewer2PipelineService {
     val startOffset: Int? = null,
     val endOffset: Int? = null,
     val occurrenceCount: Int = 0,
-    val pageMismatchWarning: String? = null
+    val pageMismatchWarning: String? = null,
+    val isAmbiguousDuplicate: Boolean = false,
+    val resolvedSection: String? = null,
+    val exactQuoteSha256: String = "",
+    val anchorId: String = ""
   )
 
   internal data class AdjudicationResult(
@@ -2925,12 +2935,18 @@ class Reviewer2PipelineService {
     internal fun verifyQuoteInManuscript(
       quote: String,
       manuscriptText: String,
-      claimedPage: Int = 0
+      claimedPage: Int = 0,
+      claimedSection: String? = null,
+      claimedStartOffset: Int? = null,
+      claimedEndOffset: Int? = null,
+      documentSha256: String = ""
     ): QuoteVerificationResult {
       val cleanQuote = quote.trim().trim('"', '“', '”', '\'')
       if (cleanQuote.length < 8 || manuscriptText.isBlank()) {
         return QuoteVerificationResult(QuoteMatchKind.NONE, resolvedPage = 0)
       }
+      val resolvedDocSha = documentSha256.ifBlank { TamperEvidentAuditLog.sha256Hex(manuscriptText) }
+      val quoteSha = TamperEvidentAuditLog.sha256Hex(cleanQuote)
 
       val normQuote = normalizeForExactQuoteMatch(cleanQuote)
       // Build a character-index mapping from normalized text back to raw text offsets
@@ -2959,8 +2975,9 @@ class Reviewer2PipelineService {
       }
       val normDoc = normBuilder.toString().trimEnd()
 
-      // 1. Exact contiguous normalized match (find all occurrences to respect page match & uniqueness)
-      val exactMatches = mutableListOf<Triple<Int, Int, Int>>() // (rawStart, rawEnd, page)
+      // 1. Exact contiguous normalized match (find all occurrences to enforce unique anchor disambiguation)
+      data class ExactOccurrence(val rawStart: Int, val rawEnd: Int, val page: Int, val section: String)
+      val exactMatches = mutableListOf<ExactOccurrence>()
       var searchFrom = 0
       while (searchFrom < normDoc.length) {
         val idx = normDoc.indexOf(normQuote, searchFrom)
@@ -2969,28 +2986,60 @@ class Reviewer2PipelineService {
         val endNormPos = (idx + normQuote.length - 1).coerceAtMost(normDoc.length - 1)
         val rawEnd = (normToRawIdx[endNormPos] + 1).coerceAtMost(manuscriptText.length)
         val page = QuantitativeForensicAnalyzer.resolvePageNumberAtOffset(manuscriptText, rawStart)
-        exactMatches.add(Triple(rawStart, rawEnd, page))
+        val sec = BidirectionalAdjudicator.resolveSectionAtOffset(manuscriptText, rawStart)
+        exactMatches.add(ExactOccurrence(rawStart, rawEnd, page, sec))
         searchFrom = idx + 1
       }
 
       if (exactMatches.isNotEmpty()) {
-        val preferred = if (claimedPage > 0) {
-          exactMatches.firstOrNull { it.third == claimedPage } ?: exactMatches.first()
-        } else {
-          exactMatches.first()
+        var candidates = exactMatches.toList()
+        if (claimedStartOffset != null && claimedEndOffset != null) {
+          val byOffset = candidates.filter { kotlin.math.abs(it.rawStart - claimedStartOffset) <= 8 && kotlin.math.abs(it.rawEnd - claimedEndOffset) <= 8 }
+          if (byOffset.isNotEmpty()) candidates = byOffset
         }
-        val pageMismatch = if (claimedPage > 0 && preferred.third > 0 && preferred.third != claimedPage) {
-          "Page mismatch: finding cited Page $claimedPage, but exact quote appears on Page ${preferred.third}."
+        if (claimedPage > 0) {
+          val byPage = candidates.filter { it.page == claimedPage }
+          if (byPage.isNotEmpty()) candidates = byPage
+        }
+        val normClaimedSec = claimedSection?.trim()?.lowercase(Locale.US).orEmpty()
+        if (normClaimedSec.isNotBlank() && !normClaimedSec.startsWith("page ") && normClaimedSec != "manuscript text") {
+          val bySec = candidates.filter {
+            it.section.equals(normClaimedSec, ignoreCase = true) ||
+              it.section.contains(normClaimedSec, ignoreCase = true) ||
+              normClaimedSec.contains(it.section, ignoreCase = true)
+          }
+          if (bySec.isNotEmpty()) candidates = bySec
+        }
+
+        val hasExplicitDisambiguator = (claimedStartOffset != null && claimedEndOffset != null) ||
+          (claimedPage > 0 && exactMatches.count { it.page == claimedPage } == 1) ||
+          (normClaimedSec.isNotBlank() && !normClaimedSec.startsWith("page ") && normClaimedSec != "manuscript text" && candidates.size == 1)
+        val isAmbiguous = exactMatches.size > 1 && (candidates.size > 1 || !hasExplicitDisambiguator)
+        val preferred = candidates.first()
+        val pageMismatch = if (claimedPage > 0 && preferred.page > 0 && preferred.page != claimedPage) {
+          "Page mismatch: finding cited Page $claimedPage, but exact quote appears on Page ${preferred.page}."
         } else {
           null
         }
+        val anchorId = TypedEvidenceAnchor.computeAnchorId(
+          documentSha256 = resolvedDocSha,
+          pageNumber = preferred.page,
+          section = preferred.section,
+          startOffset = preferred.rawStart,
+          endOffset = preferred.rawEnd,
+          exactQuoteSha256 = quoteSha
+        )
         return QuoteVerificationResult(
           matchKind = QuoteMatchKind.EXACT,
-          resolvedPage = preferred.third,
-          startOffset = preferred.first,
-          endOffset = preferred.second,
+          resolvedPage = preferred.page,
+          startOffset = preferred.rawStart,
+          endOffset = preferred.rawEnd,
           occurrenceCount = exactMatches.size,
-          pageMismatchWarning = pageMismatch
+          pageMismatchWarning = pageMismatch,
+          isAmbiguousDuplicate = isAmbiguous,
+          resolvedSection = preferred.section,
+          exactQuoteSha256 = quoteSha,
+          anchorId = anchorId
         )
       }
 
@@ -3159,18 +3208,27 @@ class Reviewer2PipelineService {
             updatedStatus = FindingStatus.UNVERIFIED
             notes.add("Downgraded: no verbatim manuscript quote provided.")
           } else {
+            val manuscriptDocSha = TamperEvidentAuditLog.sha256Hex(manuscriptText)
             val verification = verifyQuoteInManuscript(
               quote = quote,
               manuscriptText = manuscriptText,
-              claimedPage = claimedPage
+              claimedPage = claimedPage,
+              claimedSection = primaryAnchor?.section,
+              claimedStartOffset = primaryAnchor?.startOffset,
+              claimedEndOffset = primaryAnchor?.endOffset,
+              documentSha256 = manuscriptDocSha
             )
             when (verification.matchKind) {
               QuoteMatchKind.EXACT -> {
                 if (primaryAnchor != null) {
                   val correctedAnchor = primaryAnchor.copy(
                     pageNumber = if (verification.resolvedPage > 0) verification.resolvedPage else primaryAnchor.pageNumber,
+                    section = primaryAnchor.section?.takeIf { it.isNotBlank() } ?: verification.resolvedSection,
                     startOffset = verification.startOffset,
-                    endOffset = verification.endOffset
+                    endOffset = verification.endOffset,
+                    anchorId = verification.anchorId,
+                    documentSha256 = manuscriptDocSha,
+                    exactQuoteSha256 = verification.exactQuoteSha256
                   )
                   updatedSupporting = listOf(correctedAnchor) + updatedSupporting.drop(1)
                 }
@@ -3185,13 +3243,19 @@ class Reviewer2PipelineService {
                   updatedCounter.add(
                     EvidenceAnchor(
                       pageNumber = if (verification.resolvedPage > 0) verification.resolvedPage else claimedPage,
-                      section = primaryAnchor?.section?.ifBlank { "Manuscript text" } ?: "Manuscript text",
+                      section = primaryAnchor?.section?.ifBlank { verification.resolvedSection ?: "Manuscript text" } ?: (verification.resolvedSection ?: "Manuscript text"),
                       exactQuote = quote,
                       startOffset = verification.startOffset,
-                      endOffset = verification.endOffset
+                      endOffset = verification.endOffset,
+                      anchorId = verification.anchorId,
+                      documentSha256 = manuscriptDocSha,
+                      exactQuoteSha256 = verification.exactQuoteSha256
                     )
                   )
                   notes.add("Contradicted by source polarity: verbatim quote directly negates or reverses the stated claim (CONTRADICTED_BY_POLARITY).")
+                } else if (verification.isAmbiguousDuplicate) {
+                  updatedStatus = FindingStatus.PARTIALLY_SUPPORTED
+                  notes.add("Ambiguous repeated source quote (${verification.occurrenceCount} occurrences without unique page+section/offset anchor binding); downgraded from VERIFIED to PARTIALLY SUPPORTED.")
                 } else if (verification.pageMismatchWarning != null) {
                   updatedStatus = FindingStatus.PARTIALLY_SUPPORTED
                   notes.add(verification.pageMismatchWarning)
@@ -3199,7 +3263,7 @@ class Reviewer2PipelineService {
                   updatedStatus = FindingStatus.PARTIALLY_SUPPORTED
                   notes.add("Source authenticity: EXACT quote verified; Scientific entailment: ${entailment.name} (quote alone does not independently establish the stated criticism; downgraded to PARTIALLY SUPPORTED).")
                 } else if (updatedStatus == FindingStatus.VERIFIED) {
-                  notes.add("Source authenticity: EXACT quote verified; Scientific entailment: ENTAILED.")
+                  notes.add("Source authenticity: EXACT unique anchor (${verification.anchorId}) verified; Scientific entailment: ENTAILED.")
                 }
               }
               QuoteMatchKind.FUZZY_LOCALIZED -> {
@@ -4137,7 +4201,9 @@ class Reviewer2PipelineService {
 
     private fun normalizeArmLabel(raw: String): String {
       val leadStrip = Regex("""(?i)^(?:the|a|an|of|with|for|by|in|on|at|to|and|or|reduced|increased|improved|lowered|raised|showed|yielded|had|was|were|compared|comparing|receiving|given|assigned|treated)\s+""")
-      val trailStrip = Regex("""(?i)\s+(?:in|at|on|for|with|among|by|was|were|had|has|have|reduced|increased|improved|mortality|death|survival|risk|rate|patients?|adults?|children|after|over|during)$""")
+      val trailStrip = Regex(
+        """(?i)\s+(?:in|at|on|for|with|among|by|was|were|had|has|have|is|are|showed|shows|yielded|yields|demonstrated|achieved|produced|reported|exhibited|revealed|resulted|associated|reduced|increased|improved|lowered|raised|adjusted|unadjusted|crude|multivariable|multivariate|hr|or|rr|irr|md|smd|auc|mortality|death|survival|risk|rate|patients?|adults?|children|after|over|during)$"""
+      )
       var s = raw.trim().lowercase(Locale.US).replace(Regex("""\s+"""), " ")
       repeat(4) { s = s.replace(leadStrip, "").trim() }
       repeat(4) { s = s.replace(trailStrip, "").trim() }
@@ -4921,22 +4987,24 @@ class Reviewer2PipelineService {
       pdfPageBitmaps: List<Bitmap> = emptyList()
     ): DocumentReadinessResult {
       val liveBitmaps = pdfPageBitmaps.filter { !it.isRecycled }
-      val recomputedDigest = if (liveBitmaps.isNotEmpty()) {
+      val recomputedManifest = if (liveBitmaps.isNotEmpty()) {
         PdfVisionHasher.computeManifest(
           bitmaps = liveBitmaps,
           visionEnabled = true,
           selectedPageIndices = coverageReport?.visionPageNumbers.orEmpty()
-        ).sha256Hex
+        )
       } else {
-        ""
+        null
       }
+      val recomputedDigest = recomputedManifest?.sha256Hex.orEmpty()
       val assessment = DocumentReadinessEvaluator.assess(
         manuscriptText = manuscriptText,
         coverageReport = coverageReport,
         attachedBitmapCount = attachedBitmapCount,
         pdfVisionDigestSha256 = pdfVisionDigestSha256,
         useExternalTextOnlyProvider = useExternalTextOnlyProvider,
-        recomputedVisionDigestSha256 = recomputedDigest
+        recomputedVisionDigestSha256 = recomputedDigest,
+        recomputedVisionManifest = recomputedManifest
       )
       return DocumentReadinessResult(
         isReady = assessment.allowsPreInferenceExecution,
@@ -5031,54 +5099,65 @@ class Reviewer2PipelineService {
         else -> ChannelInspectionOutcome.RULED_OUT_BY_EVIDENCE
       }
 
+      fun channelDigest(channelName: String, payload: String): String =
+        TamperEvidentAuditLog.sha256Hex("channel_v1|$artifactId|$channelName|$payload")
+
       return listOf(
         ChannelInspectionEvidence(
           channel = InspectionChannel.PRIMARY_TABLES,
           outcome = tableOutcome,
           artifactRef = if (tableOutcome == ChannelInspectionOutcome.RULED_OUT_BY_EVIDENCE) "$artifactId#PRIMARY_TABLES" else "",
-          summary = if (tableOutcome == ChannelInspectionOutcome.RULED_OUT_BY_EVIDENCE) "Matched table anchor verified against source window." else "Primary table anchor not positively reconciled."
+          summary = if (tableOutcome == ChannelInspectionOutcome.RULED_OUT_BY_EVIDENCE) "Matched table anchor verified against source window." else "Primary table anchor not positively reconciled.",
+          sourceDigest = if (tableOutcome == ChannelInspectionOutcome.RULED_OUT_BY_EVIDENCE) channelDigest("PRIMARY_TABLES", evidenceWindow) else ""
         ),
         ChannelInspectionEvidence(
           channel = InspectionChannel.FIGURES,
           outcome = figureOutcome,
           artifactRef = if (figureOutcome == ChannelInspectionOutcome.RULED_OUT_BY_EVIDENCE) "$artifactId#FIGURES" else "",
-          summary = if (figureOutcome == ChannelInspectionOutcome.RULED_OUT_BY_EVIDENCE) "Matched figure caption/region verified ($imagesSentCount image(s))." else "Figure content not positively reconciled."
+          summary = if (figureOutcome == ChannelInspectionOutcome.RULED_OUT_BY_EVIDENCE) "Matched figure caption/region verified ($imagesSentCount image(s))." else "Figure content not positively reconciled.",
+          sourceDigest = if (figureOutcome == ChannelInspectionOutcome.RULED_OUT_BY_EVIDENCE) channelDigest("FIGURES", "$imagesSentCount|$evidenceWindow") else ""
         ),
         ChannelInspectionEvidence(
           channel = InspectionChannel.SUPPLEMENTS,
           outcome = suppOutcome,
           artifactRef = if (suppOutcome == ChannelInspectionOutcome.RULED_OUT_BY_EVIDENCE) "$artifactId#SUPPLEMENTS" else "",
-          summary = if (suppOutcome == ChannelInspectionOutcome.RULED_OUT_BY_EVIDENCE) "Supplied supplement text inspected without alternative model." else "Supplementary appendix not positively verified."
+          summary = if (suppOutcome == ChannelInspectionOutcome.RULED_OUT_BY_EVIDENCE) "Supplied supplement text inspected without alternative model." else "Supplementary appendix not positively verified.",
+          sourceDigest = if (suppOutcome == ChannelInspectionOutcome.RULED_OUT_BY_EVIDENCE) channelDigest("SUPPLEMENTS", suppBody) else ""
         ),
         ChannelInspectionEvidence(
           channel = InspectionChannel.SCALE_TRANSFORMATIONS,
           outcome = scaleOutcome,
           artifactRef = if (scaleOutcome == ChannelInspectionOutcome.RULED_OUT_BY_EVIDENCE) "$artifactId#SCALE" else "",
-          summary = if (scaleOutcome == ChannelInspectionOutcome.RULED_OUT_BY_EVIDENCE) "Scale and transformation match source proposition." else "Scale transformation conflict or unverified."
+          summary = if (scaleOutcome == ChannelInspectionOutcome.RULED_OUT_BY_EVIDENCE) "Scale and transformation match source proposition." else "Scale transformation conflict or unverified.",
+          sourceDigest = if (scaleOutcome == ChannelInspectionOutcome.RULED_OUT_BY_EVIDENCE) channelDigest("SCALE_TRANSFORMATIONS", evidenceWindow) else ""
         ),
         ChannelInspectionEvidence(
           channel = InspectionChannel.ROUNDING_TOLERANCE,
           outcome = roundingOutcome,
           artifactRef = if (roundingOutcome == ChannelInspectionOutcome.RULED_OUT_BY_EVIDENCE) "$artifactId#ROUNDING" else "",
-          summary = if (roundingOutcome == ChannelInspectionOutcome.RULED_OUT_BY_EVIDENCE) "Explicit rounding tolerance verified." else "Explicit rounding tolerance unavailable."
+          summary = if (roundingOutcome == ChannelInspectionOutcome.RULED_OUT_BY_EVIDENCE) "Explicit rounding tolerance verified." else "Explicit rounding tolerance unavailable.",
+          sourceDigest = if (roundingOutcome == ChannelInspectionOutcome.RULED_OUT_BY_EVIDENCE) channelDigest("ROUNDING_TOLERANCE", evidenceWindow) else ""
         ),
         ChannelInspectionEvidence(
           channel = InspectionChannel.ADJUSTED_MODELS,
           outcome = adjustedOutcome,
           artifactRef = if (adjustedOutcome == ChannelInspectionOutcome.RULED_OUT_BY_EVIDENCE) "$artifactId#ADJUSTMENT" else "",
-          summary = if (adjustedOutcome == ChannelInspectionOutcome.RULED_OUT_BY_EVIDENCE) "Adjustment status verified against source quote." else "Adjustment/covariate conflict or unverified."
+          summary = if (adjustedOutcome == ChannelInspectionOutcome.RULED_OUT_BY_EVIDENCE) "Adjustment status verified against source quote." else "Adjustment/covariate conflict or unverified.",
+          sourceDigest = if (adjustedOutcome == ChannelInspectionOutcome.RULED_OUT_BY_EVIDENCE) channelDigest("ADJUSTED_MODELS", evidenceWindow) else ""
         ),
         ChannelInspectionEvidence(
           channel = InspectionChannel.SUBGROUP_SCOPE,
           outcome = subgroupOutcome,
           artifactRef = if (subgroupOutcome == ChannelInspectionOutcome.RULED_OUT_BY_EVIDENCE) "$artifactId#SUBGROUP" else "",
-          summary = if (subgroupOutcome == ChannelInspectionOutcome.RULED_OUT_BY_EVIDENCE) "Overall vs subgroup scope verified." else "Subgroup scope conflict or unverified."
+          summary = if (subgroupOutcome == ChannelInspectionOutcome.RULED_OUT_BY_EVIDENCE) "Overall vs subgroup scope verified." else "Subgroup scope conflict or unverified.",
+          sourceDigest = if (subgroupOutcome == ChannelInspectionOutcome.RULED_OUT_BY_EVIDENCE) channelDigest("SUBGROUP_SCOPE", evidenceWindow) else ""
         ),
         ChannelInspectionEvidence(
           channel = InspectionChannel.ALTERNATIVE_METHODS,
           outcome = altOutcome,
           artifactRef = if (altOutcome == ChannelInspectionOutcome.RULED_OUT_BY_EVIDENCE) "$artifactId#ALT_METHODS" else "",
-          summary = if (altOutcome == ChannelInspectionOutcome.RULED_OUT_BY_EVIDENCE) "Alternative estimator/inference method ruled out." else "Alternative statistical method or unknown assumption present."
+          summary = if (altOutcome == ChannelInspectionOutcome.RULED_OUT_BY_EVIDENCE) "Alternative estimator/inference method ruled out." else "Alternative statistical method or unknown assumption present.",
+          sourceDigest = if (altOutcome == ChannelInspectionOutcome.RULED_OUT_BY_EVIDENCE) channelDigest("ALTERNATIVE_METHODS", evidenceWindow) else ""
         )
       )
     }
@@ -5117,13 +5196,19 @@ class Reviewer2PipelineService {
 
       statAudit.reconstructions.forEach { rec ->
         val quoteCheck = if (rec.sourceEvidence.isNotBlank()) {
-          verifyQuoteInManuscript(rec.sourceEvidence, manuscriptText, rec.pageNumber)
+          verifyQuoteInManuscript(
+            quote = rec.sourceEvidence,
+            manuscriptText = manuscriptText,
+            claimedPage = rec.pageNumber,
+            claimedSection = rec.section
+          )
         } else {
           QuoteVerificationResult(QuoteMatchKind.NONE, resolvedPage = 0)
         }
         val recWindow = extractQuoteContextWindow(manuscriptText, quoteCheck, rec.sourceEvidence)
         val conflictingQualifier = hasConflictingReconstructionQualifiers(recWindow)
         val sourceVerified = quoteCheck.matchKind == QuoteMatchKind.EXACT &&
+          !quoteCheck.isAmbiguousDuplicate &&
           extractionConfidence >= 4 &&
           (rec.pageNumber <= 0 || quoteCheck.resolvedPage == rec.pageNumber)
 
@@ -5190,7 +5275,12 @@ class Reviewer2PipelineService {
 
       statAudit.domainFindings.forEach { d ->
         val quoteCheck = if (d.evidenceQuote.isNotBlank()) {
-          verifyQuoteInManuscript(d.evidenceQuote, manuscriptText, d.pageNumber)
+          verifyQuoteInManuscript(
+            quote = d.evidenceQuote,
+            manuscriptText = manuscriptText,
+            claimedPage = d.pageNumber,
+            claimedSection = d.domainModule
+          )
         } else {
           QuoteVerificationResult(QuoteMatchKind.NONE, resolvedPage = 0)
         }
@@ -5208,6 +5298,7 @@ class Reviewer2PipelineService {
           TypedEntailmentStatus.NOT_ENTAILED
         }
         val dSourceVerified = quoteCheck.matchKind == QuoteMatchKind.EXACT &&
+          !quoteCheck.isAmbiguousDuplicate &&
           extractionConfidence >= 4 &&
           (d.pageNumber <= 0 || quoteCheck.resolvedPage == d.pageNumber)
         val dEntailed = dEntailment == TypedEntailmentStatus.ENTAILED
@@ -5479,7 +5570,10 @@ class Reviewer2PipelineService {
       serverAttestation: ServerAttestation? = null,
       expectedAnalysisId: String = "",
       expectedManuscriptSha256: String = "",
-      expectedAuditCommitment: String = ""
+      expectedAuditCommitment: String = "",
+      expectedAttestationBinding: ExpectedAttestationBinding? = null,
+      keyRegistry: AttestationKeyRegistry = AttestationKeyRegistry.DEFAULT,
+      nowMs: Long = System.currentTimeMillis()
     ): String {
       if (refereeDecision == RefereeDecision.INSUFFICIENT_EVIDENCE ||
         refereeDecision == RefereeDecision.OUT_OF_SCOPE
@@ -5496,10 +5590,17 @@ class Reviewer2PipelineService {
       if (anyJsonRepaired || omittedOrPartialPromptPagesCount > 0 || extractionConfidence <= 2 || truncatedStatisticalClaimCount > 0) {
         return "PARTIALLY_VALIDATED"
       }
+      val effectiveBinding = expectedAttestationBinding ?: ExpectedAttestationBinding(
+        analysisId = expectedAnalysisId,
+        manuscriptSha256 = expectedManuscriptSha256,
+        auditCommitment = expectedAuditCommitment,
+        refereeDecision = refereeDecision?.name.orEmpty(),
+        verdict = resolvedVerdict
+      )
       val hasVerifiedAttestation = serverAttestation?.verify(
-        expectedAnalysisId = expectedAnalysisId,
-        expectedManuscriptSha256 = expectedManuscriptSha256,
-        expectedAuditCommitment = expectedAuditCommitment
+        expected = effectiveBinding,
+        keyRegistry = keyRegistry,
+        nowMs = nowMs
       ) == true
       if (!hasVerifiedAttestation) {
         return "PROVISIONAL"
@@ -6009,20 +6110,10 @@ class Reviewer2PipelineService {
             }
         }
         RefereeDecision.VERIFIED_WITH_MINOR_CONCERNS -> when (reviewMode) {
-          ReviewMode.POST_PUBLICATION_APPRAISAL ->
-            if (preOrchestratorVerdict in setOf("SOUND_WITH_CAVEATS", "REQUIRES_CORRECTION", "MAJOR_CONCERNS", "LOW_CREDIBILITY")) {
-              preOrchestratorVerdict
-            } else {
-              "SOUND_WITH_CAVEATS"
-            }
-          ReviewMode.CLINICAL_EVIDENCE_APPRAISAL ->
-            if (preOrchestratorVerdict in setOf("MODERATE_CERTAINTY", "LOW_CERTAINTY", "VERY_LOW_CERTAINTY")) {
-              preOrchestratorVerdict
-            } else {
-              "MODERATE_CERTAINTY"
-            }
+          ReviewMode.POST_PUBLICATION_APPRAISAL -> "SOUND_WITH_CAVEATS"
+          ReviewMode.CLINICAL_EVIDENCE_APPRAISAL -> "MODERATE_CERTAINTY"
           ReviewMode.JOURNAL_REFEREE ->
-            if (preOrchestratorVerdict in setOf("MINOR_REVISION", "MINOR_REVISION_WITH_CAVEATS", "MAJOR_REVISION", "REJECT_AND_RESUBMIT", "REJECT")) {
+            if (preOrchestratorVerdict in setOf("MINOR_REVISION", "MINOR_REVISION_WITH_CAVEATS")) {
               preOrchestratorVerdict
             } else {
               "MINOR_REVISION"
@@ -6030,19 +6121,19 @@ class Reviewer2PipelineService {
         }
         RefereeDecision.VERIFIED_NO_MAJOR_CONCERNS -> when (reviewMode) {
           ReviewMode.POST_PUBLICATION_APPRAISAL ->
-            if (preOrchestratorVerdict in setOf("HIGH_CREDIBILITY", "SOUND_WITH_CAVEATS", "REQUIRES_CORRECTION", "MAJOR_CONCERNS", "LOW_CREDIBILITY")) {
+            if (preOrchestratorVerdict in setOf("HIGH_CREDIBILITY", "SOUND_WITH_CAVEATS")) {
               preOrchestratorVerdict
             } else {
               "HIGH_CREDIBILITY"
             }
           ReviewMode.CLINICAL_EVIDENCE_APPRAISAL ->
-            if (preOrchestratorVerdict in setOf("HIGH_CERTAINTY", "MODERATE_CERTAINTY", "LOW_CERTAINTY", "VERY_LOW_CERTAINTY")) {
+            if (preOrchestratorVerdict in setOf("HIGH_CERTAINTY", "MODERATE_CERTAINTY")) {
               preOrchestratorVerdict
             } else {
               "HIGH_CERTAINTY"
             }
           ReviewMode.JOURNAL_REFEREE ->
-            if (preOrchestratorVerdict in setOf("ACCEPT", "MINOR_REVISION", "MINOR_REVISION_WITH_CAVEATS", "MAJOR_REVISION", "REJECT_AND_RESUBMIT", "REJECT")) {
+            if (preOrchestratorVerdict in setOf("ACCEPT", "MINOR_REVISION", "MINOR_REVISION_WITH_CAVEATS")) {
               preOrchestratorVerdict
             } else {
               "ACCEPT"

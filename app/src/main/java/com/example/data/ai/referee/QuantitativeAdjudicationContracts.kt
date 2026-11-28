@@ -47,14 +47,30 @@ data class ChannelInspectionEvidence(
   val channel: InspectionChannel,
   val outcome: ChannelInspectionOutcome,
   val artifactRef: String,
-  val summary: String
-)
+  val summary: String,
+  val sourceDigest: String = ""
+) {
+  fun isPositiveVerifiedRecord(): Boolean =
+    outcome == ChannelInspectionOutcome.RULED_OUT_BY_EVIDENCE &&
+      artifactRef.isNotBlank() &&
+      summary.isNotBlank() &&
+      HEX64_REGEX.matches(sourceDigest.trim())
+
+  companion object {
+    private val HEX64_REGEX = Regex("^[0-9a-fA-F]{64}$")
+  }
+}
 
 /**
  * Phase 5 explicit discrepancy cross-check contract: a detected numerical discrepancy cannot be
  * escalated to CONFIRMED_ERROR without positive evidence ruling out alternative explanations across
  * all 8 channels (primary tables, figures, supplements, scale transformations, rounding, adjusted
  * models, subgroups, and alternative methods).
+ *
+ * Security / epistemic invariant: bare boolean flags with empty [channelEvidence] NEVER satisfy
+ * [allChannelsChecked]. Every channel must have exactly one positive [ChannelInspectionEvidence]
+ * record with [ChannelInspectionOutcome.RULED_OUT_BY_EVIDENCE], non-blank [artifactRef], non-blank
+ * [summary], and a valid 64-hex SHA-256 [ChannelInspectionEvidence.sourceDigest].
  */
 data class DiscrepancyCrossCheckChecklist(
   val primaryTablesChecked: Boolean = false,
@@ -67,15 +83,11 @@ data class DiscrepancyCrossCheckChecklist(
   val alternativeMethodsChecked: Boolean = false,
   val channelEvidence: List<ChannelInspectionEvidence> = emptyList()
 ) {
-  private fun isChannelVerified(channel: InspectionChannel, legacyFlag: Boolean): Boolean {
-    if (!legacyFlag) return false
-    if (channelEvidence.isEmpty()) return true
-    return channelEvidence.any {
-      it.channel == channel &&
-        it.outcome == ChannelInspectionOutcome.RULED_OUT_BY_EVIDENCE &&
-        it.artifactRef.isNotBlank() &&
-        it.summary.isNotBlank()
-    }
+  private fun isChannelVerified(channel: InspectionChannel, flag: Boolean): Boolean {
+    if (!flag || channelEvidence.isEmpty()) return false
+    val matching = channelEvidence.filter { it.channel == channel }
+    if (matching.size != 1) return false
+    return matching.first().isPositiveVerifiedRecord()
   }
 
   val allChannelsChecked: Boolean
@@ -101,22 +113,19 @@ data class DiscrepancyCrossCheckChecklist(
 
   companion object {
     fun fromEvidence(evidence: List<ChannelInspectionEvidence>): DiscrepancyCrossCheckChecklist {
-      fun hasVerified(channel: InspectionChannel): Boolean =
-        evidence.any {
-          it.channel == channel &&
-            it.outcome == ChannelInspectionOutcome.RULED_OUT_BY_EVIDENCE &&
-            it.artifactRef.isNotBlank() &&
-            it.summary.isNotBlank()
-        }
+      fun hasUniqueVerified(channel: InspectionChannel): Boolean {
+        val matching = evidence.filter { it.channel == channel }
+        return matching.size == 1 && matching.first().isPositiveVerifiedRecord()
+      }
       return DiscrepancyCrossCheckChecklist(
-        primaryTablesChecked = hasVerified(InspectionChannel.PRIMARY_TABLES),
-        figuresChecked = hasVerified(InspectionChannel.FIGURES),
-        supplementsChecked = hasVerified(InspectionChannel.SUPPLEMENTS),
-        scaleTransformationsChecked = hasVerified(InspectionChannel.SCALE_TRANSFORMATIONS),
-        roundingToleranceChecked = hasVerified(InspectionChannel.ROUNDING_TOLERANCE),
-        adjustedModelsChecked = hasVerified(InspectionChannel.ADJUSTED_MODELS),
-        subgroupScopeChecked = hasVerified(InspectionChannel.SUBGROUP_SCOPE),
-        alternativeMethodsChecked = hasVerified(InspectionChannel.ALTERNATIVE_METHODS),
+        primaryTablesChecked = hasUniqueVerified(InspectionChannel.PRIMARY_TABLES),
+        figuresChecked = hasUniqueVerified(InspectionChannel.FIGURES),
+        supplementsChecked = hasUniqueVerified(InspectionChannel.SUPPLEMENTS),
+        scaleTransformationsChecked = hasUniqueVerified(InspectionChannel.SCALE_TRANSFORMATIONS),
+        roundingToleranceChecked = hasUniqueVerified(InspectionChannel.ROUNDING_TOLERANCE),
+        adjustedModelsChecked = hasUniqueVerified(InspectionChannel.ADJUSTED_MODELS),
+        subgroupScopeChecked = hasUniqueVerified(InspectionChannel.SUBGROUP_SCOPE),
+        alternativeMethodsChecked = hasUniqueVerified(InspectionChannel.ALTERNATIVE_METHODS),
         channelEvidence = evidence
       )
     }

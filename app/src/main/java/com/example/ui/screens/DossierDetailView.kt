@@ -650,17 +650,17 @@ fun DossierDetailView(
 
         val serverAttestationVerified = remember(
           review.id,
+          review.userId,
           review.serverAttestationJson,
-          analysisManifest?.analysisId,
-          analysisManifest?.manuscriptSha256,
-          review.auditCommitment
+          review.analysisManifestJson,
+          review.auditCommitment,
+          review.findingsChecksum,
+          review.refereeDecision,
+          review.verdict,
+          review.validationStatus,
+          review.schemaVersion
         ) {
-          ServerAttestation.isVerifiedAttestationJson(
-            raw = review.serverAttestationJson,
-            expectedAnalysisId = analysisManifest?.analysisId.orEmpty(),
-            expectedManuscriptSha256 = analysisManifest?.manuscriptSha256.orEmpty(),
-            expectedAuditCommitment = review.auditCommitment
-          )
+          ServerAttestation.verifyForReview(review)
         }
 
         if (!serverAttestationVerified) {

@@ -149,6 +149,7 @@ class Phase1To4RefereeFoundationTest {
       coverageReport = completeCov,
       attachedBitmapCount = 2,
       pdfVisionDigestSha256 = validVisionSha256,
+      recomputedVisionDigestSha256 = validVisionSha256,
       supplementAttachedText = "Supplementary Appendix Table S1: Sensitivity model HR 0.51."
     )
     assertEquals(DocumentReadiness.READY, readyWithSuppNote.readiness)
@@ -162,11 +163,25 @@ class Phase1To4RefereeFoundationTest {
     assertTrue(readyWithSuppNote.visionPagesBound)
     assertTrue(readyWithSuppNote.visionDigestVerified)
 
+    // Omitting recomputedVisionDigestSha256 when bitmaps are attached MUST fail closed
+    val blankRecomputed = DocumentReadinessEvaluator.assess(
+      manuscriptText = completePaper,
+      coverageReport = completeCov,
+      attachedBitmapCount = 2,
+      pdfVisionDigestSha256 = validVisionSha256,
+      recomputedVisionDigestSha256 = "",
+      supplementAttachedText = "Supplementary Appendix Table S1: Sensitivity model HR 0.51."
+    )
+    assertEquals(DocumentReadiness.INCOMPLETE, blankRecomputed.readiness)
+    assertFalse(blankRecomputed.visionDigestVerified)
+    assertFalse(blankRecomputed.visionPagesBound)
+
     val missingSupp = DocumentReadinessEvaluator.assess(
       manuscriptText = completePaper,
       coverageReport = completeCov,
       attachedBitmapCount = 2,
       pdfVisionDigestSha256 = validVisionSha256,
+      recomputedVisionDigestSha256 = validVisionSha256,
       supplementAttachedText = ""
     )
     assertEquals(DocumentReadiness.READY_WITH_LIMITATIONS, missingSupp.readiness)

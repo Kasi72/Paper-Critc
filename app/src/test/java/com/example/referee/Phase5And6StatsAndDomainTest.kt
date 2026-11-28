@@ -3,8 +3,11 @@ package com.example.referee
 import com.example.data.ai.QuantFindingStatus
 import com.example.data.ai.StudyDesignArchetype
 import com.example.data.ai.referee.AppraisalDomain
+import com.example.data.ai.referee.ChannelInspectionEvidence
+import com.example.data.ai.referee.ChannelInspectionOutcome
 import com.example.data.ai.referee.DiscrepancyCrossCheckChecklist
 import com.example.data.ai.referee.DomainAppraisalAdapters
+import com.example.data.ai.referee.InspectionChannel
 import com.example.data.ai.referee.QuantitativeAdjudicationContracts
 import com.example.data.ai.referee.QuantitativeFindingStatus
 import com.example.data.ai.semantic.CalculatorAssumptionContract
@@ -122,8 +125,8 @@ class Phase5And6StatsAndDomainTest {
     assertEquals(QuantitativeFindingStatus.REQUIRES_SOURCE_RECONCILIATION, heldStatus)
     assertFalse(QuantitativeAdjudicationContracts.canGateScoreOrVerdict(heldStatus, sourceAnchorsVerified = false, estimandCompatible = true))
 
-    // With verified anchors, compatible estimand, and full discrepancy cross-checks -> CONFIRMED_ERROR
-    val completeChecklist = DiscrepancyCrossCheckChecklist(
+    // Bare booleans with empty channelEvidence MUST fail closed (no legacy bypass)
+    val bareBooleansChecklist = DiscrepancyCrossCheckChecklist(
       primaryTablesChecked = true,
       figuresChecked = true,
       supplementsChecked = true,
@@ -133,6 +136,30 @@ class Phase5And6StatsAndDomainTest {
       subgroupScopeChecked = true,
       alternativeMethodsChecked = true
     )
+    assertFalse("Bare booleans without channelEvidence must NEVER pass", bareBooleansChecklist.allChannelsChecked)
+    assertEquals(
+      QuantitativeFindingStatus.REQUIRES_SOURCE_RECONCILIATION,
+      QuantitativeAdjudicationContracts.mapStatus(
+        result = arithError,
+        sourceAnchorsVerified = true,
+        estimandCompatible = true,
+        checklist = bareBooleansChecklist
+      )
+    )
+
+    // With verified anchors, compatible estimand, and full 8-channel positive SHA-256 evidence -> CONFIRMED_ERROR
+    val completeChecklist = DiscrepancyCrossCheckChecklist.fromEvidence(
+      InspectionChannel.entries.map { ch ->
+        ChannelInspectionEvidence(
+          channel = ch,
+          outcome = ChannelInspectionOutcome.RULED_OUT_BY_EVIDENCE,
+          artifactRef = "ART-${ch.name}",
+          summary = "Positive inspection ruled out alternative explanation on ${ch.displayLabel}.",
+          sourceDigest = "d".repeat(64)
+        )
+      }
+    )
+    assertTrue(completeChecklist.allChannelsChecked)
     val confirmedStatus = QuantitativeAdjudicationContracts.mapStatus(
       result = arithError,
       sourceAnchorsVerified = true,

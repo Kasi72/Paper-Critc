@@ -58,7 +58,11 @@ data class EvidenceAnchor(
   val endOffset: Int? = null,
   val boundingBox: List<Float>? = null,
   val extractionMethod: String = "",
-  val sourceChecksum: String = ""
+  val sourceChecksum: String = "",
+  val anchorId: String = "",
+  val documentSha256: String = "",
+  val exactQuoteSha256: String = "",
+  val pdfPageRecordSha256: String = ""
 )
 
 enum class FindingStatus(val displayBadge: String) {
@@ -175,6 +179,10 @@ object ReviewFindingCodec {
       }
       if (a.extractionMethod.isNotBlank()) obj.put("extractionMethod", a.extractionMethod)
       if (a.sourceChecksum.isNotBlank()) obj.put("sourceChecksum", a.sourceChecksum)
+      if (a.anchorId.isNotBlank()) obj.put("anchorId", a.anchorId)
+      if (a.documentSha256.isNotBlank()) obj.put("documentSha256", a.documentSha256)
+      if (a.exactQuoteSha256.isNotBlank()) obj.put("exactQuoteSha256", a.exactQuoteSha256)
+      if (a.pdfPageRecordSha256.isNotBlank()) obj.put("pdfPageRecordSha256", a.pdfPageRecordSha256)
       arr.put(obj)
     }
     return arr
@@ -205,7 +213,11 @@ object ReviewFindingCodec {
             endOffset = if (obj.has("endOffset") && !obj.isNull("endOffset")) obj.optInt("endOffset") else null,
             boundingBox = decodedBox,
             extractionMethod = obj.optString("extractionMethod", ""),
-            sourceChecksum = obj.optString("sourceChecksum", "")
+            sourceChecksum = obj.optString("sourceChecksum", ""),
+            anchorId = obj.optString("anchorId", ""),
+            documentSha256 = obj.optString("documentSha256", ""),
+            exactQuoteSha256 = obj.optString("exactQuoteSha256", ""),
+            pdfPageRecordSha256 = obj.optString("pdfPageRecordSha256", "")
           )
         )
       }

@@ -98,6 +98,47 @@ object DocumentReadinessEvaluator {
     return ranges
   }
 
+  private val METHODS_SUBSTANTIVE_INDICATOR_REGEX = Regex(
+    """(?i)\b(?:randomiz\w*|randomis\w*|cohort|case[\s-]?control|cross[\s-]?sectional|meta[\s-]?analys\w*|systematic\s+review|regression|cox|kaplan|anova|t[\s-]?test|chi[\s-]?square|fisher|bayesian|model|sample|participants?|patients?|subjects?|enrolled|recruited|inclusion|exclusion|intervention|exposure|control|placebo|comparator|blinding|blinded|protocol|eligibility|database|search|outcomes?\s+were\s+(?:measured|defined|assessed)|statistical\s+analys\w*|data\s+collection|experimental|assay|measure\w*|dataset|benchmark|training|validation)\b"""
+  )
+  private val RESULTS_SUBSTANTIVE_INDICATOR_REGEX = Regex(
+    """(?i)(?:\b\d+(?:\.\d+)?\s*%|\bp\s*[<=>≤≥]\s*0?\.\d+|\b(?:95%|90%|99%)\s*(?:ci|cri|confidence\s+interval)|\b(?:hr|or|rr|irr|smd|wmd|auc|beta|β)\s*[=:]?\s*-?\d+(?:\.\d+)?|\bn\s*=\s*\d+|\b(?:mortality|survival|incidence|prevalence|rate|score|mean|median|sd|iqr|effect|difference|reduction|increase|table\s*\d+|figure\s*\d+|fig\.\s*\d+|significant(?:ly)?|primary\s+outcome|secondary\s+outcome|accuracy|f1|rmse|mae)\b)"""
+  )
+  private val STUB_OR_ABSENT_SECTION_REGEX = Regex(
+    """(?i)^\s*(?:none|n/?a|absent|not\s+applicable|not\s+reported|missing|tbd|placeholder|pending|see\s+supplement|omitted)[.\s]*$"""
+  )
+
+  private fun extractSectionBody(trimmed: String, range: SectionAnchorRange): String {
+    val slice = trimmed.substring(range.startOffset.coerceAtLeast(0), range.endOffset.coerceAtMost(trimmed.length))
+    val firstNewline = slice.indexOf('\n')
+    val firstLine = if (firstNewline >= 0) slice.substring(0, firstNewline) else slice
+    val colonIdx = firstLine.indexOf(':')
+    val bodyStartInSlice = when {
+      colonIdx >= 0 -> colonIdx + 1
+      firstNewline >= 0 -> firstNewline + 1
+      else -> slice.length
+    }
+    return slice.substring(bodyStartInSlice.coerceAtMost(slice.length))
+      .replace(Regex("""\[\s*PAGE\s+\d+\s*\]""", RegexOption.IGNORE_CASE), " ")
+      .trim()
+  }
+
+  private fun isSubstantiveMethodsSection(trimmed: String, range: SectionAnchorRange): Boolean {
+    if (range.bodyWordCount < 8) return false
+    val body = extractSectionBody(trimmed, range)
+    if (body.isBlank() || STUB_OR_ABSENT_SECTION_REGEX.matches(body)) return false
+    return METHODS_SUBSTANTIVE_INDICATOR_REGEX.findAll(body).count() >= 1
+  }
+
+  private fun isSubstantiveResultsSection(trimmed: String, range: SectionAnchorRange): Boolean {
+    if (range.bodyWordCount < 8) return false
+    val body = extractSectionBody(trimmed, range)
+    if (body.isBlank() || STUB_OR_ABSENT_SECTION_REGEX.matches(body)) return false
+    val hasQuantNumber = Regex("""\b\d+(?:\.\d+)?%?\b""").containsMatchIn(body)
+    return RESULTS_SUBSTANTIVE_INDICATOR_REGEX.findAll(body).count() >= 1 &&
+      (hasQuantNumber || range.bodyWordCount >= 12)
+  }
+
   fun assess(
     manuscriptText: String,
     coverageReport: DocumentCoverageReport?,
@@ -106,7 +147,8 @@ object DocumentReadinessEvaluator {
     useExternalTextOnlyProvider: Boolean = false,
     supplementAttachedText: String = "",
     sourceFormat: String = "",
-    recomputedVisionDigestSha256: String = ""
+    recomputedVisionDigestSha256: String = "",
+    recomputedVisionManifest: com.example.util.PdfVisionManifestResult? = null
   ): DocumentReadinessAssessment {
     val trimmed = manuscriptText.trim()
     val words = if (trimmed.isBlank()) 0 else trimmed.split(Regex("""\s+""")).size
@@ -158,37 +200,55 @@ object DocumentReadinessEvaluator {
     }
 
     val sectionRanges = detectSectionAnchorRanges(trimmed)
-    val minSectionBodyWords = if (words >= 120) 8 else 1
     val refOffset = REFERENCES_HEADER_REGEX.findAll(trimmed).lastOrNull()?.range?.first ?: trimmed.length
 
     val methodsPresent = sectionRanges.any {
       it.sectionName == "METHODS" &&
         it.startOffset < refOffset &&
-        it.bodyWordCount >= minSectionBodyWords
+        isSubstantiveMethodsSection(trimmed, it)
     }
     val resultsPresent = sectionRanges.any {
       it.sectionName == "RESULTS" &&
         it.startOffset < refOffset &&
-        it.bodyWordCount >= minSectionBodyWords
+        isSubstantiveResultsSection(trimmed, it)
     }
     val tablesAndFiguresDetectable = TABLE_OR_FIGURE_REGEX.containsMatchIn(trimmed)
     val refMatch = REFERENCES_HEADER_REGEX.findAll(trimmed).lastOrNull()
     val referencesSeparated = refMatch != null && refMatch.range.first >= (trimmed.length * 0.25).toInt()
 
-    // PDF vision pages must be cryptographically bound via valid 64-char SHA-256 hex digest matching
-    // both coverage provenance and live bitmap recomputation when supplied.
+    // PDF vision pages must be cryptographically bound via a recomputed manifest or non-blank
+    // recomputed SHA-256 digest matching both caller-supplied digest and coverage provenance.
+    // A blank recomputed digest NEVER verifies attached bitmaps.
     val normalizedProvidedDigest = pdfVisionDigestSha256.trim().lowercase(Locale.US)
     val coverageDigest = coverageReport?.pdfVisionDigestSha256?.trim()?.lowercase(Locale.US).orEmpty()
-    val normalizedRecomputedDigest = recomputedVisionDigestSha256.trim().lowercase(Locale.US)
+    val normalizedRecomputedDigest = (recomputedVisionManifest?.sha256Hex ?: recomputedVisionDigestSha256)
+      .trim()
+      .lowercase(Locale.US)
+    val manifestRecordsValid = if (recomputedVisionManifest == null) {
+      true
+    } else {
+      val orderedPageNums = recomputedVisionManifest.pageRecords.map { it.pageNumber }
+      val expectedPages = coverageReport?.visionPageNumbers.orEmpty()
+      recomputedVisionManifest.visionEnabled &&
+        recomputedVisionManifest.bitmapCount == attachedBitmapCount &&
+        recomputedVisionManifest.pageRecords.size == attachedBitmapCount &&
+        recomputedVisionManifest.pageRecords.all { rec ->
+          rec.pageNumber > 0 &&
+            rec.width > 0 &&
+            rec.height > 0 &&
+            PdfVisionHasher.isValidSha256Hex(rec.sha256Hex)
+        } &&
+        (expectedPages.isEmpty() || orderedPageNums == expectedPages)
+    }
     val visionDigestVerified = if (attachedBitmapCount <= 0) {
       true
     } else {
       val validProvided = PdfVisionHasher.isValidSha256Hex(normalizedProvidedDigest)
+      val validRecomputed = PdfVisionHasher.isValidSha256Hex(normalizedRecomputedDigest)
+      val recomputedMatches = validRecomputed && normalizedRecomputedDigest == normalizedProvidedDigest
       val coverageMatches = coverageDigest.isBlank() ||
         (PdfVisionHasher.isValidSha256Hex(coverageDigest) && coverageDigest == normalizedProvidedDigest)
-      val recomputedMatches = normalizedRecomputedDigest.isBlank() ||
-        (PdfVisionHasher.isValidSha256Hex(normalizedRecomputedDigest) && normalizedRecomputedDigest == normalizedProvidedDigest)
-      validProvided && coverageMatches && recomputedMatches
+      validProvided && recomputedMatches && coverageMatches && manifestRecordsValid
     }
     val visionPagesBound = if (attachedBitmapCount <= 0) {
       true

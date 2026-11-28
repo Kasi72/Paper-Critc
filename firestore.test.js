@@ -85,13 +85,13 @@ function buildFullV5ReviewPayload(userId, nowTimestamp, overrides = {}) {
     extractionConfidence: 5,
     reviewMode: "POST_PUBLICATION_APPRAISAL",
     coverageDisclosure: "12/12 page(s) extracted • Engine: PDFBox-Android (Full ToUnicode) • Visual Pages Pass 1: P1,P5,P8,P9 • Pass 2: P8,P9",
-    validationStatus: "VERIFIED",
+    validationStatus: "PROVISIONAL",
     schemaVersion: 5,
     findingsChunkCount: 0,
     findingsChecksum: "",
     narrativeChunkCount: 0,
     narrativeChecksum: "",
-    serverAttestationJson: buildSampleAttestationJson(),
+    serverAttestationJson: "",
     refereeDecision: "MATERIAL_CONCERNS",
     analysisManifestJson: "{\"analysisId\":\"ana-1\",\"consentVerified\":true}",
     abstentionSummaryJson: "{\"shouldAbstainFromVerifiedVerdict\":false}",
@@ -219,7 +219,7 @@ test("Round-trip preservation & strict v5 immutability: create preserves fields;
   );
   await assertFails(
     reviewRef.update({
-      serverAttestationJson: "",
+      serverAttestationJson: buildSampleAttestationJson(),
       updatedAt: new Date(Date.now() - 100),
     })
   );
@@ -306,9 +306,10 @@ test("Strict schema & attestation trust boundary: rejects unattested VERIFIED/AD
   const created = new Date(Date.now() - 5000);
   const reviewsCol = aliceDb.collection("users").doc(ALICE_UID).collection("reviews");
 
-  // 0. Reject VERIFIED and ADJUDICATED_WITH_CAVEATS without valid serverAttestationJson
+  // 0. Strict client-vs-server trust boundary: clients can NEVER create VERIFIED,
+  // ADJUDICATED_WITH_CAVEATS, or ANY non-empty serverAttestationJson — even with valid-looking JSON.
   await assertFails(
-    reviewsCol.doc("bad_unattested_verified").set(
+    reviewsCol.doc("bad_client_verified_empty_att").set(
       buildFullV5ReviewPayload(ALICE_UID, created, {
         validationStatus: "VERIFIED",
         serverAttestationJson: "",
@@ -316,14 +317,30 @@ test("Strict schema & attestation trust boundary: rejects unattested VERIFIED/AD
     )
   );
   await assertFails(
-    reviewsCol.doc("bad_unattested_caveats").set(
+    reviewsCol.doc("bad_client_verified_forged_att").set(
       buildFullV5ReviewPayload(ALICE_UID, created, {
-        validationStatus: "ADJUDICATED_WITH_CAVEATS",
-        serverAttestationJson: "{\"issuer\":\"forged\"}",
+        validationStatus: "VERIFIED",
+        serverAttestationJson: buildSampleAttestationJson(),
       })
     )
   );
-  // PROVISIONAL without serverAttestationJson succeeds cleanly
+  await assertFails(
+    reviewsCol.doc("bad_client_caveats_forged_att").set(
+      buildFullV5ReviewPayload(ALICE_UID, created, {
+        validationStatus: "ADJUDICATED_WITH_CAVEATS",
+        serverAttestationJson: buildSampleAttestationJson(),
+      })
+    )
+  );
+  await assertFails(
+    reviewsCol.doc("bad_client_provisional_with_att").set(
+      buildFullV5ReviewPayload(ALICE_UID, created, {
+        validationStatus: "PROVISIONAL",
+        serverAttestationJson: buildSampleAttestationJson(),
+      })
+    )
+  );
+  // PROVISIONAL without serverAttestationJson succeeds cleanly for client creates
   await assertSucceeds(
     reviewsCol.doc("ok_unattested_provisional").set(
       buildFullV5ReviewPayload(ALICE_UID, created, {
@@ -332,6 +349,31 @@ test("Strict schema & attestation trust boundary: rejects unattested VERIFIED/AD
       })
     )
   );
+  // Backend Admin SDK (rules bypassed) can persist VERIFIED attested review; owner can read & annotate only
+  const adminAttestedId = "server_attested_verified_01";
+  await testEnv.withSecurityRulesDisabled(async (context) => {
+    await context
+      .firestore()
+      .collection("users")
+      .doc(ALICE_UID)
+      .collection("reviews")
+      .doc(adminAttestedId)
+      .set(
+        buildFullV5ReviewPayload(ALICE_UID, created, {
+          reviewMode: "POST_PUBLICATION_APPRAISAL",
+          refereeDecision: "VERIFIED_NO_MAJOR_CONCERNS",
+          verdict: "HIGH_CREDIBILITY",
+          validationStatus: "VERIFIED",
+          serverAttestationJson: buildSampleAttestationJson(),
+        })
+      );
+  });
+  const attestedRef = reviewsCol.doc(adminAttestedId);
+  const attestedSnap = await assertSucceeds(attestedRef.get());
+  assert.equal(attestedSnap.data().validationStatus, "VERIFIED");
+  await assertSucceeds(attestedRef.update({ bookmarked: true, updatedAt: new Date(Date.now() - 200) }));
+  await assertFails(attestedRef.update({ serverAttestationJson: "", updatedAt: new Date(Date.now() - 100) }));
+  await assertFails(attestedRef.update({ validationStatus: "PROVISIONAL", updatedAt: new Date(Date.now() - 100) }));
 
   // 1. Reject zero rubric score (requires 1..10 unless INSUFFICIENT_EVIDENCE_FOR_ASSESSMENT)
   await assertFails(
@@ -544,7 +586,7 @@ test("Referee provenance, manifest, abstention, auditCommitment immutability, an
   await assertSucceeds(
     ref.set(
       buildFullV5ReviewPayload(ALICE_UID, created, {
-        verdict: "REQUIRES_CORRECTION",
+        verdict: "SOUND_WITH_CAVEATS",
         refereeDecision: "VERIFIED_WITH_MINOR_CONCERNS",
         analysisManifestJson: "{\"analysisId\":\"ana-1\",\"modelId\":\"gemini-3.8-flash\"}",
         abstentionSummaryJson: "{\"shouldAbstainFromVerifiedVerdict\":false}",
@@ -555,6 +597,47 @@ test("Referee provenance, manifest, abstention, auditCommitment immutability, an
       })
     )
   );
+
+  // Exhaustive reviewMode:refereeDecision:verdict allowlist rejects all contradictory pairings (zero .+)
+  const forbiddenPairings = [
+    ["POST_PUBLICATION_APPRAISAL", "VERIFIED_WITH_MINOR_CONCERNS", "REQUIRES_CORRECTION"],
+    ["POST_PUBLICATION_APPRAISAL", "VERIFIED_NO_MAJOR_CONCERNS", "LOW_CREDIBILITY"],
+    ["POST_PUBLICATION_APPRAISAL", "VERIFIED_NO_MAJOR_CONCERNS", "INSUFFICIENT_EVIDENCE_FOR_ASSESSMENT"],
+    ["POST_PUBLICATION_APPRAISAL", "MATERIAL_CONCERNS", "HIGH_CREDIBILITY"],
+    ["POST_PUBLICATION_APPRAISAL", "MATERIAL_CONCERNS", "PROVISIONAL_APPRAISAL"],
+    ["POST_PUBLICATION_APPRAISAL", "MAJOR_UNRESOLVED_CONCERNS", "SOUND_WITH_CAVEATS"],
+    ["JOURNAL_REFEREE", "VERIFIED_NO_MAJOR_CONCERNS", "REJECT"],
+    ["JOURNAL_REFEREE", "VERIFIED_WITH_MINOR_CONCERNS", "ACCEPT"],
+    ["JOURNAL_REFEREE", "MATERIAL_CONCERNS", "ACCEPT"],
+    ["JOURNAL_REFEREE", "MAJOR_UNRESOLVED_CONCERNS", "MINOR_REVISION"],
+    ["CLINICAL_EVIDENCE_APPRAISAL", "VERIFIED_NO_MAJOR_CONCERNS", "VERY_LOW_CERTAINTY"],
+    ["CLINICAL_EVIDENCE_APPRAISAL", "VERIFIED_WITH_MINOR_CONCERNS", "HIGH_CERTAINTY"],
+    ["CLINICAL_EVIDENCE_APPRAISAL", "MAJOR_UNRESOLVED_CONCERNS", "MODERATE_CERTAINTY"],
+  ];
+  for (let i = 0; i < forbiddenPairings.length; i++) {
+    const [reviewMode, refereeDecision, verdict] = forbiddenPairings[i];
+    const zeroScores = verdict === "INSUFFICIENT_EVIDENCE_FOR_ASSESSMENT"
+      ? {
+          credibilityScore: 0,
+          methodologyScore: 0,
+          significanceScore: 0,
+          clarityScore: 0,
+          originalityScore: 0,
+          mathRigorScore: 0,
+          reproducibilityScore: 0,
+        }
+      : {};
+    await assertFails(
+      aliceDb.collection("users").doc(ALICE_UID).collection("reviews").doc(`bad_pair_${i}`).set(
+        buildFullV5ReviewPayload(ALICE_UID, created, {
+          reviewMode,
+          refereeDecision,
+          verdict,
+          ...zeroScores,
+        })
+      )
+    );
+  }
 
   // Bookmark partial update succeeds while all provenance fields remain immutable
   await assertSucceeds(
@@ -645,8 +728,9 @@ test("Referee provenance, manifest, abstention, auditCommitment immutability, an
     )
   );
 
-  // analysis_jobs/{jobId} rules
+  // Hardened analysis_jobs/{jobId} rules (nonce, attemptCount, consent freshness, future expiresAt)
   const jobsCol = aliceDb.collection("users").doc(ALICE_UID).collection("analysis_jobs");
+  const nowMs = Date.now();
   const validJob = {
     userId: ALICE_UID,
     jobId: "job_001",
@@ -654,7 +738,12 @@ test("Referee provenance, manifest, abstention, auditCommitment immutability, an
     manuscriptSha256: "a".repeat(64),
     consentDigestAtApproval: "b".repeat(64),
     reviewMode: "POST_PUBLICATION_APPRAISAL",
-    createdAt: created,
+    nonce: "nonce_secure_random_123456",
+    attemptCount: 0,
+    createdAt: new Date(nowMs - 2000),
+    consentApprovedAt: new Date(nowMs - 5000),
+    expiresAt: new Date(nowMs + 30 * 60 * 1000),
+    retentionDeleteAfter: new Date(nowMs + 7 * 24 * 60 * 60 * 1000),
   };
   await assertSucceeds(jobsCol.doc("job_001").set(validJob));
   await assertFails(
@@ -663,10 +752,43 @@ test("Referee provenance, manifest, abstention, auditCommitment immutability, an
   await assertFails(
     jobsCol.doc("job_bad_hash").set({ ...validJob, jobId: "job_bad_hash", manuscriptSha256: "short" })
   );
+  await assertFails(
+    jobsCol.doc("job_bad_nonce").set({ ...validJob, jobId: "job_bad_nonce", nonce: "short" })
+  );
+  await assertFails(
+    jobsCol.doc("job_bad_attempt").set({ ...validJob, jobId: "job_bad_attempt", attemptCount: 1 })
+  );
+  await assertFails(
+    jobsCol.doc("job_stale_consent").set({
+      ...validJob,
+      jobId: "job_stale_consent",
+      consentApprovedAt: new Date(nowMs - 25 * 60 * 60 * 1000),
+    })
+  );
+  await assertFails(
+    jobsCol.doc("job_expired").set({
+      ...validJob,
+      jobId: "job_expired",
+      expiresAt: new Date(nowMs - 1000),
+    })
+  );
+  await assertFails(
+    jobsCol.doc("job_too_far_expiry").set({
+      ...validJob,
+      jobId: "job_too_far_expiry",
+      expiresAt: new Date(nowMs + 25 * 60 * 60 * 1000),
+    })
+  );
   await assertFails(jobsCol.doc("job_001").update({ status: "COMPLETED" }));
   await assertFails(
     bobDb.collection("users").doc(ALICE_UID).collection("analysis_jobs").doc("job_001").get()
   );
+
+  // Server-only analysis_nonces/{nonce} MUST deny all client reads and writes
+  const noncesCol = aliceDb.collection("users").doc(ALICE_UID).collection("analysis_nonces");
+  await assertFails(noncesCol.doc("nonce_secure_random_123456").set({ userId: ALICE_UID, jobId: "job_001" }));
+  await assertFails(noncesCol.doc("nonce_secure_random_123456").get());
+  await assertFails(noncesCol.get());
 
   await assertSucceeds(jobsCol.doc("job_001").delete());
   await assertSucceeds(maxRef.delete());

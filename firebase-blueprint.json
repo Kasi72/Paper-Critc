@@ -309,10 +309,49 @@
           "enum": ["POST_PUBLICATION_APPRAISAL", "JOURNAL_REFEREE", "CLINICAL_EVIDENCE_APPRAISAL"],
           "description": "Requested appraisal mode"
         },
+        "nonce": {
+          "type": "string",
+          "description": "Single-use replay-protection nonce (16-128 URL-safe chars)"
+        },
+        "attemptCount": {
+          "type": "integer",
+          "description": "Server-managed execution attempt counter (must be 0 on client create)"
+        },
+        "leaseOwner": {
+          "type": "string",
+          "description": "Server-assigned Cloud Function worker lease identifier"
+        },
         "createdAt": {
           "type": "string",
           "format": "date-time",
           "description": "Server creation timestamp"
+        },
+        "consentApprovedAt": {
+          "type": "string",
+          "format": "date-time",
+          "description": "Timestamp when user approved remote inference consent (max age 24h)"
+        },
+        "expiresAt": {
+          "type": "string",
+          "format": "date-time",
+          "description": "Job expiration timestamp (must be in the future, max 24h)"
+        },
+        "retentionDeleteAfter": {
+          "type": "string",
+          "format": "date-time",
+          "description": "Optional TTL deletion timestamp for retention hygiene"
+        },
+        "reviewId": {
+          "type": "string",
+          "description": "Server-written attested PaperReview document ID on completion"
+        },
+        "errorCode": {
+          "type": "string",
+          "description": "Sanitized server failure code when status is FAILED"
+        },
+        "errorMessage": {
+          "type": "string",
+          "description": "Sanitized user-safe failure reason when status is FAILED"
         }
       },
       "required": [
@@ -322,8 +361,38 @@
         "manuscriptSha256",
         "consentDigestAtApproval",
         "reviewMode",
-        "createdAt"
+        "nonce",
+        "attemptCount",
+        "createdAt",
+        "consentApprovedAt",
+        "expiresAt"
       ]
+    },
+    "AnalysisNonce": {
+      "title": "AnalysisNonce",
+      "description": "Server-only single-use replay-protection nonce ledger for AnalysisJob submissions.",
+      "type": "object",
+      "properties": {
+        "userId": {
+          "type": "string",
+          "description": "Owner UID"
+        },
+        "jobId": {
+          "type": "string",
+          "description": "Associated job ID"
+        },
+        "consumedAt": {
+          "type": "string",
+          "format": "date-time",
+          "description": "Timestamp when nonce was consumed by the backend worker"
+        },
+        "retentionDeleteAfter": {
+          "type": "string",
+          "format": "date-time",
+          "description": "TTL retention timestamp"
+        }
+      },
+      "required": ["userId", "jobId", "consumedAt"]
     }
   },
   "firestore": {
@@ -331,13 +400,19 @@
       "schema": {
         "$ref": "#/entities/PaperReview"
       },
-      "description": "Per-user subcollection of critical journal paper reviews and source-anchored appraisal dossiers."
+      "description": "Per-user subcollection of critical journal paper reviews and source-anchored appraisal dossiers. Client creates are restricted to provisional/unattested states; VERIFIED reviews are written exclusively by the backend Admin SDK worker."
     },
     "/users/{userId}/analysis_jobs/{jobId}": {
       "schema": {
         "$ref": "#/entities/AnalysisJob"
       },
-      "description": "Per-user subcollection of server-orchestrated referee analysis jobs."
+      "description": "Per-user subcollection of server-orchestrated referee analysis jobs with expiry, nonce replay protection, and consent freshness bounds."
+    },
+    "/users/{userId}/analysis_nonces/{nonce}": {
+      "schema": {
+        "$ref": "#/entities/AnalysisNonce"
+      },
+      "description": "Server-only replay-protection nonce ledger (all client reads and writes denied)."
     }
   }
 }

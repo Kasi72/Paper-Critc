@@ -4,6 +4,7 @@ import com.example.data.ai.Reviewer2PipelineService
 import com.example.data.ai.StudyDesignArchetype
 import com.example.data.model.FindingStatus
 import com.example.data.model.ReviewFinding
+import com.example.util.DocumentCoverageReport
 
 enum class ReleaseValidationState {
   INTERNAL_INVARIANTS_PASS,
@@ -242,8 +243,44 @@ object ReleaseReadinessEvaluator {
       )
     )
 
-    // 12. Trust boundary, fail-closed parsing & release verification
+    // 12. Trust boundary, cryptographic attestation fail-closed & release verification
     val pipelineAvailable = Reviewer2PipelineService::class.java.simpleName == "Reviewer2PipelineService"
+    val forgedAttestation = ServerAttestation(
+      issuer = "paper-critic-backend",
+      keyId = "unknown-forged-key",
+      ownerUid = "uid-attacker",
+      jobId = "job-forged",
+      analysisId = "an-forged",
+      manuscriptSha256 = "a".repeat(64),
+      auditCommitment = "b".repeat(64),
+      refereeDecision = "VERIFIED_NO_MAJOR_CONCERNS",
+      verdict = "HIGH_CREDIBILITY",
+      validationStatus = "VERIFIED",
+      schemaVersion = 5,
+      attestedAtMs = 1_700_000_000_000L,
+      expiresAtMs = 1_900_000_000_000L,
+      signatureHex = "c".repeat(140)
+    )
+    val forgedRejected = !forgedAttestation.verify(
+      expected = ExpectedAttestationBinding(analysisId = "an-forged")
+    )
+    val bareBooleanChecklistRejected = !DiscrepancyCrossCheckChecklist(
+      primaryTablesChecked = true,
+      figuresChecked = true,
+      supplementsChecked = true,
+      scaleTransformationsChecked = true,
+      roundingToleranceChecked = true,
+      adjustedModelsChecked = true,
+      subgroupScopeChecked = true,
+      alternativeMethodsChecked = true
+    ).allChannelsChecked
+    val blankRecomputedVisionRejected = !DocumentReadinessEvaluator.assess(
+      manuscriptText = benchFixtures.first().input.manuscriptText,
+      coverageReport = DocumentCoverageReport.forCompleteText(benchFixtures.first().input.manuscriptText),
+      attachedBitmapCount = 1,
+      pdfVisionDigestSha256 = "a".repeat(64),
+      recomputedVisionDigestSha256 = ""
+    ).visionDigestVerified
     val clientStatus = Reviewer2PipelineService.computeValidationStatus(
       resolvedVerdict = "HIGH_CREDIBILITY",
       adjudicatedFindings = listOf(
@@ -261,19 +298,22 @@ object ReleaseReadinessEvaluator {
       extractionConfidence = 5,
       truncatedStatisticalClaimCount = 0,
       refereeDecision = RefereeDecision.VERIFIED_NO_MAJOR_CONCERNS,
-      serverAttestation = null
+      serverAttestation = forgedAttestation
     )
     val failClosedManifest = AnalysisManifest.fromJson("""{"analysisId":"a1"}""")
     val failClosedReadiness = DocumentReadinessAssessment.fromJson("""{"readiness":"READY"}""")
     val trustBoundaryOk = clientStatus == "PROVISIONAL" &&
+      forgedRejected &&
+      bareBooleanChecklistRejected &&
+      blankRecomputedVisionRejected &&
       failClosedManifest?.consentVerified == false &&
       failClosedReadiness?.visionPagesBound == false
     results.add(
       ReleaseGateCheckResult(
         12,
-        "Trust Boundary, Fail-Closed Parsing & Release Verification",
+        "Trust Boundary, Cryptographic Fail-Closed & Release Verification",
         architectureDocPresent && pipelineAvailable && trustBoundaryOk,
-        "architectureDocPresent=$architectureDocPresent, clientStatus=$clientStatus, failClosedParsing=$trustBoundaryOk"
+        "architectureDocPresent=$architectureDocPresent, clientStatus=$clientStatus, forgedRejected=$forgedRejected, bareChecklistRejected=$bareBooleanChecklistRejected, blankVisionRejected=$blankRecomputedVisionRejected"
       )
     )
 

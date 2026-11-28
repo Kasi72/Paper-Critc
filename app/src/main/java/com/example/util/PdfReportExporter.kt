@@ -1853,12 +1853,7 @@ object PdfReportExporter {
       expectedAnalysisId = analysisManifest?.analysisId.orEmpty(),
       expectedManuscriptSha256 = analysisManifest?.manuscriptSha256.orEmpty()
     )
-    val serverAttestationVerified = ServerAttestation.isVerifiedAttestationJson(
-      raw = review.serverAttestationJson,
-      expectedAnalysisId = analysisManifest?.analysisId.orEmpty(),
-      expectedManuscriptSha256 = analysisManifest?.manuscriptSha256.orEmpty(),
-      expectedAuditCommitment = review.auditCommitment
-    )
+    val serverAttestationVerified = ServerAttestation.verifyForReview(review)
 
     val coverageText = buildString {
       if (refereeDecision != null) {

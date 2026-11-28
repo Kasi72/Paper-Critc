@@ -45,8 +45,21 @@ data class TypedEvidenceAnchor(
   val exactQuote: String,
   val boundingBox: List<Float>? = null,
   val extractionMethod: String,
-  val sourceChecksum: String
+  val sourceChecksum: String,
+  val anchorId: String = "",
+  val documentSha256: String = "",
+  val exactQuoteSha256: String = "",
+  val pdfPageRecordSha256: String = ""
 ) {
+  fun hasImmutableCoordinateBinding(): Boolean =
+    anchorId.isNotBlank() &&
+      HEX64_ANCHOR_REGEX.matches(documentSha256.trim()) &&
+      HEX64_ANCHOR_REGEX.matches(exactQuoteSha256.trim()) &&
+      startOffset != null &&
+      endOffset != null &&
+      endOffset > startOffset &&
+      exactQuote.trim().length >= 8
+
   fun toEvidenceAnchor(): EvidenceAnchor = EvidenceAnchor(
     documentId = documentId,
     pageNumber = pageNumber,
@@ -56,25 +69,59 @@ data class TypedEvidenceAnchor(
     endOffset = endOffset,
     boundingBox = boundingBox,
     extractionMethod = extractionMethod,
-    sourceChecksum = sourceChecksum
+    sourceChecksum = sourceChecksum,
+    anchorId = anchorId,
+    documentSha256 = documentSha256,
+    exactQuoteSha256 = exactQuoteSha256,
+    pdfPageRecordSha256 = pdfPageRecordSha256
   )
 
   companion object {
+    private val HEX64_ANCHOR_REGEX = Regex("^[0-9a-fA-F]{64}$")
+
+    fun computeAnchorId(
+      documentSha256: String,
+      pageNumber: Int,
+      section: String?,
+      startOffset: Int?,
+      endOffset: Int?,
+      exactQuoteSha256: String
+    ): String {
+      val canonical = "anchor_v1|doc=${documentSha256.lowercase()}|p=$pageNumber|sec=${section.orEmpty().trim()}|s=${startOffset ?: -1}|e=${endOffset ?: -1}|q=${exactQuoteSha256.lowercase()}"
+      return "ANC-${TamperEvidentAuditLog.sha256Hex(canonical).take(16)}"
+    }
+
     fun fromEvidenceAnchor(
       anchor: EvidenceAnchor,
       defaultExtractionMethod: String = "TextCoordinateMatch",
-      defaultChecksum: String = ""
-    ): TypedEvidenceAnchor = TypedEvidenceAnchor(
-      documentId = anchor.documentId,
-      pageNumber = anchor.pageNumber,
-      section = anchor.section,
-      startOffset = anchor.startOffset,
-      endOffset = anchor.endOffset,
-      exactQuote = anchor.exactQuote,
-      boundingBox = anchor.boundingBox,
-      extractionMethod = anchor.extractionMethod.ifBlank { defaultExtractionMethod },
-      sourceChecksum = anchor.sourceChecksum.ifBlank { defaultChecksum }
-    )
+      defaultChecksum: String = "",
+      defaultDocumentSha256: String = ""
+    ): TypedEvidenceAnchor {
+      val docSha = anchor.documentSha256.ifBlank { defaultDocumentSha256.ifBlank { anchor.sourceChecksum.ifBlank { defaultChecksum } } }
+      val quoteSha = anchor.exactQuoteSha256.ifBlank {
+        if (anchor.exactQuote.isNotBlank()) TamperEvidentAuditLog.sha256Hex(anchor.exactQuote.trim()) else ""
+      }
+      val resolvedAnchorId = anchor.anchorId.ifBlank {
+        if (docSha.isNotBlank() && quoteSha.isNotBlank() && anchor.startOffset != null && anchor.endOffset != null) {
+          computeAnchorId(docSha, anchor.pageNumber, anchor.section, anchor.startOffset, anchor.endOffset, quoteSha)
+        } else ""
+      }
+      return TypedEvidenceAnchor(
+        documentId = anchor.documentId,
+        pageNumber = anchor.pageNumber,
+        section = anchor.section,
+        startOffset = anchor.startOffset,
+        endOffset = anchor.endOffset,
+        exactQuote = anchor.exactQuote,
+        boundingBox = anchor.boundingBox,
+        extractionMethod = anchor.extractionMethod.ifBlank { defaultExtractionMethod },
+        sourceChecksum = anchor.sourceChecksum.ifBlank { defaultChecksum },
+        anchorId = resolvedAnchorId,
+        documentSha256 = docSha,
+        exactQuoteSha256 = quoteSha,
+        pdfPageRecordSha256 = anchor.pdfPageRecordSha256
+      )
+    }
   }
 }
 

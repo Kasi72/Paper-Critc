@@ -143,63 +143,328 @@ data class AbstentionResult(
   }
 }
 
+/**
+ * Pinned, rotatable public key entry for cryptographic [ServerAttestation] verification.
+ * Uses X.509 SubjectPublicKeyInfo (SPKI) Base64 encoding for ECDSA P-256 (`SHA256withECDSA`),
+ * natively supported across Android API 24+, JVM 11+, and Node.js `node:crypto`.
+ */
+data class AttestationPublicKey(
+  val keyId: String,
+  val issuer: String,
+  val algorithm: String = "SHA256withECDSA",
+  val spkiPublicKeyBase64: String,
+  val notBeforeMs: Long = 0L,
+  val notAfterMs: Long = Long.MAX_VALUE,
+  val revoked: Boolean = false
+) {
+  fun isActiveAt(nowMs: Long): Boolean =
+    !revoked &&
+      keyId.isNotBlank() &&
+      issuer.isNotBlank() &&
+      spkiPublicKeyBase64.isNotBlank() &&
+      nowMs in notBeforeMs..notAfterMs
+}
+
+/**
+ * Registry of pinned backend signing public keys.
+ * Fails closed by default when no production public key is pinned so that unattested/forged
+ * client payloads can NEVER pass cryptographic verification.
+ */
+class AttestationKeyRegistry(
+  private val keys: List<AttestationPublicKey>
+) {
+  fun findValidKey(issuer: String, keyId: String, nowMs: Long): AttestationPublicKey? =
+    keys.firstOrNull {
+      it.issuer == issuer.trim() &&
+        it.keyId == keyId.trim() &&
+        it.isActiveAt(nowMs)
+    }
+
+  companion object {
+    /**
+     * Production default registry. Contains no private key material and fails closed unless
+     * populated with pinned KMS/backend public keys via [fromPublicKeys] or [configureDefault].
+     */
+    @Volatile
+    var DEFAULT: AttestationKeyRegistry = AttestationKeyRegistry(emptyList())
+      private set
+
+    fun fromPublicKeys(keys: List<AttestationPublicKey>): AttestationKeyRegistry =
+      AttestationKeyRegistry(keys.toList())
+
+    fun configureDefault(keys: List<AttestationPublicKey>) {
+      DEFAULT = AttestationKeyRegistry(keys.toList())
+    }
+  }
+}
+
+/**
+ * Expected immutable review fields that MUST match the signed [ServerAttestation] payload.
+ */
+data class ExpectedAttestationBinding(
+  val ownerUid: String = "",
+  val jobId: String = "",
+  val analysisId: String = "",
+  val manuscriptSha256: String = "",
+  val replicationCodeSha256: String = "",
+  val pdfVisionDigestSha256: String = "",
+  val auditCommitment: String = "",
+  val findingsChecksum: String = "",
+  val narrativeChecksum: String = "",
+  val refereeDecision: String = "",
+  val verdict: String = "",
+  val validationStatus: String = "",
+  val schemaVersion: Int? = null
+)
+
 data class ServerAttestation(
   val issuer: String,
   val keyId: String,
+  val ownerUid: String = "",
+  val jobId: String = "",
   val analysisId: String,
   val manuscriptSha256: String,
+  val replicationCodeSha256: String = "",
+  val pdfVisionDigestSha256: String = "",
   val auditCommitment: String,
+  val findingsChecksum: String = "",
+  val narrativeChecksum: String = "",
+  val refereeDecision: String = "",
+  val verdict: String = "",
   val validationStatus: String,
+  val schemaVersion: Int = 5,
   val attestedAtMs: Long,
-  val signatureHex: String
+  val expiresAtMs: Long = 0L,
+  val signatureHex: String,
+  val algorithm: String = "SHA256withECDSA"
 ) {
+  /**
+   * Canonical deterministic signing message shared identically between Kotlin Android verifier
+   * and Node.js Cloud Function signer (`functions/src/attestationSigner.js`).
+   */
+  fun canonicalSigningPayload(): String = listOf(
+    "paper_critic_attestation_v2",
+    "alg=${algorithm.trim()}",
+    "issuer=${issuer.trim()}",
+    "keyId=${keyId.trim()}",
+    "ownerUid=${ownerUid.trim()}",
+    "jobId=${jobId.trim()}",
+    "analysisId=${analysisId.trim()}",
+    "manuscriptSha256=${manuscriptSha256.trim().lowercase()}",
+    "replicationCodeSha256=${replicationCodeSha256.trim().lowercase()}",
+    "pdfVisionDigestSha256=${pdfVisionDigestSha256.trim().lowercase()}",
+    "auditCommitment=${auditCommitment.trim().lowercase()}",
+    "findingsChecksum=${findingsChecksum.trim().lowercase()}",
+    "narrativeChecksum=${narrativeChecksum.trim().lowercase()}",
+    "refereeDecision=${refereeDecision.trim()}",
+    "verdict=${verdict.trim()}",
+    "validationStatus=${validationStatus.trim()}",
+    "schemaVersion=$schemaVersion",
+    "attestedAtMs=$attestedAtMs",
+    "expiresAtMs=$expiresAtMs"
+  ).joinToString("\n")
+
+  /**
+   * Full cryptographic verification: validates expiry, key registry pinning/revocation,
+   * ASN.1 DER ECDSA P-256 signature over [canonicalSigningPayload], and exact equality on every
+   * bound immutable field supplied in [expected].
+   */
+  fun verify(
+    expected: ExpectedAttestationBinding,
+    keyRegistry: AttestationKeyRegistry = AttestationKeyRegistry.DEFAULT,
+    nowMs: Long = System.currentTimeMillis()
+  ): Boolean {
+    if (issuer.isBlank() || keyId.isBlank() || ownerUid.isBlank() || jobId.isBlank() || analysisId.isBlank()) {
+      return false
+    }
+    if (algorithm != "SHA256withECDSA") return false
+    if (attestedAtMs <= 0L || expiresAtMs <= attestedAtMs || nowMs > expiresAtMs) return false
+    if (schemaVersion < 5) return false
+    if (!HEX64_REGEX.matches(manuscriptSha256.trim())) return false
+    if (!HEX64_REGEX.matches(auditCommitment.trim())) return false
+    if (replicationCodeSha256.isNotBlank() && !HEX64_REGEX.matches(replicationCodeSha256.trim())) return false
+    if (pdfVisionDigestSha256.isNotBlank() && !HEX64_REGEX.matches(pdfVisionDigestSha256.trim())) return false
+    if (findingsChecksum.isNotBlank() && !HEX64_REGEX.matches(findingsChecksum.trim())) return false
+    if (narrativeChecksum.isNotBlank() && !HEX64_REGEX.matches(narrativeChecksum.trim())) return false
+    if (validationStatus !in setOf("VERIFIED", "ADJUDICATED_WITH_CAVEATS")) return false
+    if (refereeDecision.isBlank() || verdict.isBlank()) return false
+    if (!DER_SIGNATURE_HEX_REGEX.matches(signatureHex.trim())) return false
+
+    if (expected.ownerUid.isNotBlank() && ownerUid != expected.ownerUid.trim()) return false
+    if (expected.jobId.isNotBlank() && jobId != expected.jobId.trim()) return false
+    if (expected.analysisId.isNotBlank() && analysisId != expected.analysisId.trim()) return false
+    if (expected.manuscriptSha256.isNotBlank() && !manuscriptSha256.equals(expected.manuscriptSha256.trim(), ignoreCase = true)) {
+      return false
+    }
+    if (expected.replicationCodeSha256.isNotBlank() && !replicationCodeSha256.equals(expected.replicationCodeSha256.trim(), ignoreCase = true)) {
+      return false
+    }
+    if (expected.pdfVisionDigestSha256.isNotBlank() && !pdfVisionDigestSha256.equals(expected.pdfVisionDigestSha256.trim(), ignoreCase = true)) {
+      return false
+    }
+    if (expected.auditCommitment.isNotBlank() && !auditCommitment.equals(expected.auditCommitment.trim(), ignoreCase = true)) {
+      return false
+    }
+    if (expected.findingsChecksum.isNotBlank() && !findingsChecksum.equals(expected.findingsChecksum.trim(), ignoreCase = true)) {
+      return false
+    }
+    if (expected.narrativeChecksum.isNotBlank() && !narrativeChecksum.equals(expected.narrativeChecksum.trim(), ignoreCase = true)) {
+      return false
+    }
+    if (expected.refereeDecision.isNotBlank() && refereeDecision != expected.refereeDecision.trim()) return false
+    if (expected.verdict.isNotBlank() && verdict != expected.verdict.trim()) return false
+    if (expected.validationStatus.isNotBlank() && validationStatus != expected.validationStatus.trim()) return false
+    if (expected.schemaVersion != null && schemaVersion != expected.schemaVersion) return false
+
+    val pinnedKey = keyRegistry.findValidKey(issuer = issuer, keyId = keyId, nowMs = nowMs) ?: return false
+    if (pinnedKey.algorithm != algorithm) return false
+
+    return verifyEcdsaSignature(
+      canonicalPayload = canonicalSigningPayload(),
+      signatureHex = signatureHex.trim(),
+      spkiPublicKeyBase64 = pinnedKey.spkiPublicKeyBase64
+    )
+  }
+
+  /**
+   * Convenience overload that delegates to full cryptographic verification.
+   */
   fun verify(
     expectedAnalysisId: String = "",
     expectedManuscriptSha256: String = "",
-    expectedAuditCommitment: String = ""
-  ): Boolean {
-    if (issuer.isBlank() || keyId.isBlank() || attestedAtMs <= 0L) return false
-    if (!HEX64_REGEX.matches(manuscriptSha256.trim())) return false
-    if (!HEX64_REGEX.matches(auditCommitment.trim())) return false
-    if (!SIGNATURE_HEX_REGEX.matches(signatureHex.trim())) return false
-    if (validationStatus !in setOf("VERIFIED", "ADJUDICATED_WITH_CAVEATS")) return false
-    if (expectedAnalysisId.isNotBlank() && analysisId != expectedAnalysisId) return false
-    if (expectedManuscriptSha256.isNotBlank() && !manuscriptSha256.equals(expectedManuscriptSha256.trim(), ignoreCase = true)) {
-      return false
-    }
-    if (expectedAuditCommitment.isNotBlank() && !auditCommitment.equals(expectedAuditCommitment.trim(), ignoreCase = true)) {
-      return false
-    }
-    return true
-  }
+    expectedAuditCommitment: String = "",
+    keyRegistry: AttestationKeyRegistry = AttestationKeyRegistry.DEFAULT,
+    nowMs: Long = System.currentTimeMillis()
+  ): Boolean = verify(
+    expected = ExpectedAttestationBinding(
+      analysisId = expectedAnalysisId,
+      manuscriptSha256 = expectedManuscriptSha256,
+      auditCommitment = expectedAuditCommitment
+    ),
+    keyRegistry = keyRegistry,
+    nowMs = nowMs
+  )
 
   fun toJson(): String = JSONObject().apply {
+    put("algorithm", algorithm)
     put("issuer", issuer)
     put("keyId", keyId)
+    put("ownerUid", ownerUid)
+    put("jobId", jobId)
     put("analysisId", analysisId)
     put("manuscriptSha256", manuscriptSha256)
+    put("replicationCodeSha256", replicationCodeSha256)
+    put("pdfVisionDigestSha256", pdfVisionDigestSha256)
     put("auditCommitment", auditCommitment)
+    put("findingsChecksum", findingsChecksum)
+    put("narrativeChecksum", narrativeChecksum)
+    put("refereeDecision", refereeDecision)
+    put("verdict", verdict)
     put("validationStatus", validationStatus)
+    put("schemaVersion", schemaVersion)
     put("attestedAtMs", attestedAtMs)
+    put("expiresAtMs", expiresAtMs)
     put("signatureHex", signatureHex)
   }.toString()
 
   companion object {
     private val HEX64_REGEX = Regex("^[0-9a-fA-F]{64}$")
-    private val SIGNATURE_HEX_REGEX = Regex("^[0-9a-fA-F]{64,256}$")
+    private val DER_SIGNATURE_HEX_REGEX = Regex("^[0-9a-fA-F]{120,256}$")
+
+    fun computeNarrativeChecksum(
+      abstractSummary: String,
+      blueTeamVerification: String,
+      redTeamCritique: String,
+      mathAuditReport: String,
+      editorNote: String
+    ): String {
+      val joined = listOf(
+        abstractSummary.trim(),
+        blueTeamVerification.trim(),
+        redTeamCritique.trim(),
+        mathAuditReport.trim(),
+        editorNote.trim()
+      ).joinToString("\n---\n")
+      return TamperEvidentAuditLog.sha256Hex(joined)
+    }
+
+    fun decodeHex(hex: String): ByteArray? {
+      if (hex.length % 2 != 0) return null
+      return runCatching {
+        ByteArray(hex.length / 2) { idx ->
+          hex.substring(idx * 2, idx * 2 + 2).toInt(16).toByte()
+        }
+      }.getOrNull()
+    }
+
+    fun encodeHex(bytes: ByteArray): String = bytes.joinToString("") { "%02x".format(it) }
+
+    fun decodeBase64(raw: String): ByteArray? {
+      val clean = raw.filterNot { it.isWhitespace() }
+      if (clean.isEmpty() || clean.length % 4 != 0) return null
+      val alphabet = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/"
+      val out = ByteArray((clean.length / 4) * 3)
+      var outIdx = 0
+      var i = 0
+      while (i < clean.length) {
+        val c0 = alphabet.indexOf(clean[i])
+        val c1 = alphabet.indexOf(clean[i + 1])
+        val p2 = clean[i + 2] == '='
+        val p3 = clean[i + 3] == '='
+        val c2 = if (p2) 0 else alphabet.indexOf(clean[i + 2])
+        val c3 = if (p3) 0 else alphabet.indexOf(clean[i + 3])
+        if (c0 < 0 || c1 < 0 || (!p2 && c2 < 0) || (!p3 && c3 < 0)) return null
+        val triple = (c0 shl 18) or (c1 shl 12) or (c2 shl 6) or c3
+        out[outIdx++] = ((triple shr 16) and 0xFF).toByte()
+        if (!p2) out[outIdx++] = ((triple shr 8) and 0xFF).toByte()
+        if (!p3) out[outIdx++] = (triple and 0xFF).toByte()
+        i += 4
+      }
+      return out.copyOf(outIdx)
+    }
+
+    internal fun verifyEcdsaSignature(
+      canonicalPayload: String,
+      signatureHex: String,
+      spkiPublicKeyBase64: String
+    ): Boolean = runCatching {
+      val cleanBase64 = spkiPublicKeyBase64
+        .replace("-----BEGIN PUBLIC KEY-----", "")
+        .replace("-----END PUBLIC KEY-----", "")
+        .replace(Regex("""\s+"""), "")
+      val keyBytes = decodeBase64(cleanBase64) ?: return false
+      val sigBytes = decodeHex(signatureHex) ?: return false
+      val keyFactory = java.security.KeyFactory.getInstance("EC")
+      val publicKey = keyFactory.generatePublic(java.security.spec.X509EncodedKeySpec(keyBytes))
+      val verifier = java.security.Signature.getInstance("SHA256withECDSA")
+      verifier.initVerify(publicKey)
+      verifier.update(canonicalPayload.toByteArray(Charsets.UTF_8))
+      verifier.verify(sigBytes)
+    }.getOrDefault(false)
 
     fun fromJson(raw: String): ServerAttestation? {
       if (raw.isBlank()) return null
       return runCatching {
         val o = JSONObject(raw)
         val attestation = ServerAttestation(
+          algorithm = o.optString("algorithm", "SHA256withECDSA").trim(),
           issuer = o.optString("issuer", "").trim(),
           keyId = o.optString("keyId", "").trim(),
+          ownerUid = o.optString("ownerUid", "").trim(),
+          jobId = o.optString("jobId", "").trim(),
           analysisId = o.optString("analysisId", "").trim(),
           manuscriptSha256 = o.optString("manuscriptSha256", "").trim(),
+          replicationCodeSha256 = o.optString("replicationCodeSha256", "").trim(),
+          pdfVisionDigestSha256 = o.optString("pdfVisionDigestSha256", "").trim(),
           auditCommitment = o.optString("auditCommitment", "").trim(),
+          findingsChecksum = o.optString("findingsChecksum", "").trim(),
+          narrativeChecksum = o.optString("narrativeChecksum", "").trim(),
+          refereeDecision = o.optString("refereeDecision", "").trim(),
+          verdict = o.optString("verdict", "").trim(),
           validationStatus = o.optString("validationStatus", "").trim(),
+          schemaVersion = o.optInt("schemaVersion", 0),
           attestedAtMs = o.optLong("attestedAtMs", 0L),
+          expiresAtMs = o.optLong("expiresAtMs", 0L),
           signatureHex = o.optString("signatureHex", "").trim()
         )
         if (attestation.issuer.isBlank() || attestation.signatureHex.isBlank()) null else attestation
@@ -210,13 +475,64 @@ data class ServerAttestation(
       raw: String,
       expectedAnalysisId: String = "",
       expectedManuscriptSha256: String = "",
-      expectedAuditCommitment: String = ""
+      expectedAuditCommitment: String = "",
+      expected: ExpectedAttestationBinding? = null,
+      keyRegistry: AttestationKeyRegistry = AttestationKeyRegistry.DEFAULT,
+      nowMs: Long = System.currentTimeMillis()
     ): Boolean {
       val parsed = fromJson(raw) ?: return false
+      val binding = expected ?: ExpectedAttestationBinding(
+        analysisId = expectedAnalysisId,
+        manuscriptSha256 = expectedManuscriptSha256,
+        auditCommitment = expectedAuditCommitment
+      )
+      return parsed.verify(expected = binding, keyRegistry = keyRegistry, nowMs = nowMs)
+    }
+
+    /**
+     * Verifies that [review]'s stored [ServerAttestation] is cryptographically signed by a trusted
+     * backend key AND matches EVERY immutable review field (owner, analysisId, manuscript digest,
+     * replication code digest, PDF vision digest, audit commitment, findings checksum, narrative
+     * checksum, referee decision, verdict, validation status, and schema version).
+     */
+    fun verifyForReview(
+      review: com.example.data.model.PaperReview,
+      keyRegistry: AttestationKeyRegistry = AttestationKeyRegistry.DEFAULT,
+      nowMs: Long = System.currentTimeMillis()
+    ): Boolean {
+      val parsed = fromJson(review.serverAttestationJson) ?: return false
+      val manifest = AnalysisManifest.fromJson(review.analysisManifestJson) ?: return false
+      val findingsDigest = if (review.findingsChecksum.isNotBlank()) {
+        review.findingsChecksum
+      } else if (review.structuredFindingsJson.isNotBlank()) {
+        TamperEvidentAuditLog.sha256Hex(review.structuredFindingsJson.trim())
+      } else {
+        ""
+      }
+      val narrativeDigest = computeNarrativeChecksum(
+        abstractSummary = review.abstractSummary,
+        blueTeamVerification = review.blueTeamVerification,
+        redTeamCritique = review.redTeamCritique,
+        mathAuditReport = review.mathAuditReport,
+        editorNote = review.editorNote
+      )
       return parsed.verify(
-        expectedAnalysisId = expectedAnalysisId,
-        expectedManuscriptSha256 = expectedManuscriptSha256,
-        expectedAuditCommitment = expectedAuditCommitment
+        expected = ExpectedAttestationBinding(
+          ownerUid = review.userId,
+          analysisId = manifest.analysisId,
+          manuscriptSha256 = manifest.manuscriptSha256,
+          replicationCodeSha256 = manifest.replicationCodeSha256,
+          pdfVisionDigestSha256 = manifest.pdfVisionDigest,
+          auditCommitment = review.auditCommitment,
+          findingsChecksum = findingsDigest,
+          narrativeChecksum = narrativeDigest,
+          refereeDecision = review.refereeDecision,
+          verdict = review.verdict,
+          validationStatus = review.validationStatus,
+          schemaVersion = review.schemaVersion
+        ),
+        keyRegistry = keyRegistry,
+        nowMs = nowMs
       )
     }
   }

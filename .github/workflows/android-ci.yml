@@ -11,10 +11,10 @@ jobs:
     runs-on: ubuntu-latest
     steps:
       - name: Checkout repository
-        uses: actions/checkout@v4
+        uses: actions/checkout@v5
 
       - name: Set up JDK 21
-        uses: actions/setup-java@v4
+        uses: actions/setup-java@v5
         with:
           distribution: temurin
           java-version: "21"
@@ -83,7 +83,7 @@ jobs:
           chmod +x ./gradlew
 
       - name: Setup Gradle
-        uses: gradle/actions/setup-gradle@v4
+        uses: gradle/actions/setup-gradle@v6
 
       - name: Assemble Debug APK
         run: ./gradlew :app:assembleDebug --no-daemon
@@ -112,16 +112,16 @@ jobs:
     runs-on: ubuntu-latest
     steps:
       - name: Checkout repository
-        uses: actions/checkout@v4
+        uses: actions/checkout@v5
 
       - name: Set up JDK 21 (for Firebase Emulators & Gradle)
-        uses: actions/setup-java@v4
+        uses: actions/setup-java@v5
         with:
           distribution: temurin
           java-version: "21"
 
       - name: Set up Node.js 20
-        uses: actions/setup-node@v4
+        uses: actions/setup-node@v5
         with:
           node-version: "20"
 
@@ -189,7 +189,7 @@ jobs:
           chmod +x ./gradlew
 
       - name: Setup Gradle
-        uses: gradle/actions/setup-gradle@v4
+        uses: gradle/actions/setup-gradle@v6
 
       - name: Install Firestore Rules Test Runner Dependency
         run: npm install --no-save --no-audit --no-fund @firebase/rules-unit-testing
@@ -206,16 +206,16 @@ jobs:
     runs-on: ubuntu-latest
     steps:
       - name: Checkout repository
-        uses: actions/checkout@v4
+        uses: actions/checkout@v5
 
       - name: Set up JDK 21 (for Firestore Emulator)
-        uses: actions/setup-java@v4
+        uses: actions/setup-java@v5
         with:
           distribution: temurin
           java-version: "21"
 
       - name: Set up Node.js 20
-        uses: actions/setup-node@v4
+        uses: actions/setup-node@v5
         with:
           node-version: "20"
 
@@ -236,10 +236,14 @@ jobs:
             if (!Array.isArray(keyring.keys) || keyring.keys.length === 0) throw new Error("Empty attestation keyring");
             if (JSON.stringify(keyring).includes("PRIVATE KEY")) throw new Error("Private key leaked in Android keyring");
             const fn = require("./functions/index.js");
-            for (const name of ["processAnalysisJob", "reapExpiredAnalysisJobs", "getAttestationPublicKeys"]) {
+            for (const name of ["onAnalysisJobCreated", "reapExpiredAnalysisJobs", "getAttestationPublicKeys"]) {
               if (!fn[name]) throw new Error("Missing Cloud Function export: " + name);
             }
-            console.log("Verified keyring (" + keyring.keys.length + " entries) and Cloud Function exports.");
+            const ep = fn.onAnalysisJobCreated.__endpoint;
+            if (!ep || !Array.isArray(ep.secretEnvironmentVariables) || !ep.secretEnvironmentVariables.some(s => s.key === "ATTESTATION_PRIVATE_KEY_PEM")) {
+              throw new Error("Missing Secret Manager binding ATTESTATION_PRIVATE_KEY_PEM on onAnalysisJobCreated");
+            }
+            console.log("Verified keyring (" + keyring.keys.length + " entries), Secret Manager binding, and Cloud Function exports.");
           '
 
       - name: Run Cloud Functions unit, referee engine & canonical validator tests
@@ -248,10 +252,10 @@ jobs:
 
       - name: Run Cloud Functions live Firestore Emulator Admin SDK integration tests
         run: >
-          npx --yes firebase-tools emulators:exec --only firestore --project paper-critic-ci-test
+          npx --yes firebase-tools emulators:exec --only firestore --project demo-paper-critic-ci
           "node --test --test-reporter=spec functions/test/emulatorIntegration.test.js"
 
-      - name: Validate Cloud Functions packaging & Firebase deploy configuration
+      - name: Validate Firebase deploy configuration & functions metadata
         run: |
           node -e '
             const fs = require("fs");
@@ -264,5 +268,8 @@ jobs:
             }
             console.log("firebase.json and functions/package.json packaging checks passed.");
           '
-          npm --prefix functions pack --dry-run
+
+      - name: Dry-run Cloud Functions package archive
+        working-directory: functions
+        run: npm pack --dry-run
 

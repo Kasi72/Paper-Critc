@@ -21,7 +21,17 @@ class ReviewRepositoryRuleTest : FirestoreEmulatorTestBase() {
     venueOrCitation = "isitcredible.com Working Paper",
     isEmpirical = true,
     credibilityScore = 88L,
-    verdict = "MINOR_REVISION",
+    verdict = "SOUND_WITH_CAVEATS",
+    schemaVersion = 5,
+    validationStatus = "PROVISIONAL",
+    refereeDecision = "MATERIAL_CONCERNS",
+    analysisManifestJson = """{"analysisId":"ana-sample","manuscriptSha256":"${"a".repeat(64)}","consentVerified":true}""",
+    abstentionSummaryJson = """{"shouldAbstainFromVerifiedVerdict":true}""",
+    readinessSummaryJson = """{"readiness":"READY"}""",
+    auditLogJson = """[{"sequence":0,"stageCode":"S1_INGEST"}]""",
+    auditCommitment = "b".repeat(64),
+    refereeCoverageJson = """{"pagesExtracted":1}""",
+    serverAttestationJson = "",
     abstractSummary = "Evaluates a 30-stage adversarial LLM peer-review pipeline.",
     researchQuestion = "Does adversarial red-teaming paired with blue-team verification beat single-shot LLM review?",
     keyMethodology = "Blinded pairwise tournament across 20 benchmark manuscripts.",
@@ -80,10 +90,14 @@ class ReviewRepositoryRuleTest : FirestoreEmulatorTestBase() {
     val createdReview = emitted.first { it.id == reviewId }
     assertNotNull(createdReview.createdAt)
 
-    val updateResult = withTimeout(DEFAULT_TIMEOUT_MS) {
-      repository.updateReview(createdReview.copy(bookmarked = true, personalNotes = "Verified by referee"))
+    val bookmarkUpdate = withTimeout(DEFAULT_TIMEOUT_MS) {
+      repository.updateBookmark(createdReview.id, bookmarked = true, expectedUserId = uid)
     }
-    assertTrue(updateResult.isSuccess)
+    assertTrue(bookmarkUpdate.isSuccess)
+    val notesUpdate = withTimeout(DEFAULT_TIMEOUT_MS) {
+      repository.updatePersonalNotes(createdReview.id, notes = "Verified by referee", expectedUserId = uid)
+    }
+    assertTrue(notesUpdate.isSuccess)
   }
 
   @Test
@@ -159,13 +173,30 @@ class ReviewRepositoryRuleTest : FirestoreEmulatorTestBase() {
       repository.getReviewById(reviewId).getOrThrow()
     }
 
-    // Bookmark / notes update preserving immutable commitment and server createdAt succeeds
-    val notesUpdate = withTimeout(DEFAULT_TIMEOUT_MS) {
-      repository.updateReview(savedReview.copy(bookmarked = true, personalNotes = "Saved after commit"))
+    // Annotation-only partial updates (bookmark + personalNotes) succeed on committed reviews
+    val bookmarkResult = withTimeout(DEFAULT_TIMEOUT_MS) {
+      repository.updateBookmark(savedReview.id, bookmarked = true, expectedUserId = uid)
     }
     assertTrue(
-      "Expected bookmark/notes update with intact auditCommitment to succeed, got ${notesUpdate.exceptionOrNull()}",
+      "Expected bookmark update to succeed, got ${bookmarkResult.exceptionOrNull()}",
+      bookmarkResult.isSuccess
+    )
+    val notesUpdate = withTimeout(DEFAULT_TIMEOUT_MS) {
+      repository.updatePersonalNotes(savedReview.id, notes = "Saved after commit", expectedUserId = uid)
+    }
+    assertTrue(
+      "Expected personalNotes update to succeed, got ${notesUpdate.exceptionOrNull()}",
       notesUpdate.isSuccess
+    )
+
+    // Full-document overwrite / verdict mutation after creation MUST be rejected by strict immutability rules
+    val fullOverwriteResult = withTimeout(DEFAULT_TIMEOUT_MS) {
+      repository.updateReview(savedReview.copy(verdict = "HIGH_CREDIBILITY"))
+    }
+    assertTrue("Post-creation full-document overwrite must be rejected", fullOverwriteResult.isFailure)
+    assertEquals(
+      FirebaseFirestoreException.Code.PERMISSION_DENIED,
+      fullOverwriteResult.exceptionOrNull()?.unwrapFirestoreException()?.code
     )
 
     // Mutating auditCommitment or auditLogJson after commit must be rejected by Firestore rules

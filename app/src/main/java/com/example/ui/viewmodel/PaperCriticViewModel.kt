@@ -2262,50 +2262,16 @@ class PaperCriticViewModel(
       visionEnabled: Boolean,
       selectedPageIndices: List<Int> = (1..bitmaps.size).toList()
     ): PdfVisionContentDigest {
-      val normalizedPages = if (!visionEnabled || bitmaps.isEmpty()) {
-        emptyList()
-      } else if (selectedPageIndices.size == bitmaps.size) {
-        selectedPageIndices
-      } else {
-        (0 until bitmaps.size).map { idx -> selectedPageIndices.getOrElse(idx) { idx + 1 } }
-      }
-      val digest = java.security.MessageDigest.getInstance("SHA-256")
-      val header = "pdf_vision_v1|enabled=$visionEnabled|count=${if (visionEnabled) bitmaps.size else 0}|pages=${normalizedPages.joinToString(",")}|"
-      digest.update(header.toByteArray(Charsets.UTF_8))
-
-      if (visionEnabled && bitmaps.isNotEmpty()) {
-        bitmaps.forEachIndexed { idx, bmp ->
-          val pageNum = normalizedPages.getOrElse(idx) { idx + 1 }
-          val w = if (bmp.isRecycled) 0 else bmp.width
-          val h = if (bmp.isRecycled) 0 else bmp.height
-          val cfg = if (bmp.isRecycled) "RECYCLED" else (bmp.config?.name ?: "UNKNOWN")
-          val meta = "page=$pageNum;idx=$idx;w=$w;h=$h;cfg=$cfg;recycled=${bmp.isRecycled}|"
-          digest.update(meta.toByteArray(Charsets.UTF_8))
-          if (!bmp.isRecycled && w > 0 && h > 0) {
-            val rowPixels = IntArray(w)
-            val rowBytes = ByteArray(w * 4)
-            for (y in 0 until h) {
-              bmp.getPixels(rowPixels, 0, w, 0, y, w, 1)
-              var outIdx = 0
-              for (x in 0 until w) {
-                val px = rowPixels[x]
-                rowBytes[outIdx++] = ((px ushr 24) and 0xFF).toByte()
-                rowBytes[outIdx++] = ((px ushr 16) and 0xFF).toByte()
-                rowBytes[outIdx++] = ((px ushr 8) and 0xFF).toByte()
-                rowBytes[outIdx++] = (px and 0xFF).toByte()
-              }
-              digest.update(rowBytes)
-            }
-          }
-        }
-      }
-
-      val hex = digest.digest().joinToString("") { "%02x".format(it) }
-      return PdfVisionContentDigest(
+      val manifest = com.example.util.PdfVisionHasher.computeManifest(
+        bitmaps = bitmaps,
         visionEnabled = visionEnabled,
-        bitmapCount = if (visionEnabled) bitmaps.size else 0,
-        selectedPageIndices = normalizedPages,
-        sha256Hex = hex
+        selectedPageIndices = selectedPageIndices
+      )
+      return PdfVisionContentDigest(
+        visionEnabled = manifest.visionEnabled,
+        bitmapCount = manifest.bitmapCount,
+        selectedPageIndices = manifest.selectedPageIndices,
+        sha256Hex = manifest.sha256Hex
       )
     }
 

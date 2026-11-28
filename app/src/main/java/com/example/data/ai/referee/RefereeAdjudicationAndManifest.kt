@@ -143,6 +143,85 @@ data class AbstentionResult(
   }
 }
 
+data class ServerAttestation(
+  val issuer: String,
+  val keyId: String,
+  val analysisId: String,
+  val manuscriptSha256: String,
+  val auditCommitment: String,
+  val validationStatus: String,
+  val attestedAtMs: Long,
+  val signatureHex: String
+) {
+  fun verify(
+    expectedAnalysisId: String = "",
+    expectedManuscriptSha256: String = "",
+    expectedAuditCommitment: String = ""
+  ): Boolean {
+    if (issuer.isBlank() || keyId.isBlank() || attestedAtMs <= 0L) return false
+    if (!HEX64_REGEX.matches(manuscriptSha256.trim())) return false
+    if (!HEX64_REGEX.matches(auditCommitment.trim())) return false
+    if (!SIGNATURE_HEX_REGEX.matches(signatureHex.trim())) return false
+    if (validationStatus !in setOf("VERIFIED", "ADJUDICATED_WITH_CAVEATS")) return false
+    if (expectedAnalysisId.isNotBlank() && analysisId != expectedAnalysisId) return false
+    if (expectedManuscriptSha256.isNotBlank() && !manuscriptSha256.equals(expectedManuscriptSha256.trim(), ignoreCase = true)) {
+      return false
+    }
+    if (expectedAuditCommitment.isNotBlank() && !auditCommitment.equals(expectedAuditCommitment.trim(), ignoreCase = true)) {
+      return false
+    }
+    return true
+  }
+
+  fun toJson(): String = JSONObject().apply {
+    put("issuer", issuer)
+    put("keyId", keyId)
+    put("analysisId", analysisId)
+    put("manuscriptSha256", manuscriptSha256)
+    put("auditCommitment", auditCommitment)
+    put("validationStatus", validationStatus)
+    put("attestedAtMs", attestedAtMs)
+    put("signatureHex", signatureHex)
+  }.toString()
+
+  companion object {
+    private val HEX64_REGEX = Regex("^[0-9a-fA-F]{64}$")
+    private val SIGNATURE_HEX_REGEX = Regex("^[0-9a-fA-F]{64,256}$")
+
+    fun fromJson(raw: String): ServerAttestation? {
+      if (raw.isBlank()) return null
+      return runCatching {
+        val o = JSONObject(raw)
+        val attestation = ServerAttestation(
+          issuer = o.optString("issuer", "").trim(),
+          keyId = o.optString("keyId", "").trim(),
+          analysisId = o.optString("analysisId", "").trim(),
+          manuscriptSha256 = o.optString("manuscriptSha256", "").trim(),
+          auditCommitment = o.optString("auditCommitment", "").trim(),
+          validationStatus = o.optString("validationStatus", "").trim(),
+          attestedAtMs = o.optLong("attestedAtMs", 0L),
+          signatureHex = o.optString("signatureHex", "").trim()
+        )
+        if (attestation.issuer.isBlank() || attestation.signatureHex.isBlank()) null else attestation
+      }.getOrNull()
+    }
+
+    fun isVerifiedAttestationJson(
+      raw: String,
+      expectedAnalysisId: String = "",
+      expectedManuscriptSha256: String = "",
+      expectedAuditCommitment: String = ""
+    ): Boolean {
+      val parsed = fromJson(raw) ?: return false
+      return parsed.verify(
+        expectedAnalysisId = expectedAnalysisId,
+        expectedManuscriptSha256 = expectedManuscriptSha256,
+        expectedAuditCommitment = expectedAuditCommitment
+      )
+    }
+  }
+}
+
 data class AnalysisManifest(
   val analysisId: String,
   val manuscriptSha256: String,
@@ -157,8 +236,17 @@ data class AnalysisManifest(
   val startedAtMs: Long,
   val completedAtMs: Long,
   val consentDigestAtApproval: String = "",
-  val consentVerified: Boolean = true
+  val consentVerified: Boolean = false
 ) {
+  fun isStructurallyValid(): Boolean =
+    analysisId.isNotBlank() &&
+      HEX64_REGEX.matches(manuscriptSha256.trim()) &&
+      providerRoute.isNotBlank() &&
+      completedAtMs >= startedAtMs
+
+  fun hasValidConsentBinding(): Boolean =
+    consentVerified && HEX64_REGEX.matches(consentDigestAtApproval.trim())
+
   fun toJson(): String {
     val obj = JSONObject()
     obj.put("analysisId", analysisId)
@@ -181,11 +269,16 @@ data class AnalysisManifest(
   }
 
   companion object {
+    private val HEX64_REGEX = Regex("^[0-9a-fA-F]{64}$")
+
     fun fromJson(raw: String): AnalysisManifest? {
       if (raw.isBlank()) return null
       return runCatching {
         val o = JSONObject(raw)
+        if (!o.has("analysisId") && !o.has("manuscriptSha256")) return null
         val fbArr = o.optJSONArray("fallbackHistory")
+        // Fail-closed: missing or unparseable consentVerified MUST default to false.
+        val consent = if (o.has("consentVerified")) o.optBoolean("consentVerified", false) else false
         AnalysisManifest(
           analysisId = o.optString("analysisId", ""),
           manuscriptSha256 = o.optString("manuscriptSha256", ""),
@@ -206,7 +299,7 @@ data class AnalysisManifest(
           startedAtMs = o.optLong("startedAtMs", 0L),
           completedAtMs = o.optLong("completedAtMs", 0L),
           consentDigestAtApproval = o.optString("consentDigestAtApproval", ""),
-          consentVerified = o.optBoolean("consentVerified", true)
+          consentVerified = consent
         )
       }.getOrNull()
     }

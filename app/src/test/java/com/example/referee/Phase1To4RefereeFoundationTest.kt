@@ -143,11 +143,12 @@ class Phase1To4RefereeFoundationTest {
       warnings = emptyList()
     )
 
+    val validVisionSha256 = "a".repeat(64)
     val readyWithSuppNote = DocumentReadinessEvaluator.assess(
       manuscriptText = completePaper,
       coverageReport = completeCov,
       attachedBitmapCount = 2,
-      pdfVisionDigestSha256 = "vision_digest_ok",
+      pdfVisionDigestSha256 = validVisionSha256,
       supplementAttachedText = "Supplementary Appendix Table S1: Sensitivity model HR 0.51."
     )
     assertEquals(DocumentReadiness.READY, readyWithSuppNote.readiness)
@@ -159,12 +160,13 @@ class Phase1To4RefereeFoundationTest {
     assertTrue(readyWithSuppNote.tablesAndFiguresDetectable)
     assertTrue(readyWithSuppNote.referencesSeparated)
     assertTrue(readyWithSuppNote.visionPagesBound)
+    assertTrue(readyWithSuppNote.visionDigestVerified)
 
     val missingSupp = DocumentReadinessEvaluator.assess(
       manuscriptText = completePaper,
       coverageReport = completeCov,
       attachedBitmapCount = 2,
-      pdfVisionDigestSha256 = "vision_digest_ok",
+      pdfVisionDigestSha256 = validVisionSha256,
       supplementAttachedText = ""
     )
     assertEquals(DocumentReadiness.READY_WITH_LIMITATIONS, missingSupp.readiness)
@@ -172,6 +174,17 @@ class Phase1To4RefereeFoundationTest {
     assertTrue(missingSupp.hasMaterialLimitations)
     assertFalse("READY_WITH_LIMITATIONS with material limitations must block verified verdicts", missingSupp.allowsVerifiedVerdict)
     assertTrue("READY_WITH_LIMITATIONS must still permit bounded pre-inference execution", missingSupp.allowsPreInferenceExecution)
+
+    // Non-hex placeholder vision digest MUST fail cryptographic digest check
+    val nonHexVision = DocumentReadinessEvaluator.assess(
+      manuscriptText = completePaper,
+      coverageReport = completeCov,
+      attachedBitmapCount = 2,
+      pdfVisionDigestSha256 = "vision_digest_ok",
+      supplementAttachedText = "Supplementary Appendix Table S1: present."
+    )
+    assertEquals(DocumentReadiness.INCOMPLETE, nonHexVision.readiness)
+    assertFalse(nonHexVision.visionPagesBound)
 
     // Missing Methods & Results -> INCOMPLETE, never verified referee verdict
     val missingMethodsResults = DocumentReadinessEvaluator.assess(

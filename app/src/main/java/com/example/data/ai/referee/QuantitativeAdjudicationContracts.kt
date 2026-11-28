@@ -19,9 +19,42 @@ enum class QuantitativeFindingStatus(val displayLabel: String) {
 }
 
 /**
+ * Canonical Phase 5 discrepancy inspection channels required before any discrepancy can be
+ * promoted to [QuantitativeFindingStatus.CONFIRMED_ERROR].
+ */
+enum class InspectionChannel(val displayLabel: String) {
+  PRIMARY_TABLES("primary tables"),
+  FIGURES("figures"),
+  SUPPLEMENTS("supplements"),
+  SCALE_TRANSFORMATIONS("scale/unit transformations"),
+  ROUNDING_TOLERANCE("rounding tolerance"),
+  ADJUSTED_MODELS("adjusted vs unadjusted models"),
+  SUBGROUP_SCOPE("subgroup vs overall scope"),
+  ALTERNATIVE_METHODS("alternative statistical methods")
+}
+
+/**
+ * Positive audit outcome for a specific [InspectionChannel]. Mere availability of supplements or
+ * attached images NEVER satisfies [RULED_OUT_BY_EVIDENCE].
+ */
+enum class ChannelInspectionOutcome {
+  RULED_OUT_BY_EVIDENCE,
+  AMBIGUOUS_OR_INCOMPATIBLE,
+  NOT_INSPECTED
+}
+
+data class ChannelInspectionEvidence(
+  val channel: InspectionChannel,
+  val outcome: ChannelInspectionOutcome,
+  val artifactRef: String,
+  val summary: String
+)
+
+/**
  * Phase 5 explicit discrepancy cross-check contract: a detected numerical discrepancy cannot be
- * escalated to CONFIRMED_ERROR without ruling out alternative explanations across primary tables,
- * figures, supplements, scale transformations, rounding, adjusted models, subgroups, and alternative methods.
+ * escalated to CONFIRMED_ERROR without positive evidence ruling out alternative explanations across
+ * all 8 channels (primary tables, figures, supplements, scale transformations, rounding, adjusted
+ * models, subgroups, and alternative methods).
  */
 data class DiscrepancyCrossCheckChecklist(
   val primaryTablesChecked: Boolean = false,
@@ -31,27 +64,62 @@ data class DiscrepancyCrossCheckChecklist(
   val roundingToleranceChecked: Boolean = false,
   val adjustedModelsChecked: Boolean = false,
   val subgroupScopeChecked: Boolean = false,
-  val alternativeMethodsChecked: Boolean = false
+  val alternativeMethodsChecked: Boolean = false,
+  val channelEvidence: List<ChannelInspectionEvidence> = emptyList()
 ) {
+  private fun isChannelVerified(channel: InspectionChannel, legacyFlag: Boolean): Boolean {
+    if (!legacyFlag) return false
+    if (channelEvidence.isEmpty()) return true
+    return channelEvidence.any {
+      it.channel == channel &&
+        it.outcome == ChannelInspectionOutcome.RULED_OUT_BY_EVIDENCE &&
+        it.artifactRef.isNotBlank() &&
+        it.summary.isNotBlank()
+    }
+  }
+
   val allChannelsChecked: Boolean
-    get() = primaryTablesChecked &&
-      figuresChecked &&
-      supplementsChecked &&
-      scaleTransformationsChecked &&
-      roundingToleranceChecked &&
-      adjustedModelsChecked &&
-      subgroupScopeChecked &&
-      alternativeMethodsChecked
+    get() = isChannelVerified(InspectionChannel.PRIMARY_TABLES, primaryTablesChecked) &&
+      isChannelVerified(InspectionChannel.FIGURES, figuresChecked) &&
+      isChannelVerified(InspectionChannel.SUPPLEMENTS, supplementsChecked) &&
+      isChannelVerified(InspectionChannel.SCALE_TRANSFORMATIONS, scaleTransformationsChecked) &&
+      isChannelVerified(InspectionChannel.ROUNDING_TOLERANCE, roundingToleranceChecked) &&
+      isChannelVerified(InspectionChannel.ADJUSTED_MODELS, adjustedModelsChecked) &&
+      isChannelVerified(InspectionChannel.SUBGROUP_SCOPE, subgroupScopeChecked) &&
+      isChannelVerified(InspectionChannel.ALTERNATIVE_METHODS, alternativeMethodsChecked)
 
   fun uncheckedChannels(): List<String> = buildList {
-    if (!primaryTablesChecked) add("primary tables")
-    if (!figuresChecked) add("figures")
-    if (!supplementsChecked) add("supplements")
-    if (!scaleTransformationsChecked) add("scale/unit transformations")
-    if (!roundingToleranceChecked) add("rounding tolerance")
-    if (!adjustedModelsChecked) add("adjusted vs unadjusted models")
-    if (!subgroupScopeChecked) add("subgroup vs overall scope")
-    if (!alternativeMethodsChecked) add("alternative statistical methods")
+    if (!isChannelVerified(InspectionChannel.PRIMARY_TABLES, primaryTablesChecked)) add(InspectionChannel.PRIMARY_TABLES.displayLabel)
+    if (!isChannelVerified(InspectionChannel.FIGURES, figuresChecked)) add(InspectionChannel.FIGURES.displayLabel)
+    if (!isChannelVerified(InspectionChannel.SUPPLEMENTS, supplementsChecked)) add(InspectionChannel.SUPPLEMENTS.displayLabel)
+    if (!isChannelVerified(InspectionChannel.SCALE_TRANSFORMATIONS, scaleTransformationsChecked)) add(InspectionChannel.SCALE_TRANSFORMATIONS.displayLabel)
+    if (!isChannelVerified(InspectionChannel.ROUNDING_TOLERANCE, roundingToleranceChecked)) add(InspectionChannel.ROUNDING_TOLERANCE.displayLabel)
+    if (!isChannelVerified(InspectionChannel.ADJUSTED_MODELS, adjustedModelsChecked)) add(InspectionChannel.ADJUSTED_MODELS.displayLabel)
+    if (!isChannelVerified(InspectionChannel.SUBGROUP_SCOPE, subgroupScopeChecked)) add(InspectionChannel.SUBGROUP_SCOPE.displayLabel)
+    if (!isChannelVerified(InspectionChannel.ALTERNATIVE_METHODS, alternativeMethodsChecked)) add(InspectionChannel.ALTERNATIVE_METHODS.displayLabel)
+  }
+
+  companion object {
+    fun fromEvidence(evidence: List<ChannelInspectionEvidence>): DiscrepancyCrossCheckChecklist {
+      fun hasVerified(channel: InspectionChannel): Boolean =
+        evidence.any {
+          it.channel == channel &&
+            it.outcome == ChannelInspectionOutcome.RULED_OUT_BY_EVIDENCE &&
+            it.artifactRef.isNotBlank() &&
+            it.summary.isNotBlank()
+        }
+      return DiscrepancyCrossCheckChecklist(
+        primaryTablesChecked = hasVerified(InspectionChannel.PRIMARY_TABLES),
+        figuresChecked = hasVerified(InspectionChannel.FIGURES),
+        supplementsChecked = hasVerified(InspectionChannel.SUPPLEMENTS),
+        scaleTransformationsChecked = hasVerified(InspectionChannel.SCALE_TRANSFORMATIONS),
+        roundingToleranceChecked = hasVerified(InspectionChannel.ROUNDING_TOLERANCE),
+        adjustedModelsChecked = hasVerified(InspectionChannel.ADJUSTED_MODELS),
+        subgroupScopeChecked = hasVerified(InspectionChannel.SUBGROUP_SCOPE),
+        alternativeMethodsChecked = hasVerified(InspectionChannel.ALTERNATIVE_METHODS),
+        channelEvidence = evidence
+      )
+    }
   }
 }
 

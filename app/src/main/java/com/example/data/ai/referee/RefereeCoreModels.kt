@@ -98,6 +98,58 @@ enum class SupplementStatus(val displayLabel: String) {
   UNKNOWN("Supplement status unknown")
 }
 
+data class PdfVisionPageRecord(
+  val pageNumber: Int,
+  val width: Int,
+  val height: Int,
+  val config: String,
+  val sha256Hex: String
+) {
+  fun toJson(): JSONObject = JSONObject().apply {
+    put("pageNumber", pageNumber)
+    put("width", width)
+    put("height", height)
+    put("config", config)
+    put("sha256Hex", sha256Hex)
+  }
+
+  companion object {
+    fun fromJson(o: JSONObject): PdfVisionPageRecord = PdfVisionPageRecord(
+      pageNumber = o.optInt("pageNumber", 0),
+      width = o.optInt("width", 0),
+      height = o.optInt("height", 0),
+      config = o.optString("config", ""),
+      sha256Hex = o.optString("sha256Hex", "")
+    )
+  }
+}
+
+data class SectionAnchorRange(
+  val sectionName: String,
+  val headerText: String,
+  val startOffset: Int,
+  val endOffset: Int,
+  val bodyWordCount: Int
+) {
+  fun toJson(): JSONObject = JSONObject().apply {
+    put("sectionName", sectionName)
+    put("headerText", headerText)
+    put("startOffset", startOffset)
+    put("endOffset", endOffset)
+    put("bodyWordCount", bodyWordCount)
+  }
+
+  companion object {
+    fun fromJson(o: JSONObject): SectionAnchorRange = SectionAnchorRange(
+      sectionName = o.optString("sectionName", ""),
+      headerText = o.optString("headerText", ""),
+      startOffset = o.optInt("startOffset", 0),
+      endOffset = o.optInt("endOffset", 0),
+      bodyWordCount = o.optInt("bodyWordCount", 0)
+    )
+  }
+}
+
 data class DocumentReadinessAssessment(
   val readiness: DocumentReadiness,
   val searchableTextExists: Boolean,
@@ -111,7 +163,9 @@ data class DocumentReadinessAssessment(
   val supplementStatus: SupplementStatus,
   val reasons: List<String>,
   val requestedActions: List<String>,
-  val lowTextPageCount: Int = 0
+  val lowTextPageCount: Int = 0,
+  val detectedSectionAnchors: List<SectionAnchorRange> = emptyList(),
+  val visionDigestVerified: Boolean = visionPagesBound
 ) {
   val materialLimitationReasons: List<String>
     get() = buildList {
@@ -129,8 +183,13 @@ data class DocumentReadinessAssessment(
     get() = readiness == DocumentReadiness.READY || readiness == DocumentReadiness.READY_WITH_LIMITATIONS
 
   val allowsVerifiedVerdict: Boolean
-    get() = readiness == DocumentReadiness.READY ||
-      (readiness == DocumentReadiness.READY_WITH_LIMITATIONS && !hasMaterialLimitations)
+    get() = (readiness == DocumentReadiness.READY ||
+      (readiness == DocumentReadiness.READY_WITH_LIMITATIONS && !hasMaterialLimitations)) &&
+      visionPagesBound &&
+      visionDigestVerified &&
+      methodsPresent &&
+      resultsPresent &&
+      extractionQualityAcceptable
 
   val allowsPreliminaryAppraisalOnly: Boolean
     get() = (readiness == DocumentReadiness.INCOMPLETE || hasMaterialLimitations) && searchableTextExists
@@ -146,10 +205,14 @@ data class DocumentReadinessAssessment(
     o.put("referencesSeparated", referencesSeparated)
     o.put("extractionQualityAcceptable", extractionQualityAcceptable)
     o.put("visionPagesBound", visionPagesBound)
+    o.put("visionDigestVerified", visionDigestVerified)
     o.put("supplementStatus", supplementStatus.name)
     o.put("lowTextPageCount", lowTextPageCount)
     o.put("reasons", JSONArray(reasons))
     o.put("requestedActions", JSONArray(requestedActions))
+    val anchorsArr = JSONArray()
+    detectedSectionAnchors.forEach { anchorsArr.put(it.toJson()) }
+    o.put("detectedSectionAnchors", anchorsArr)
     return o.toString()
   }
 
@@ -158,8 +221,13 @@ data class DocumentReadinessAssessment(
       if (raw.isBlank()) return null
       return runCatching {
         val o = JSONObject(raw)
+        if (!o.has("readiness")) return null
         val reasonsArr = o.optJSONArray("reasons")
         val actionsArr = o.optJSONArray("requestedActions")
+        val anchorsArr = o.optJSONArray("detectedSectionAnchors")
+        // Fail-closed: missing or ambiguous visionPagesBound / visionDigestVerified MUST default to false.
+        val visionBound = if (o.has("visionPagesBound")) o.optBoolean("visionPagesBound", false) else false
+        val visionVerified = if (o.has("visionDigestVerified")) o.optBoolean("visionDigestVerified", false) else visionBound
         DocumentReadinessAssessment(
           readiness = DocumentReadiness.entries.firstOrNull {
             it.name.equals(o.optString("readiness"), ignoreCase = true)
@@ -171,7 +239,7 @@ data class DocumentReadinessAssessment(
           tablesAndFiguresDetectable = o.optBoolean("tablesAndFiguresDetectable", false),
           referencesSeparated = o.optBoolean("referencesSeparated", false),
           extractionQualityAcceptable = o.optBoolean("extractionQualityAcceptable", false),
-          visionPagesBound = o.optBoolean("visionPagesBound", true),
+          visionPagesBound = visionBound,
           supplementStatus = SupplementStatus.entries.firstOrNull {
             it.name.equals(o.optString("supplementStatus"), ignoreCase = true)
           } ?: SupplementStatus.UNKNOWN,
@@ -189,7 +257,15 @@ data class DocumentReadinessAssessment(
                 actionsArr.optString(i).takeIf { it.isNotBlank() }?.let { add(it) }
               }
             }
-          }
+          },
+          detectedSectionAnchors = buildList {
+            if (anchorsArr != null) {
+              for (i in 0 until anchorsArr.length()) {
+                anchorsArr.optJSONObject(i)?.let { add(SectionAnchorRange.fromJson(it)) }
+              }
+            }
+          },
+          visionDigestVerified = visionVerified
         )
       }.getOrNull()
     }

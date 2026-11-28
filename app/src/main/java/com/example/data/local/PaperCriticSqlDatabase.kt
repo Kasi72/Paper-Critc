@@ -89,6 +89,7 @@ data class SqlReviewCacheEntity(
   val auditLogJson: String = "",
   val auditCommitment: String = "",
   val refereeCoverageJson: String = "",
+  val serverAttestationJson: String = "",
   val createdAtSeconds: Long = System.currentTimeMillis() / 1000L,
   val createdAtNanos: Int = 0,
   val updatedAtEpochMs: Long = System.currentTimeMillis()
@@ -140,6 +141,7 @@ data class SqlReviewCacheEntity(
       auditLogJson = auditLogJson,
       auditCommitment = auditCommitment,
       refereeCoverageJson = refereeCoverageJson,
+      serverAttestationJson = serverAttestationJson,
       abstractSummary = abstractSummary,
       researchQuestion = researchQuestion,
       keyMethodology = keyMethodology,
@@ -236,6 +238,7 @@ data class SqlReviewCacheEntity(
         auditLogJson = review.auditLogJson,
         auditCommitment = review.auditCommitment,
         refereeCoverageJson = review.refereeCoverageJson,
+        serverAttestationJson = review.serverAttestationJson,
         createdAtSeconds = review.createdAt?.seconds ?: 0L,
         createdAtNanos = review.createdAt?.nanoseconds ?: 0,
         updatedAtEpochMs = review.updatedAt?.toDate()?.time ?: System.currentTimeMillis()
@@ -466,7 +469,7 @@ interface PaperCriticSqlDao {
     SqlChatMessageEntity::class,
     SqlApiProviderEntity::class
   ],
-  version = 11,
+  version = 12,
   exportSchema = false
 )
 abstract class PaperCriticSqlDatabase : RoomDatabase() {
@@ -719,6 +722,17 @@ abstract class PaperCriticSqlDatabase : RoomDatabase() {
       }
     }
 
+    /**
+     * Non-destructive v11 -> v12 upgrade:
+     * - Adds [serverAttestationJson] column so client-generated unattested appraisals are cleanly
+     *   distinguished from cryptographically server-attested evaluations offline and online.
+     */
+    val MIGRATION_11_12 = object : Migration(11, 12) {
+      override fun migrate(db: SupportSQLiteDatabase) {
+        db.execSQL("ALTER TABLE sql_review_cache ADD COLUMN serverAttestationJson TEXT NOT NULL DEFAULT ''")
+      }
+    }
+
     fun getDatabase(context: Context): PaperCriticSqlDatabase {
       return INSTANCE ?: synchronized(this) {
         val instance = Room.databaseBuilder(
@@ -734,7 +748,8 @@ abstract class PaperCriticSqlDatabase : RoomDatabase() {
             MIGRATION_7_8,
             MIGRATION_8_9,
             MIGRATION_9_10,
-            MIGRATION_10_11
+            MIGRATION_10_11,
+            MIGRATION_11_12
           )
           .build()
         INSTANCE = instance

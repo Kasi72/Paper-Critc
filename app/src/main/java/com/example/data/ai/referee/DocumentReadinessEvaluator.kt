@@ -1,6 +1,7 @@
 package com.example.data.ai.referee
 
 import com.example.util.DocumentCoverageReport
+import com.example.util.PdfVisionHasher
 import java.util.Locale
 
 /**
@@ -11,11 +12,16 @@ import java.util.Locale
 object DocumentReadinessEvaluator {
 
   private val SUPPORTED_FORMATS = setOf("PDF", "DOCX", "DOC", "TEXT", "TXT", "MD", "DIRECT_TEXT")
-  private val METHODS_REGEX = Regex(
-    """(?im)^\s*(?:\d+(?:\.\d+)*\.?\s+)?(?:methods?|materials?\s+and\s+methods?|methodology|study\s+design|patients?\s+and\s+methods?|experimental\s+setup|search\s+strategy)\b"""
+  private val STRUCTURAL_SECTION_HEADER_REGEX = Regex(
+    """(?im)^\s*(?:\[\s*PAGE\s+\d+\s*\]\s*)?(?:\d+(?:\.\d+)*\.?\s+)?(abstract|introduction|background|methods?|materials?\s+and\s+methods?|methodology|study\s+design|patients?\s+and\s+methods?|experimental\s+setup|search\s+strategy|results?|findings?|outcomes?|empirical\s+results?|statistical\s+analysis|primary\s+outcomes?|discussion|conclusions?|references|bibliography|works\s+cited|literature\s+cited)\b(?:\s*[:.\-\u2014]+.*|\s*)$"""
   )
-  private val RESULTS_REGEX = Regex(
-    """(?im)^\s*(?:\d+(?:\.\d+)*\.?\s+)?(?:results?|findings?|outcomes?|empirical\s+results?|statistical\s+analysis|primary\s+outcomes?)\b"""
+  private val METHODS_CANONICAL_SET = setOf(
+    "method", "methods", "material and method", "materials and methods", "methodology",
+    "study design", "patient and methods", "patients and methods", "experimental setup", "search strategy"
+  )
+  private val RESULTS_CANONICAL_SET = setOf(
+    "result", "results", "finding", "findings", "outcome", "outcomes",
+    "empirical results", "statistical analysis", "primary outcome", "primary outcomes"
   )
   private val TABLE_OR_FIGURE_REGEX = Regex(
     """(?i)\b(?:table\s*\d+|figure\s*\d+|fig\.\s*\d+|eTable\s*\d+|sTable\s*\d+)\b"""
@@ -30,6 +36,68 @@ object DocumentReadinessEvaluator {
     """(?im)^\s*(?:supplementary\s+(?:material|appendix|methods|tables?|results)|appendix\s+[a-z0-9])\b"""
   )
 
+  private fun normalizeHeaderCanonical(rawHeader: String): String {
+    val cleaned = rawHeader
+      .lowercase(Locale.US)
+      .replace(Regex("""^\s*(?:\[\s*page\s+\d+\s*\]\s*)?(?:\d+(?:\.\d+)*\.?\s+)?"""), "")
+      .trim()
+    return when {
+      cleaned in METHODS_CANONICAL_SET -> "METHODS"
+      cleaned in RESULTS_CANONICAL_SET -> "RESULTS"
+      cleaned.startsWith("reference") || cleaned.startsWith("bibliography") || cleaned.contains("cited") -> "REFERENCES"
+      cleaned == "abstract" -> "ABSTRACT"
+      cleaned == "introduction" || cleaned == "background" -> "INTRODUCTION"
+      cleaned == "discussion" -> "DISCUSSION"
+      cleaned.startsWith("conclusion") -> "CONCLUSION"
+      else -> cleaned.uppercase(Locale.US)
+    }
+  }
+
+  /**
+   * Detects structural section headers and measures non-empty body word spans between consecutive
+   * section boundaries (or References cutoff). Inline headers like `Methods: text...` also count as
+   * their own structural header ONLY when positioned at line start and followed by substantive text.
+   */
+  internal fun detectSectionAnchorRanges(trimmed: String): List<SectionAnchorRange> {
+    if (trimmed.isBlank()) return emptyList()
+    val matches = STRUCTURAL_SECTION_HEADER_REGEX.findAll(trimmed).toList()
+    if (matches.isEmpty()) return emptyList()
+
+    val ranges = mutableListOf<SectionAnchorRange>()
+    for (i in matches.indices) {
+      val m = matches[i]
+      val headerKeyword = m.groupValues[1]
+      val canonical = normalizeHeaderCanonical(headerKeyword)
+      val startOffset = m.range.first
+      val endOffset = if (i + 1 < matches.size) matches[i + 1].range.first else trimmed.length
+
+      // Body starts immediately after the matched header keyword + delimiter punctuation on the header line
+      val lineEnd = m.range.last + 1
+      val matchedLine = m.value
+      val colonOrDashIdx = matchedLine.indexOf(':')
+      val bodyStartOffset = if (colonOrDashIdx >= 0) {
+        (startOffset + colonOrDashIdx + 1).coerceAtMost(endOffset)
+      } else {
+        // Standalone heading line: body begins after this line
+        lineEnd.coerceAtMost(endOffset)
+      }
+      val rawBody = trimmed.substring(bodyStartOffset, endOffset)
+        .replace(Regex("""\[\s*PAGE\s+\d+\s*\]""", RegexOption.IGNORE_CASE), " ")
+        .trim()
+      val bodyWords = if (rawBody.isBlank()) 0 else rawBody.split(Regex("""\s+""")).size
+      ranges.add(
+        SectionAnchorRange(
+          sectionName = canonical,
+          headerText = headerKeyword.trim(),
+          startOffset = startOffset,
+          endOffset = endOffset,
+          bodyWordCount = bodyWords
+        )
+      )
+    }
+    return ranges
+  }
+
   fun assess(
     manuscriptText: String,
     coverageReport: DocumentCoverageReport?,
@@ -37,7 +105,8 @@ object DocumentReadinessEvaluator {
     pdfVisionDigestSha256: String = "",
     useExternalTextOnlyProvider: Boolean = false,
     supplementAttachedText: String = "",
-    sourceFormat: String = ""
+    sourceFormat: String = "",
+    recomputedVisionDigestSha256: String = ""
   ): DocumentReadinessAssessment {
     val trimmed = manuscriptText.trim()
     val words = if (trimmed.isBlank()) 0 else trimmed.split(Regex("""\s+""")).size
@@ -59,7 +128,8 @@ object DocumentReadinessEvaluator {
         visionPagesBound = false,
         supplementStatus = SupplementStatus.UNKNOWN,
         reasons = listOf("Unsupported document format '${sourceFormat.ifBlank { engineLabel.ifBlank { "unknown" } }}'."),
-        requestedActions = listOf("Convert and upload the manuscript as a text-searchable PDF, Word (.docx), or plain text file.")
+        requestedActions = listOf("Convert and upload the manuscript as a text-searchable PDF, Word (.docx), or plain text file."),
+        visionDigestVerified = false
       )
     }
 
@@ -87,19 +157,43 @@ object DocumentReadinessEvaluator {
       else -> true
     }
 
-    val methodsPresent = METHODS_REGEX.containsMatchIn(trimmed) ||
-      Regex("""(?i)\b(?:randomized\s+to|study\s+design|inclusion\s+criteria|regression\s+model|systematic\s+review)\b""").containsMatchIn(trimmed)
-    val resultsPresent = RESULTS_REGEX.containsMatchIn(trimmed) ||
-      Regex("""(?i)\b(?:95%\s*ci|p\s*[=<>≤≥]\s*0?\.\d+|hazard\s+ratio|odds\s+ratio|risk\s+ratio|primary\s+outcome)\b""").containsMatchIn(trimmed)
+    val sectionRanges = detectSectionAnchorRanges(trimmed)
+    val minSectionBodyWords = if (words >= 120) 8 else 1
+    val refOffset = REFERENCES_HEADER_REGEX.findAll(trimmed).lastOrNull()?.range?.first ?: trimmed.length
+
+    val methodsPresent = sectionRanges.any {
+      it.sectionName == "METHODS" &&
+        it.startOffset < refOffset &&
+        it.bodyWordCount >= minSectionBodyWords
+    }
+    val resultsPresent = sectionRanges.any {
+      it.sectionName == "RESULTS" &&
+        it.startOffset < refOffset &&
+        it.bodyWordCount >= minSectionBodyWords
+    }
     val tablesAndFiguresDetectable = TABLE_OR_FIGURE_REGEX.containsMatchIn(trimmed)
     val refMatch = REFERENCES_HEADER_REGEX.findAll(trimmed).lastOrNull()
     val referencesSeparated = refMatch != null && refMatch.range.first >= (trimmed.length * 0.25).toInt()
 
-    // PDF vision pages must be cryptographically bound to the exact uploaded bitmap content when attached
+    // PDF vision pages must be cryptographically bound via valid 64-char SHA-256 hex digest matching
+    // both coverage provenance and live bitmap recomputation when supplied.
+    val normalizedProvidedDigest = pdfVisionDigestSha256.trim().lowercase(Locale.US)
+    val coverageDigest = coverageReport?.pdfVisionDigestSha256?.trim()?.lowercase(Locale.US).orEmpty()
+    val normalizedRecomputedDigest = recomputedVisionDigestSha256.trim().lowercase(Locale.US)
+    val visionDigestVerified = if (attachedBitmapCount <= 0) {
+      true
+    } else {
+      val validProvided = PdfVisionHasher.isValidSha256Hex(normalizedProvidedDigest)
+      val coverageMatches = coverageDigest.isBlank() ||
+        (PdfVisionHasher.isValidSha256Hex(coverageDigest) && coverageDigest == normalizedProvidedDigest)
+      val recomputedMatches = normalizedRecomputedDigest.isBlank() ||
+        (PdfVisionHasher.isValidSha256Hex(normalizedRecomputedDigest) && normalizedRecomputedDigest == normalizedProvidedDigest)
+      validProvided && coverageMatches && recomputedMatches
+    }
     val visionPagesBound = if (attachedBitmapCount <= 0) {
       true
     } else {
-      pdfVisionDigestSha256.isNotBlank() &&
+      visionDigestVerified &&
         (coverageReport == null || coverageReport.visionPageNumbers.isEmpty() || coverageReport.visionPageNumbers.size == attachedBitmapCount)
     }
 
@@ -129,7 +223,9 @@ object DocumentReadinessEvaluator {
         visionPagesBound = visionPagesBound,
         supplementStatus = supplementStatus,
         reasons = reasons,
-        requestedActions = actions
+        requestedActions = actions,
+        detectedSectionAnchors = sectionRanges,
+        visionDigestVerified = visionDigestVerified
       )
     }
 
@@ -148,12 +244,14 @@ object DocumentReadinessEvaluator {
         visionPagesBound = visionPagesBound,
         supplementStatus = supplementStatus,
         reasons = reasons,
-        requestedActions = actions
+        requestedActions = actions,
+        detectedSectionAnchors = sectionRanges,
+        visionDigestVerified = visionDigestVerified
       )
     }
 
     if (!visionPagesBound) {
-      reasons.add("Attached PDF vision pages ($attachedBitmapCount) are not bound to a verified content digest.")
+      reasons.add("Attached PDF vision pages ($attachedBitmapCount) lack a cryptographically verified SHA-256 bitmap digest.")
       actions.add("Re-render and bind PDF page bitmaps with a verified SHA-256 vision digest before audit.")
     }
     if (isScannedVisionOnly && attachedBitmapCount < totalPages) {
@@ -165,11 +263,11 @@ object DocumentReadinessEvaluator {
       actions.add("Provide OCR text or switch to a multimodal vision provider.")
     }
     if (!methodsPresent) {
-      reasons.add("Methods section could not be reliably identified.")
+      reasons.add("Structured Methods section with substantive content could not be reliably identified.")
       actions.add("Include the complete Methods section before requesting a verified referee verdict.")
     }
     if (!resultsPresent) {
-      reasons.add("Results section or quantitative outcome reporting could not be reliably identified.")
+      reasons.add("Structured Results section with substantive content could not be reliably identified.")
       actions.add("Include the complete Results section and primary outcome tables.")
     }
     if (coverageReport != null && coverageReport.omittedPages.isNotEmpty()) {
@@ -196,7 +294,9 @@ object DocumentReadinessEvaluator {
         supplementStatus = supplementStatus,
         reasons = reasons,
         requestedActions = actions.ifEmpty { listOf("Upload the complete manuscript with Methods, Results, and tables.") },
-        lowTextPageCount = lowTextPenalty
+        lowTextPageCount = lowTextPenalty,
+        detectedSectionAnchors = sectionRanges,
+        visionDigestVerified = visionDigestVerified
       )
     }
 
@@ -241,7 +341,9 @@ object DocumentReadinessEvaluator {
       supplementStatus = supplementStatus,
       reasons = limitationReasons,
       requestedActions = limitationActions,
-      lowTextPageCount = lowTextPenalty
+      lowTextPageCount = lowTextPenalty,
+      detectedSectionAnchors = sectionRanges,
+      visionDigestVerified = visionDigestVerified
     )
   }
 }

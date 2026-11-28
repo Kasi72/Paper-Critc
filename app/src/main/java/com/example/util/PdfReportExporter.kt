@@ -23,6 +23,7 @@ import com.example.data.ai.referee.AuditLogVerificationStatus
 import com.example.data.ai.referee.DocumentReadinessAssessment
 import com.example.data.ai.referee.RefereeCoverageMetrics
 import com.example.data.ai.referee.RefereeDecision
+import com.example.data.ai.referee.ServerAttestation
 import com.example.data.ai.referee.TamperEvidentAuditLog
 import com.example.data.model.FindingStatus
 import com.example.data.model.LedgerLoadState
@@ -1852,10 +1853,21 @@ object PdfReportExporter {
       expectedAnalysisId = analysisManifest?.analysisId.orEmpty(),
       expectedManuscriptSha256 = analysisManifest?.manuscriptSha256.orEmpty()
     )
+    val serverAttestationVerified = ServerAttestation.isVerifiedAttestationJson(
+      raw = review.serverAttestationJson,
+      expectedAnalysisId = analysisManifest?.analysisId.orEmpty(),
+      expectedManuscriptSha256 = analysisManifest?.manuscriptSha256.orEmpty(),
+      expectedAuditCommitment = review.auditCommitment
+    )
 
     val coverageText = buildString {
       if (refereeDecision != null) {
         append("Referee Decision: ${refereeDecision.displayLabel}  |  ")
+      }
+      if (!serverAttestationVerified) {
+        append("Attestation: CLIENT-GENERATED APPRAISAL — NO SERVER ATTESTATION  |  ")
+      } else {
+        append("Attestation: SERVER-ATTESTED  |  ")
       }
       if (refereeCoverage != null) {
         val hasCap = refereeCoverage.extractionCapApplied ||
@@ -1888,6 +1900,15 @@ object PdfReportExporter {
     canvas.restore()
     geometryRecorder?.recordBodyBlock(pageNumber, "coverage_banner", MARGIN_H, cursorY, PAGE_WIDTH - MARGIN_H, cursorY + covH)
     cursorY += covH + 9f
+
+    if (!serverAttestationVerified) {
+      drawBoxedCard(
+        badgeText = "CLIENT-GENERATED APPRAISAL — NO SERVER ATTESTATION",
+        bodyText = "This report was produced on the client without a verified backend server attestation signature. It cannot certify VERIFIED publication readiness and should be treated as a provisional evidence-assisted appraisal.",
+        palette = severityPalette(SeverityLevel.WARN),
+        isCalloutTitle = true
+      )
+    }
 
     if (abstentionResult != null && abstentionResult.shouldAbstainFromVerifiedVerdict) {
       val abstentionBody = buildString {

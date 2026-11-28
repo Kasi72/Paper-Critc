@@ -764,29 +764,18 @@ class ReviewRepository(
         "bookmarked" to review.bookmarked,
         "personalNotes" to review.personalNotes.trim().take(5000),
         "createdAt" to createdAtValue,
-        "updatedAt" to updatedAtValue
+        "updatedAt" to updatedAtValue,
+        "serverAttestationJson" to review.serverAttestationJson.trim().take(4000),
+        "refereeDecision" to review.refereeDecision.trim().take(64).ifBlank {
+          if (isUnassessed) "INSUFFICIENT_EVIDENCE" else "PROVISIONAL_APPRAISAL"
+        },
+        "analysisManifestJson" to review.analysisManifestJson.trim().take(8000).ifBlank { "{}" },
+        "abstentionSummaryJson" to review.abstentionSummaryJson.trim().take(8000).ifBlank { "{}" },
+        "readinessSummaryJson" to review.readinessSummaryJson.trim().take(6000).ifBlank { "{}" },
+        "auditLogJson" to review.auditLogJson.trim().take(24000).ifBlank { "[]" },
+        "auditCommitment" to review.auditCommitment.trim().take(128),
+        "refereeCoverageJson" to review.refereeCoverageJson.trim().take(4000).ifBlank { "{}" }
       )
-      if (review.refereeDecision.isNotBlank()) {
-        basePayload["refereeDecision"] = review.refereeDecision.trim().take(64)
-      }
-      if (review.analysisManifestJson.isNotBlank()) {
-        basePayload["analysisManifestJson"] = review.analysisManifestJson.trim().take(8000)
-      }
-      if (review.abstentionSummaryJson.isNotBlank()) {
-        basePayload["abstentionSummaryJson"] = review.abstentionSummaryJson.trim().take(8000)
-      }
-      if (review.readinessSummaryJson.isNotBlank()) {
-        basePayload["readinessSummaryJson"] = review.readinessSummaryJson.trim().take(6000)
-      }
-      if (review.auditLogJson.isNotBlank()) {
-        basePayload["auditLogJson"] = review.auditLogJson.trim().take(24000)
-      }
-      if (review.auditCommitment.isNotBlank()) {
-        basePayload["auditCommitment"] = review.auditCommitment.trim().take(128)
-      }
-      if (review.refereeCoverageJson.isNotBlank()) {
-        basePayload["refereeCoverageJson"] = review.refereeCoverageJson.trim().take(4000)
-      }
       return basePayload
     }
   }

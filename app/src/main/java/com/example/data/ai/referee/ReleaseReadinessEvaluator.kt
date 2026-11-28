@@ -242,14 +242,38 @@ object ReleaseReadinessEvaluator {
       )
     )
 
-    // 12. Architecture documentation & fail-closed pipeline service availability
+    // 12. Trust boundary, fail-closed parsing & release verification
     val pipelineAvailable = Reviewer2PipelineService::class.java.simpleName == "Reviewer2PipelineService"
+    val clientStatus = Reviewer2PipelineService.computeValidationStatus(
+      resolvedVerdict = "HIGH_CREDIBILITY",
+      adjudicatedFindings = listOf(
+        ReviewFinding(
+          id = "GATE-12",
+          title = "Sample verified finding",
+          allegation = "Verified sample finding.",
+          severity = "MINOR",
+          status = FindingStatus.VERIFIED
+        )
+      ),
+      anyJsonRepaired = false,
+      omittedOrPartialPromptPagesCount = 0,
+      wasPromptTrimmed = false,
+      extractionConfidence = 5,
+      truncatedStatisticalClaimCount = 0,
+      refereeDecision = RefereeDecision.VERIFIED_NO_MAJOR_CONCERNS,
+      serverAttestation = null
+    )
+    val failClosedManifest = AnalysisManifest.fromJson("""{"analysisId":"a1"}""")
+    val failClosedReadiness = DocumentReadinessAssessment.fromJson("""{"readiness":"READY"}""")
+    val trustBoundaryOk = clientStatus == "PROVISIONAL" &&
+      failClosedManifest?.consentVerified == false &&
+      failClosedReadiness?.visionPagesBound == false
     results.add(
       ReleaseGateCheckResult(
         12,
-        "Architecture Documentation & Release Verification",
-        architectureDocPresent && pipelineAvailable,
-        "architectureDocPresent=$architectureDocPresent, pipelineAvailable=$pipelineAvailable"
+        "Trust Boundary, Fail-Closed Parsing & Release Verification",
+        architectureDocPresent && pipelineAvailable && trustBoundaryOk,
+        "architectureDocPresent=$architectureDocPresent, clientStatus=$clientStatus, failClosedParsing=$trustBoundaryOk"
       )
     )
 

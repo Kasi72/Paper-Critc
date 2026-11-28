@@ -180,6 +180,10 @@
           "type": "string",
           "description": "Serialized RefereeCoverageMetrics JSON"
         },
+        "serverAttestationJson": {
+          "type": "string",
+          "description": "Signed ServerAttestation JSON required for VERIFIED or ADJUDICATED_WITH_CAVEATS validationStatus; empty string on client-generated runs"
+        },
         "abstractSummary": {
           "type": "string",
           "description": "Stage 00b clean summary of the manuscript abstract and central thesis"
@@ -273,6 +277,53 @@
         "createdAt",
         "updatedAt"
       ]
+    },
+    "AnalysisJob": {
+      "title": "AnalysisJob",
+      "description": "Server-orchestrated scientific referee job queued with cryptographic manuscript and consent bindings.",
+      "type": "object",
+      "properties": {
+        "userId": {
+          "type": "string",
+          "description": "Authenticated owner UID matching request.auth.uid"
+        },
+        "jobId": {
+          "type": "string",
+          "description": "Unique job document identifier"
+        },
+        "status": {
+          "type": "string",
+          "enum": ["PENDING", "RUNNING", "COMPLETED", "FAILED"],
+          "description": "Server-managed job execution status (clients may only create with PENDING)"
+        },
+        "manuscriptSha256": {
+          "type": "string",
+          "description": "64-hex SHA-256 digest of manuscript content"
+        },
+        "consentDigestAtApproval": {
+          "type": "string",
+          "description": "64-hex SHA-256 digest of remote inference consent snapshot"
+        },
+        "reviewMode": {
+          "type": "string",
+          "enum": ["POST_PUBLICATION_APPRAISAL", "JOURNAL_REFEREE", "CLINICAL_EVIDENCE_APPRAISAL"],
+          "description": "Requested appraisal mode"
+        },
+        "createdAt": {
+          "type": "string",
+          "format": "date-time",
+          "description": "Server creation timestamp"
+        }
+      },
+      "required": [
+        "userId",
+        "jobId",
+        "status",
+        "manuscriptSha256",
+        "consentDigestAtApproval",
+        "reviewMode",
+        "createdAt"
+      ]
     }
   },
   "firestore": {
@@ -281,6 +332,12 @@
         "$ref": "#/entities/PaperReview"
       },
       "description": "Per-user subcollection of critical journal paper reviews and source-anchored appraisal dossiers."
+    },
+    "/users/{userId}/analysis_jobs/{jobId}": {
+      "schema": {
+        "$ref": "#/entities/AnalysisJob"
+      },
+      "description": "Per-user subcollection of server-orchestrated referee analysis jobs."
     }
   }
 }

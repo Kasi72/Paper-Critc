@@ -155,7 +155,7 @@ class Phase5And6StatsAndDomainTest {
     """.trimIndent()
     val rctReport = DomainAppraisalAdapters.appraise(rctText, StudyDesignArchetype.CLINICAL_EPIDEMIOLOGICAL)
     assertEquals(AppraisalDomain.RANDOMIZED_TRIAL, rctReport.domain)
-    assertEquals("RoB 2", rctReport.instrumentName)
+    assertEquals("RoB 2 (Heuristic Screening)", rctReport.instrumentName)
     assertFalse(rctReport.restrictsVerdictDueToUncertainDesign)
     assertTrue(rctReport.rubricCriteria.size >= 5)
     assertTrue(rctReport.nonSubstitutableWithSingleScore)
@@ -184,7 +184,7 @@ class Phase5And6StatsAndDomainTest {
     """.trimIndent()
     val diagReport = DomainAppraisalAdapters.appraise(diagText, StudyDesignArchetype.CLINICAL_EPIDEMIOLOGICAL)
     assertEquals(AppraisalDomain.DIAGNOSTIC_STUDY, diagReport.domain)
-    assertEquals("QUADAS-2", diagReport.instrumentName)
+    assertEquals("QUADAS-2 (Heuristic Screening)", diagReport.instrumentName)
 
     val srMaText = """
       Methods: Systematic review and random-effects meta-analysis (PROSPERO CRD42024001122, PRISMA). Two independent reviewers screened records and assessed RoB 2.

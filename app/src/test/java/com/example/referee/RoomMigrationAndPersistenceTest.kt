@@ -172,7 +172,7 @@ class RoomMigrationAndPersistenceTest {
     v9Helper.writableDatabase.close()
     v9Helper.close()
 
-    // Open Room v11 with MIGRATION_9_10 + MIGRATION_10_11 and verify existing v9 row + revisions + new v10/v11 columns
+    // Open Room v12 with MIGRATION_9_10 + MIGRATION_10_11 + MIGRATION_11_12 and verify existing v9 row + revisions + new columns
     roomDb = Room.databaseBuilder(context, PaperCriticSqlDatabase::class.java, dbName)
       .addMigrations(
         PaperCriticSqlDatabase.MIGRATION_3_4,
@@ -182,7 +182,8 @@ class RoomMigrationAndPersistenceTest {
         PaperCriticSqlDatabase.MIGRATION_7_8,
         PaperCriticSqlDatabase.MIGRATION_8_9,
         PaperCriticSqlDatabase.MIGRATION_9_10,
-        PaperCriticSqlDatabase.MIGRATION_10_11
+        PaperCriticSqlDatabase.MIGRATION_10_11,
+        PaperCriticSqlDatabase.MIGRATION_11_12
       )
       .allowMainThreadQueries()
       .build()
@@ -197,8 +198,9 @@ class RoomMigrationAndPersistenceTest {
     assertEquals("", migrated.refereeDecision)
     assertEquals("", migrated.analysisManifestJson)
     assertEquals("", migrated.auditCommitment)
+    assertEquals("", migrated.serverAttestationJson)
 
-    // Round-trip new v10/v11 referee metadata + auditCommitment fields via LocalReviewRepository
+    // Round-trip new v10/v11/v12 referee metadata + auditCommitment + serverAttestationJson fields via LocalReviewRepository
     val repo = LocalReviewRepository(dao)
     val enriched = migrated.toPaperReview().copy(
       refereeDecision = "VERIFIED_WITH_MINOR_CONCERNS",
@@ -207,7 +209,8 @@ class RoomMigrationAndPersistenceTest {
       readinessSummaryJson = "{\"readiness\":\"READY\"}",
       auditLogJson = "[{\"seq\":0}]",
       auditCommitment = "c".repeat(64),
-      refereeCoverageJson = "{\"pagesExtracted\":2}"
+      refereeCoverageJson = "{\"pagesExtracted\":2}",
+      serverAttestationJson = "{\"issuer\":\"srv\",\"signatureHex\":\"${"d".repeat(64)}\"}"
     )
     repo.cacheReviewOffline(enriched, ownerScope = "uid-alice")
     val reloaded = dao.getReviewByIdForOwner("rev-1", "uid-alice")!!.toPaperReview()
@@ -215,6 +218,7 @@ class RoomMigrationAndPersistenceTest {
     assertEquals("{\"analysisId\":\"a1\"}", reloaded.analysisManifestJson)
     assertEquals("c".repeat(64), reloaded.auditCommitment)
     assertEquals("{\"pagesExtracted\":2}", reloaded.refereeCoverageJson)
+    assertTrue(reloaded.serverAttestationJson.contains("signatureHex"))
 
     // Verify concurrent dirty-revision ack race: rev 7 ack does NOT clear rev 8 note edit
     val rev8 = repo.updatePersonalNotes(reloaded, "Note B after rev 7", ownerScope = "uid-alice")

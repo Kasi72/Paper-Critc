@@ -27,6 +27,13 @@ enum class DomainCriterionRating(val label: String) {
   NOT_ASSESSABLE("Not assessable from supplied text")
 }
 
+enum class AssessmentScope(val label: String) {
+  PRIMARY_SECTION("Primary design/methods/results scope"),
+  SECONDARY_OR_SUBGROUP("Secondary / subgroup / post-hoc mention only"),
+  MIXED_OR_AMBIGUOUS("Conflicting or ambiguous across sections"),
+  NOT_IDENTIFIED("Not reported in active sections")
+}
+
 data class DomainCriterionEvaluation(
   val domainKey: String,
   val label: String,
@@ -35,7 +42,8 @@ data class DomainCriterionEvaluation(
   val mentionStatus: MethodMentionStatus = MethodMentionStatus.UNCLEAR,
   val evidenceSection: String = "",
   val supportingQuote: String = "",
-  val counterEvidenceQuote: String = ""
+  val counterEvidenceQuote: String = "",
+  val assessmentScope: AssessmentScope = AssessmentScope.PRIMARY_SECTION
 )
 
 data class DomainAppraisalReport(
@@ -52,12 +60,15 @@ data class DomainAppraisalReport(
  * Phase 6 Domain-Specific Appraisal Adapters covering all 7 required research designs
  * plus the explicit DESIGN_UNCERTAIN fallback restricting strong verified verdicts.
  *
- * Uses section-aware, negation-aware [BidirectionalAdjudicator.classifyMethodMentionStatus]
- * evidence verification rather than raw substring checks.
+ * All outputs are explicitly labeled `(Heuristic Screening)` and scan ALL matches across active
+ * body sections so contradictory or secondary-only mentions never receive unearned LOW_CONCERN.
  */
 object DomainAppraisalAdapters {
 
   private val referencesCutoffRegex = Regex("""(?im)^\s*(?:\d+(?:\.\d+)*\.?\s+)?(references|bibliography|works\s+cited)\s*$""")
+  private val secondaryOrPostHocCueRegex = Regex(
+    """(?i)\b(?:subgroup|exploratory|post[\s-]?hoc|secondary\s+(?:analysis|outcome|endpoint|cohort)|sensitivity\s+(?:cohort|model)\s+only|supplementary\s+cohort|hypothesis[\s-]?generating)\b"""
+  )
 
   fun appraise(
     text: String,
@@ -82,7 +93,7 @@ object DomainAppraisalAdapters {
       AppraisalDomain.QUALITATIVE_STUDY -> buildQualitativeCaspSrqrCoreq(bodyText, calibrated.primaryConfidence)
       AppraisalDomain.DESIGN_UNCERTAIN -> DomainAppraisalReport(
         domain = AppraisalDomain.DESIGN_UNCERTAIN,
-        instrumentName = "Provisional Design-Uncertain Fallback",
+        instrumentName = "Provisional Design-Uncertain Fallback (Heuristic Screening)",
         classificationConfidence = calibrated.primaryConfidence,
         restrictsVerdictDueToUncertainDesign = true,
         rubricCriteria = listOf(
@@ -90,10 +101,11 @@ object DomainAppraisalAdapters {
             domainKey = "DESIGN_ID",
             label = "Study Design Identification",
             rating = DomainCriterionRating.NOT_ASSESSABLE,
-            detail = "Study design could not be classified with sufficient certainty (${String.format(Locale.US, "%.2f", calibrated.primaryConfidence)}); strong verified verdicts are blocked."
+            detail = "Study design could not be classified with sufficient certainty (${String.format(Locale.US, "%.2f", calibrated.primaryConfidence)}); strong verified verdicts are blocked.",
+            assessmentScope = AssessmentScope.NOT_IDENTIFIED
           )
         ),
-        domainSummaryNote = "Study design uncertain (DESIGN_UNCERTAIN): output restricted to provisional appraisal; a weighted score never substitutes for domain methodology."
+        domainSummaryNote = "Study design uncertain (DESIGN_UNCERTAIN, Heuristic Screening): output restricted to provisional appraisal; a weighted score never substitutes for domain methodology."
       )
     }
   }
@@ -106,13 +118,30 @@ object DomainAppraisalAdapters {
     return text.substring(s, e.coerceAtMost(text.length)).replace(Regex("""\s+"""), " ").trim().take(240)
   }
 
+  private fun classifyMatchScope(sentence: String, section: String): AssessmentScope {
+    val secLower = section.lowercase(Locale.US)
+    if (secondaryOrPostHocCueRegex.containsMatchIn(sentence) ||
+      secLower.contains("supplement") ||
+      secLower.contains("discussion") ||
+      secLower.contains("limitation")
+    ) {
+      return AssessmentScope.SECONDARY_OR_SUBGROUP
+    }
+    return AssessmentScope.PRIMARY_SECTION
+  }
+
   private data class CriterionScan(
     val rating: DomainCriterionRating,
     val status: MethodMentionStatus,
     val section: String,
     val supportingQuote: String,
     val counterEvidenceQuote: String,
-    val statusNote: String
+    val statusNote: String,
+    val scope: AssessmentScope
+  )
+
+  private val explicitAntiMethodTokenRegex = Regex(
+    """(?i)\b(?:open[\s-]?label|unblinded|unmasked|non[\s-]?blinded)\b"""
   )
 
   private fun scanCriterion(
@@ -121,55 +150,117 @@ object DomainAppraisalAdapters {
     absenceRating: DomainCriterionRating = DomainCriterionRating.SOME_CONCERN
   ): CriterionScan {
     if (bodyText.isBlank()) {
-      return CriterionScan(absenceRating, MethodMentionStatus.UNCLEAR, "", "", "", "No text provided")
+      return CriterionScan(
+        absenceRating,
+        MethodMentionStatus.UNCLEAR,
+        "",
+        "",
+        "",
+        "No text provided",
+        AssessmentScope.NOT_IDENTIFIED
+      )
     }
-    var performedMatch: Triple<String, String, String>? = null // (sentence, section, matchedVal)
-    var notPerformedMatch: Pair<String, String>? = null // (sentence, section)
-    var proposedOrPriorMatch: Triple<MethodMentionStatus, String, String>? = null
+
+    val performedPrimary = mutableListOf<Pair<String, String>>() // sentence, section
+    val performedSecondary = mutableListOf<Pair<String, String>>()
+    val notPerformed = mutableListOf<Pair<String, String>>()
+    val proposedOrPrior = mutableListOf<Triple<MethodMentionStatus, String, String>>()
 
     pattern.findAll(bodyText).forEach { m ->
       val section = BidirectionalAdjudicator.resolveSectionAtOffset(bodyText, m.range.first)
       if (section.equals("References", ignoreCase = true)) return@forEach
       val sentence = extractSentenceAt(bodyText, m.range.first, m.range.last + 1)
-      val status = BidirectionalAdjudicator.classifyMethodMentionStatus(sentence, m.value, section)
+      val rawStatus = BidirectionalAdjudicator.classifyMethodMentionStatus(sentence, m.value, section)
+      val status = if (explicitAntiMethodTokenRegex.containsMatchIn(m.value) &&
+        rawStatus != MethodMentionStatus.PROPOSED_ONLY &&
+        rawStatus != MethodMentionStatus.CITED_AS_PRIOR_WORK
+      ) {
+        MethodMentionStatus.NOT_PERFORMED
+      } else {
+        rawStatus
+      }
+      val scope = classifyMatchScope(sentence, section)
       when (status) {
         MethodMentionStatus.PERFORMED -> {
-          if (performedMatch == null) performedMatch = Triple(sentence, section, m.value)
+          if (scope == AssessmentScope.PRIMARY_SECTION) {
+            performedPrimary.add(sentence to section)
+          } else {
+            performedSecondary.add(sentence to section)
+          }
         }
-        MethodMentionStatus.NOT_PERFORMED -> {
-          if (notPerformedMatch == null) notPerformedMatch = sentence to section
-        }
+        MethodMentionStatus.NOT_PERFORMED -> notPerformed.add(sentence to section)
         MethodMentionStatus.PROPOSED_ONLY, MethodMentionStatus.CITED_AS_PRIOR_WORK -> {
-          if (proposedOrPriorMatch == null) proposedOrPriorMatch = Triple(status, sentence, section)
+          proposedOrPrior.add(Triple(status, sentence, section))
         }
-        MethodMentionStatus.UNCLEAR -> Unit
+        MethodMentionStatus.UNCLEAR -> {
+          if (scope == AssessmentScope.SECONDARY_OR_SUBGROUP) {
+            performedSecondary.add(sentence to section)
+          }
+        }
       }
     }
 
-    if (performedMatch != null) {
-      val (sent, sec, _) = performedMatch!!
+    // Conflict resolution across ALL matches:
+    // 1. Contradictory PERFORMED + NOT_PERFORMED -> NOT_ASSESSABLE (MIXED_OR_AMBIGUOUS)
+    if (performedPrimary.isNotEmpty() && notPerformed.isNotEmpty()) {
+      val (pSent, pSec) = performedPrimary.first()
+      val (nSent, nSec) = notPerformed.first()
       return CriterionScan(
-        rating = DomainCriterionRating.LOW_CONCERN,
-        status = MethodMentionStatus.PERFORMED,
-        section = sec,
-        supportingQuote = sent,
-        counterEvidenceQuote = "",
-        statusNote = "Verified performed in $sec"
+        rating = DomainCriterionRating.NOT_ASSESSABLE,
+        status = MethodMentionStatus.UNCLEAR,
+        section = "$pSec / $nSec",
+        supportingQuote = pSent,
+        counterEvidenceQuote = nSent,
+        statusNote = "Conflicting evidence across sections ($pSec vs $nSec); requires human adjudication",
+        scope = AssessmentScope.MIXED_OR_AMBIGUOUS
       )
     }
-    if (notPerformedMatch != null) {
-      val (sent, sec) = notPerformedMatch!!
+
+    // 2. Explicit NOT_PERFORMED without contradictory primary PERFORMED -> HIGH_CONCERN
+    if (notPerformed.isNotEmpty()) {
+      val (sent, sec) = notPerformed.first()
       return CriterionScan(
         rating = DomainCriterionRating.HIGH_CONCERN,
         status = MethodMentionStatus.NOT_PERFORMED,
         section = sec,
         supportingQuote = "",
         counterEvidenceQuote = sent,
-        statusNote = "Explicitly not performed / omitted ($sec)"
+        statusNote = "Explicitly not performed / omitted ($sec)",
+        scope = AssessmentScope.PRIMARY_SECTION
       )
     }
-    if (proposedOrPriorMatch != null) {
-      val (st, sent, sec) = proposedOrPriorMatch!!
+
+    // 3. Uncontradicted primary PERFORMED -> LOW_CONCERN
+    if (performedPrimary.isNotEmpty()) {
+      val (sent, sec) = performedPrimary.first()
+      return CriterionScan(
+        rating = DomainCriterionRating.LOW_CONCERN,
+        status = MethodMentionStatus.PERFORMED,
+        section = sec,
+        supportingQuote = sent,
+        counterEvidenceQuote = "",
+        statusNote = "Heuristic screen matched in primary $sec (${performedPrimary.size} match(es))",
+        scope = AssessmentScope.PRIMARY_SECTION
+      )
+    }
+
+    // 4. Mentioned ONLY in secondary/subgroup/post-hoc/discussion scope -> NOT_ASSESSABLE (never award LOW_CONCERN)
+    if (performedSecondary.isNotEmpty()) {
+      val (sent, sec) = performedSecondary.first()
+      return CriterionScan(
+        rating = DomainCriterionRating.NOT_ASSESSABLE,
+        status = MethodMentionStatus.UNCLEAR,
+        section = sec,
+        supportingQuote = sent,
+        counterEvidenceQuote = "",
+        statusNote = "Mentioned only in secondary/subgroup/discussion context ($sec); primary design fulfillment not assessable",
+        scope = AssessmentScope.SECONDARY_OR_SUBGROUP
+      )
+    }
+
+    // 5. Proposed future work or prior work citation only
+    if (proposedOrPrior.isNotEmpty()) {
+      val (st, sent, sec) = proposedOrPrior.first()
       val label = if (st == MethodMentionStatus.PROPOSED_ONLY) "proposed for future work only" else "cited only as prior work"
       return CriterionScan(
         rating = absenceRating,
@@ -177,16 +268,19 @@ object DomainAppraisalAdapters {
         section = sec,
         supportingQuote = "",
         counterEvidenceQuote = sent,
-        statusNote = "Keyword $label ($sec); not confirmed performed"
+        statusNote = "Keyword $label ($sec); not confirmed performed",
+        scope = AssessmentScope.NOT_IDENTIFIED
       )
     }
+
     return CriterionScan(
       rating = absenceRating,
       status = MethodMentionStatus.UNCLEAR,
       section = "",
       supportingQuote = "",
       counterEvidenceQuote = "",
-      statusNote = "Not reported in active body sections"
+      statusNote = "Not reported in active body sections",
+      scope = AssessmentScope.NOT_IDENTIFIED
     )
   }
 
@@ -205,7 +299,8 @@ object DomainAppraisalAdapters {
       mentionStatus = scan.status,
       evidenceSection = scan.section,
       supportingQuote = scan.supportingQuote,
-      counterEvidenceQuote = scan.counterEvidenceQuote
+      counterEvidenceQuote = scan.counterEvidenceQuote,
+      assessmentScope = scan.scope
     )
   }
 
@@ -216,7 +311,20 @@ object DomainAppraisalAdapters {
     s2: CriterionScan,
     baseDetail: String
   ): DomainCriterionEvaluation {
+    val scope = when {
+      s1.scope == AssessmentScope.MIXED_OR_AMBIGUOUS || s2.scope == AssessmentScope.MIXED_OR_AMBIGUOUS ->
+        AssessmentScope.MIXED_OR_AMBIGUOUS
+      s1.scope == AssessmentScope.SECONDARY_OR_SUBGROUP || s2.scope == AssessmentScope.SECONDARY_OR_SUBGROUP ->
+        AssessmentScope.SECONDARY_OR_SUBGROUP
+      s1.scope == AssessmentScope.PRIMARY_SECTION && s2.scope == AssessmentScope.PRIMARY_SECTION ->
+        AssessmentScope.PRIMARY_SECTION
+      s1.scope == AssessmentScope.PRIMARY_SECTION || s2.scope == AssessmentScope.PRIMARY_SECTION ->
+        AssessmentScope.PRIMARY_SECTION
+      else -> AssessmentScope.NOT_IDENTIFIED
+    }
     val rating = when {
+      s1.rating == DomainCriterionRating.NOT_ASSESSABLE || s2.rating == DomainCriterionRating.NOT_ASSESSABLE ->
+        DomainCriterionRating.NOT_ASSESSABLE
       s1.status == MethodMentionStatus.NOT_PERFORMED || s2.status == MethodMentionStatus.NOT_PERFORMED ->
         DomainCriterionRating.HIGH_CONCERN
       s1.status == MethodMentionStatus.PERFORMED && s2.status == MethodMentionStatus.PERFORMED ->
@@ -226,6 +334,7 @@ object DomainAppraisalAdapters {
       else -> DomainCriterionRating.HIGH_CONCERN
     }
     val status = when {
+      rating == DomainCriterionRating.NOT_ASSESSABLE -> MethodMentionStatus.UNCLEAR
       s1.status == MethodMentionStatus.NOT_PERFORMED || s2.status == MethodMentionStatus.NOT_PERFORMED -> MethodMentionStatus.NOT_PERFORMED
       s1.status == MethodMentionStatus.PERFORMED && s2.status == MethodMentionStatus.PERFORMED -> MethodMentionStatus.PERFORMED
       else -> MethodMentionStatus.UNCLEAR
@@ -241,7 +350,8 @@ object DomainAppraisalAdapters {
       mentionStatus = status,
       evidenceSection = sec,
       supportingQuote = quote,
-      counterEvidenceQuote = counter
+      counterEvidenceQuote = counter,
+      assessmentScope = scope
     )
   }
 
@@ -309,11 +419,11 @@ object DomainAppraisalAdapters {
     )
     return DomainAppraisalReport(
       domain = AppraisalDomain.RANDOMIZED_TRIAL,
-      instrumentName = "RoB 2",
+      instrumentName = "RoB 2 (Heuristic Screening)",
       classificationConfidence = conf,
       restrictsVerdictDueToUncertainDesign = false,
       rubricCriteria = criteria,
-      domainSummaryNote = "Evaluated with section-aware RoB 2 (5 signaling domains); weighted credibility score does NOT substitute for RoB 2 domain judgments."
+      domainSummaryNote = "Evaluated with section-aware RoB 2 (Heuristic Screening, 5 signaling domains); weighted credibility score does NOT substitute for formal human RoB 2 judgment."
     )
   }
 
@@ -353,11 +463,11 @@ object DomainAppraisalAdapters {
     )
     return DomainAppraisalReport(
       domain = AppraisalDomain.OBSERVATIONAL_COHORT,
-      instrumentName = "ROBINS-I / Newcastle-Ottawa",
+      instrumentName = "ROBINS-I / Newcastle-Ottawa (Heuristic Screening)",
       classificationConfidence = conf,
       restrictsVerdictDueToUncertainDesign = false,
       rubricCriteria = criteria,
-      domainSummaryNote = "Evaluated with section-aware ROBINS-I / Newcastle-Ottawa observational cohort domains; weighted score is non-substitutable."
+      domainSummaryNote = "Evaluated with section-aware ROBINS-I / Newcastle-Ottawa (Heuristic Screening) observational cohort domains; weighted score is non-substitutable."
     )
   }
 
@@ -393,11 +503,11 @@ object DomainAppraisalAdapters {
     )
     return DomainAppraisalReport(
       domain = AppraisalDomain.CASE_CONTROL,
-      instrumentName = "Newcastle-Ottawa (Case-Control) / ROBINS-I",
+      instrumentName = "Newcastle-Ottawa (Case-Control) / ROBINS-I (Heuristic Screening)",
       classificationConfidence = conf,
       restrictsVerdictDueToUncertainDesign = false,
       rubricCriteria = criteria,
-      domainSummaryNote = "Evaluated with section-aware Case-Control Newcastle-Ottawa / ROBINS-I adapter; odds ratios only (absolute risk not directly estimable without base rates)."
+      domainSummaryNote = "Evaluated with section-aware Case-Control Newcastle-Ottawa / ROBINS-I (Heuristic Screening) adapter; odds ratios only (absolute risk not directly estimable without base rates)."
     )
   }
 
@@ -428,11 +538,11 @@ object DomainAppraisalAdapters {
     )
     return DomainAppraisalReport(
       domain = AppraisalDomain.DIAGNOSTIC_STUDY,
-      instrumentName = "QUADAS-2",
+      instrumentName = "QUADAS-2 (Heuristic Screening)",
       classificationConfidence = conf,
       restrictsVerdictDueToUncertainDesign = false,
       rubricCriteria = criteria,
-      domainSummaryNote = "Evaluated with section-aware QUADAS-2 across all 4 diagnostic bias domains."
+      domainSummaryNote = "Evaluated with section-aware QUADAS-2 (Heuristic Screening) across all 4 diagnostic bias domains."
     )
   }
 
@@ -468,11 +578,11 @@ object DomainAppraisalAdapters {
     )
     return DomainAppraisalReport(
       domain = AppraisalDomain.SYSTEMATIC_REVIEW_META_ANALYSIS,
-      instrumentName = "AMSTAR 2 / GRADE",
+      instrumentName = "AMSTAR 2 / GRADE (Heuristic Screening)",
       classificationConfidence = conf,
       restrictsVerdictDueToUncertainDesign = false,
       rubricCriteria = criteria,
-      domainSummaryNote = "Evaluated with section-aware AMSTAR 2 / GRADE synthesis adapter (distinguishing PRISMA reporting from RoB/certainty)."
+      domainSummaryNote = "Evaluated with section-aware AMSTAR 2 / GRADE (Heuristic Screening) synthesis adapter (distinguishing PRISMA reporting from RoB/certainty)."
     )
   }
 
@@ -503,11 +613,11 @@ object DomainAppraisalAdapters {
     )
     return DomainAppraisalReport(
       domain = AppraisalDomain.PREDICTION_MODEL,
-      instrumentName = "TRIPOD / PROBAST",
+      instrumentName = "TRIPOD / PROBAST (Heuristic Screening)",
       classificationConfidence = conf,
       restrictsVerdictDueToUncertainDesign = false,
       rubricCriteria = criteria,
-      domainSummaryNote = "Evaluated with section-aware TRIPOD / PROBAST prediction-model adapter (calibration, leakage, and external validation)."
+      domainSummaryNote = "Evaluated with section-aware TRIPOD / PROBAST (Heuristic Screening) prediction-model adapter (calibration, leakage, and external validation)."
     )
   }
 
@@ -542,11 +652,11 @@ object DomainAppraisalAdapters {
     )
     return DomainAppraisalReport(
       domain = AppraisalDomain.QUALITATIVE_STUDY,
-      instrumentName = "CASP / SRQR / COREQ",
+      instrumentName = "CASP / SRQR / COREQ (Heuristic Screening)",
       classificationConfidence = conf,
       restrictsVerdictDueToUncertainDesign = false,
       rubricCriteria = criteria,
-      domainSummaryNote = "Evaluated with section-aware CASP / SRQR / COREQ qualitative appraisal adapter; inapplicable NHST/p-value checks suppressed."
+      domainSummaryNote = "Evaluated with section-aware CASP / SRQR / COREQ (Heuristic Screening) qualitative appraisal adapter; inapplicable NHST/p-value checks suppressed."
     )
   }
 }

@@ -809,6 +809,7 @@ data class PaperReview(
   val auditLogJson: String = "",
   val auditCommitment: String = "",
   val refereeCoverageJson: String = "",
+  val serverAttestationJson: String = "",
   // Narrative dossier sections
   val abstractSummary: String = "",
   val researchQuestion: String = "",

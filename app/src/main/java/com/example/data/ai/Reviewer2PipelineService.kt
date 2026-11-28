@@ -9,6 +9,8 @@ import com.example.data.ai.epistemic.FlawSeverityTier
 import com.example.data.ai.epistemic.ReportingStatus
 import com.example.data.ai.referee.AppraisalDomain
 import com.example.data.ai.referee.AutonomousRefereeOrchestrator
+import com.example.data.ai.referee.ChannelInspectionEvidence
+import com.example.data.ai.referee.ChannelInspectionOutcome
 import com.example.data.ai.referee.DiscrepancyCrossCheckChecklist
 import com.example.data.ai.referee.DocumentReadiness
 import com.example.data.ai.referee.DocumentReadinessAssessment
@@ -16,12 +18,14 @@ import com.example.data.ai.referee.DocumentReadinessEvaluator
 import com.example.data.ai.referee.DomainAppraisalAdapters
 import com.example.data.ai.referee.DomainAppraisalReport
 import com.example.data.ai.referee.EntailmentStatus as TypedEntailmentStatus
+import com.example.data.ai.referee.InspectionChannel
 import com.example.data.ai.referee.PassComparisonInput
 import com.example.data.ai.referee.QuantitativeAdjudicationContracts
 import com.example.data.ai.referee.QuantitativeFindingStatus
 import com.example.data.ai.referee.RefereeAdjudicationInput
 import com.example.data.ai.referee.RefereeDecision
 import com.example.data.ai.referee.RemotePayloadCleanupHook
+import com.example.data.ai.referee.ServerAttestation
 import com.example.data.ai.referee.SupplementStatus
 import com.example.data.ai.referee.TypedPropositionEntailmentEngine
 import com.example.data.ai.stats.AuditSubDesign
@@ -42,6 +46,7 @@ import com.example.util.CoverageLevel
 import com.example.util.CoverageMetric
 import com.example.util.DocumentCoverageReport
 import com.example.util.DossierFormattingEngine
+import com.example.util.PdfVisionHasher
 import com.google.firebase.Firebase
 import com.google.firebase.ai.ai
 import com.google.firebase.ai.type.GenerateContentResponse
@@ -848,12 +853,28 @@ class Reviewer2PipelineService {
           coverageReport = effectiveCoverageReport
         )
       }
+      val liveBitmaps = pdfPageBitmaps.filter { !it.isRecycled }
+      val liveBitmapVisionDigest = if (liveBitmaps.isNotEmpty()) {
+        PdfVisionHasher.computeManifest(
+          bitmaps = liveBitmaps,
+          visionEnabled = true,
+          selectedPageIndices = effectiveCoverageReport.visionPageNumbers
+        ).sha256Hex
+      } else {
+        ""
+      }
+      val visionTamperDetected = liveBitmaps.isNotEmpty() &&
+        (!PdfVisionHasher.isValidSha256Hex(pdfVisionDigestSha256) ||
+          !pdfVisionDigestSha256.equals(liveBitmapVisionDigest, ignoreCase = true))
+      val effectiveConsentVerified = consentVerified && !visionTamperDetected
+
       val refereeReadiness = DocumentReadinessEvaluator.assess(
         manuscriptText = manuscriptText,
         coverageReport = effectiveCoverageReport,
-        attachedBitmapCount = pdfPageBitmaps.count { !it.isRecycled },
+        attachedBitmapCount = liveBitmaps.size,
         pdfVisionDigestSha256 = pdfVisionDigestSha256,
-        useExternalTextOnlyProvider = useExternalProvider
+        useExternalTextOnlyProvider = useExternalProvider,
+        recomputedVisionDigestSha256 = liveBitmapVisionDigest
       )
       val domainAppraisal = DomainAppraisalAdapters.appraise(
         text = manuscriptText,
@@ -862,7 +883,7 @@ class Reviewer2PipelineService {
 
       // P1-10 Single Canonical Pre-Inference Document-Readiness & Consent Gate:
       // Short-circuit BEFORE running expensive LLM passes when consent fails or essential text/pages are inaccessible.
-      if (!consentVerified || !refereeReadiness.allowsPreInferenceExecution) {
+      if (!effectiveConsentVerified || !refereeReadiness.allowsPreInferenceExecution) {
         onStageUpdate("DONE", "Document Readiness Gate: Additional Source Material Required", 1.0f)
         val safeTitle = com.example.util.DossierFormattingEngine.normalizeTitle(
           title.ifBlank { "Unreadable / Incomplete Manuscript" }
@@ -870,13 +891,13 @@ class Reviewer2PipelineService {
         val safeAuthors = authors.trim().ifBlank { "Authors Not Disclosed" }
         val safeYear = year.trim()
         val safeVenue = venueOrCitation.trim().ifBlank { options.targetVenue }
-        val gateReason = if (!consentVerified) {
-          "Manuscript, replication code, or PDF vision bitmaps changed after consent verification."
-        } else {
-          refereeReadiness.reasons.joinToString("; ")
+        val gateReason = when {
+          visionTamperDetected -> "Live PDF page bitmap SHA-256 digest did not match consent/extraction binding."
+          !effectiveConsentVerified -> "Manuscript, replication code, or PDF vision bitmaps changed after consent verification."
+          else -> refereeReadiness.reasons.joinToString("; ")
             .ifBlank { "Document readiness=${refereeReadiness.readiness.name}" }
         }
-        val gateActions = if (!consentVerified) {
+        val gateActions = if (!effectiveConsentVerified) {
           listOf("Review document checksums and confirm remote inference consent before running analysis.")
         } else {
           refereeReadiness.requestedActions.ifEmpty {
@@ -914,7 +935,7 @@ class Reviewer2PipelineService {
             omittedPages = effectiveCoverageReport.omittedPages,
             deterministicFindings = listOf(gateFinding),
             domainAppraisal = domainAppraisal,
-            consentVerified = consentVerified,
+            consentVerified = effectiveConsentVerified,
             consentDigestAtApproval = consentDigestAtApproval
           )
         )
@@ -979,7 +1000,8 @@ class Reviewer2PipelineService {
           readinessSummaryJson = refereeReadiness.toJson(),
           auditLogJson = earlyOut.auditLogJson,
           auditCommitment = earlyOut.auditCommitment,
-          refereeCoverageJson = earlyOut.coverageMetrics.toJson()
+          refereeCoverageJson = earlyOut.coverageMetrics.toJson(),
+          serverAttestationJson = ""
         )
       }
 
@@ -1457,7 +1479,7 @@ class Reviewer2PipelineService {
         crossCheckChecklist = computedChecklist,
         domainAppraisal = domainAppraisal,
         unexpectedProviderFallback = unexpectedFallback,
-        consentVerified = consentVerified,
+        consentVerified = effectiveConsentVerified,
         consentDigestAtApproval = consentDigestAtApproval
       )
     )
@@ -1481,7 +1503,11 @@ class Reviewer2PipelineService {
       hasSubstantiveEditorialProse = pass2Json.optString("stage08aTo08bAlchemistEditorNote", "").isNotBlank() ||
         pass2Json.optString("stage04aIsItCredibleEssay", "").isNotBlank(),
       truncatedStatisticalClaimCount = totalQuantitativeCapOmissions,
-      refereeDecision = refereeOutput.decision
+      refereeDecision = refereeOutput.decision,
+      serverAttestation = null,
+      expectedAnalysisId = analysisId,
+      expectedManuscriptSha256 = refereeOutput.manifest.manuscriptSha256,
+      expectedAuditCommitment = refereeOutput.auditCommitment
     )
     val coverageDisclosure = buildString {
       if (coverageReport != null) {
@@ -1821,7 +1847,8 @@ class Reviewer2PipelineService {
       readinessSummaryJson = refereeReadiness.toJson(),
       auditLogJson = refereeOutput.auditLogJson,
       auditCommitment = refereeOutput.auditCommitment,
-      refereeCoverageJson = refereeOutput.coverageMetrics.toJson()
+      refereeCoverageJson = refereeOutput.coverageMetrics.toJson(),
+      serverAttestationJson = ""
     )
     } finally {
       remotePayloadCleanupHook?.cleanupAll("pipeline_finished")
@@ -4890,14 +4917,26 @@ class Reviewer2PipelineService {
       coverageReport: DocumentCoverageReport?,
       attachedBitmapCount: Int,
       useExternalTextOnlyProvider: Boolean,
-      pdfVisionDigestSha256: String = ""
+      pdfVisionDigestSha256: String = "",
+      pdfPageBitmaps: List<Bitmap> = emptyList()
     ): DocumentReadinessResult {
+      val liveBitmaps = pdfPageBitmaps.filter { !it.isRecycled }
+      val recomputedDigest = if (liveBitmaps.isNotEmpty()) {
+        PdfVisionHasher.computeManifest(
+          bitmaps = liveBitmaps,
+          visionEnabled = true,
+          selectedPageIndices = coverageReport?.visionPageNumbers.orEmpty()
+        ).sha256Hex
+      } else {
+        ""
+      }
       val assessment = DocumentReadinessEvaluator.assess(
         manuscriptText = manuscriptText,
         coverageReport = coverageReport,
         attachedBitmapCount = attachedBitmapCount,
         pdfVisionDigestSha256 = pdfVisionDigestSha256,
-        useExternalTextOnlyProvider = useExternalTextOnlyProvider
+        useExternalTextOnlyProvider = useExternalTextOnlyProvider,
+        recomputedVisionDigestSha256 = recomputedDigest
       )
       return DocumentReadinessResult(
         isReady = assessment.allowsPreInferenceExecution,
@@ -4908,9 +4947,146 @@ class Reviewer2PipelineService {
       )
     }
 
+    private fun extractSupplementTextBody(manuscriptText: String): String {
+      val suppHeaderMatch = Regex(
+        """(?im)^\s*(?:supplementary\s+(?:material|appendix|methods|tables?|results)|appendix\s+[a-z0-9]|online\s+appendix)\b"""
+      ).find(manuscriptText) ?: return ""
+      return manuscriptText.substring(suppHeaderMatch.range.first)
+    }
+
+    private fun buildChannelInspectionEvidence(
+      artifactId: String,
+      manuscriptText: String,
+      evidenceWindow: String,
+      readiness: DocumentReadinessAssessment,
+      statAudit: StatisticalAuditReport,
+      quoteExact: Boolean,
+      imagesSentCount: Int,
+      hasScaleLink: Boolean,
+      hasAdjShiftLink: Boolean,
+      hasSubgroupLink: Boolean,
+      conflictingQualifier: String?,
+      toleranceExplicit: Boolean,
+      propCompatible: Boolean,
+      assumptionsResolved: Boolean
+    ): List<ChannelInspectionEvidence> {
+      val hasTableRef = statAudit.twoByTwoTables.isNotEmpty() ||
+        statAudit.sampleFlowRecords.isNotEmpty() ||
+        Regex("""(?i)\btable\s+\d+""").containsMatchIn(evidenceWindow)
+      val tableOutcome = when {
+        !readiness.tablesAndFiguresDetectable -> ChannelInspectionOutcome.NOT_INSPECTED
+        quoteExact && hasTableRef -> ChannelInspectionOutcome.RULED_OUT_BY_EVIDENCE
+        else -> ChannelInspectionOutcome.NOT_INSPECTED
+      }
+
+      val hasFigureRef = Regex("""(?i)\bfig(?:ure)?\.?\s+\d+""").containsMatchIn(evidenceWindow)
+      val figureOutcome = when {
+        quoteExact && readiness.tablesAndFiguresDetectable && hasFigureRef -> ChannelInspectionOutcome.RULED_OUT_BY_EVIDENCE
+        quoteExact && imagesSentCount > 0 && Regex("""(?i)\bfig(?:ure)?\.?\s+\d+""").containsMatchIn(manuscriptText) ->
+          ChannelInspectionOutcome.RULED_OUT_BY_EVIDENCE
+        else -> ChannelInspectionOutcome.NOT_INSPECTED
+      }
+
+      val suppBody = extractSupplementTextBody(manuscriptText)
+      val suppOutcome = when {
+        readiness.supplementStatus != SupplementStatus.PRESENT -> ChannelInspectionOutcome.NOT_INSPECTED
+        quoteExact && suppBody.length >= 40 && !Regex("""(?i)\b(?:sensitivity\s+analysis|alternative\s+model)\b""").containsMatchIn(suppBody) ->
+          ChannelInspectionOutcome.RULED_OUT_BY_EVIDENCE
+        readiness.supplementStatus == SupplementStatus.PRESENT -> ChannelInspectionOutcome.NOT_INSPECTED
+        else -> ChannelInspectionOutcome.NOT_INSPECTED
+      }
+
+      val scaleOutcome = when {
+        !quoteExact -> ChannelInspectionOutcome.NOT_INSPECTED
+        hasScaleLink || conflictingQualifier?.contains("scale", ignoreCase = true) == true || !propCompatible ->
+          ChannelInspectionOutcome.AMBIGUOUS_OR_INCOMPATIBLE
+        else -> ChannelInspectionOutcome.RULED_OUT_BY_EVIDENCE
+      }
+
+      val roundingOutcome = when {
+        !quoteExact || !toleranceExplicit -> ChannelInspectionOutcome.NOT_INSPECTED
+        else -> ChannelInspectionOutcome.RULED_OUT_BY_EVIDENCE
+      }
+
+      val adjustedOutcome = when {
+        !quoteExact -> ChannelInspectionOutcome.NOT_INSPECTED
+        hasAdjShiftLink || conflictingQualifier?.contains("weighted/imputed/propensity", ignoreCase = true) == true || !propCompatible ->
+          ChannelInspectionOutcome.AMBIGUOUS_OR_INCOMPATIBLE
+        else -> ChannelInspectionOutcome.RULED_OUT_BY_EVIDENCE
+      }
+
+      val subgroupOutcome = when {
+        !quoteExact -> ChannelInspectionOutcome.NOT_INSPECTED
+        hasSubgroupLink || !propCompatible -> ChannelInspectionOutcome.AMBIGUOUS_OR_INCOMPATIBLE
+        else -> ChannelInspectionOutcome.RULED_OUT_BY_EVIDENCE
+      }
+
+      val altMethodConflict = conflictingQualifier?.contains("bootstrap", ignoreCase = true) == true ||
+        conflictingQualifier?.contains("robust", ignoreCase = true) == true ||
+        conflictingQualifier?.contains("Bayesian", ignoreCase = true) == true ||
+        conflictingQualifier?.contains("one-sided", ignoreCase = true) == true
+      val altOutcome = when {
+        !quoteExact -> ChannelInspectionOutcome.NOT_INSPECTED
+        altMethodConflict || !propCompatible || !assumptionsResolved -> ChannelInspectionOutcome.AMBIGUOUS_OR_INCOMPATIBLE
+        else -> ChannelInspectionOutcome.RULED_OUT_BY_EVIDENCE
+      }
+
+      return listOf(
+        ChannelInspectionEvidence(
+          channel = InspectionChannel.PRIMARY_TABLES,
+          outcome = tableOutcome,
+          artifactRef = if (tableOutcome == ChannelInspectionOutcome.RULED_OUT_BY_EVIDENCE) "$artifactId#PRIMARY_TABLES" else "",
+          summary = if (tableOutcome == ChannelInspectionOutcome.RULED_OUT_BY_EVIDENCE) "Matched table anchor verified against source window." else "Primary table anchor not positively reconciled."
+        ),
+        ChannelInspectionEvidence(
+          channel = InspectionChannel.FIGURES,
+          outcome = figureOutcome,
+          artifactRef = if (figureOutcome == ChannelInspectionOutcome.RULED_OUT_BY_EVIDENCE) "$artifactId#FIGURES" else "",
+          summary = if (figureOutcome == ChannelInspectionOutcome.RULED_OUT_BY_EVIDENCE) "Matched figure caption/region verified ($imagesSentCount image(s))." else "Figure content not positively reconciled."
+        ),
+        ChannelInspectionEvidence(
+          channel = InspectionChannel.SUPPLEMENTS,
+          outcome = suppOutcome,
+          artifactRef = if (suppOutcome == ChannelInspectionOutcome.RULED_OUT_BY_EVIDENCE) "$artifactId#SUPPLEMENTS" else "",
+          summary = if (suppOutcome == ChannelInspectionOutcome.RULED_OUT_BY_EVIDENCE) "Supplied supplement text inspected without alternative model." else "Supplementary appendix not positively verified."
+        ),
+        ChannelInspectionEvidence(
+          channel = InspectionChannel.SCALE_TRANSFORMATIONS,
+          outcome = scaleOutcome,
+          artifactRef = if (scaleOutcome == ChannelInspectionOutcome.RULED_OUT_BY_EVIDENCE) "$artifactId#SCALE" else "",
+          summary = if (scaleOutcome == ChannelInspectionOutcome.RULED_OUT_BY_EVIDENCE) "Scale and transformation match source proposition." else "Scale transformation conflict or unverified."
+        ),
+        ChannelInspectionEvidence(
+          channel = InspectionChannel.ROUNDING_TOLERANCE,
+          outcome = roundingOutcome,
+          artifactRef = if (roundingOutcome == ChannelInspectionOutcome.RULED_OUT_BY_EVIDENCE) "$artifactId#ROUNDING" else "",
+          summary = if (roundingOutcome == ChannelInspectionOutcome.RULED_OUT_BY_EVIDENCE) "Explicit rounding tolerance verified." else "Explicit rounding tolerance unavailable."
+        ),
+        ChannelInspectionEvidence(
+          channel = InspectionChannel.ADJUSTED_MODELS,
+          outcome = adjustedOutcome,
+          artifactRef = if (adjustedOutcome == ChannelInspectionOutcome.RULED_OUT_BY_EVIDENCE) "$artifactId#ADJUSTMENT" else "",
+          summary = if (adjustedOutcome == ChannelInspectionOutcome.RULED_OUT_BY_EVIDENCE) "Adjustment status verified against source quote." else "Adjustment/covariate conflict or unverified."
+        ),
+        ChannelInspectionEvidence(
+          channel = InspectionChannel.SUBGROUP_SCOPE,
+          outcome = subgroupOutcome,
+          artifactRef = if (subgroupOutcome == ChannelInspectionOutcome.RULED_OUT_BY_EVIDENCE) "$artifactId#SUBGROUP" else "",
+          summary = if (subgroupOutcome == ChannelInspectionOutcome.RULED_OUT_BY_EVIDENCE) "Overall vs subgroup scope verified." else "Subgroup scope conflict or unverified."
+        ),
+        ChannelInspectionEvidence(
+          channel = InspectionChannel.ALTERNATIVE_METHODS,
+          outcome = altOutcome,
+          artifactRef = if (altOutcome == ChannelInspectionOutcome.RULED_OUT_BY_EVIDENCE) "$artifactId#ALT_METHODS" else "",
+          summary = if (altOutcome == ChannelInspectionOutcome.RULED_OUT_BY_EVIDENCE) "Alternative estimator/inference method ruled out." else "Alternative statistical method or unknown assumption present."
+        )
+      )
+    }
+
     /**
      * P0-02 Per-finding quantitative adjudication & evidence-backed DiscrepancyCrossCheckChecklist.
-     * Never trusts global extractionConfidence >= 4 or hardcoded true flags for cross-check channels.
+     * Evaluates typed ScientificProposition compatibility on every NumericalReconstructionResult
+     * and builds positive ChannelInspectionEvidence across all 8 channels.
      */
     internal fun evaluateQuantitativeFindingStatuses(
       manuscriptText: String,
@@ -4920,17 +5096,15 @@ class Reviewer2PipelineService {
       imagesSentCount: Int
     ): Pair<DiscrepancyCrossCheckChecklist, List<QuantitativeFindingStatus>> {
       if (statAudit == null) {
-        val emptyChecklist = DiscrepancyCrossCheckChecklist(
-          primaryTablesChecked = readiness.tablesAndFiguresDetectable,
-          figuresChecked = readiness.tablesAndFiguresDetectable || imagesSentCount > 0,
-          supplementsChecked = readiness.supplementStatus == SupplementStatus.PRESENT,
-          scaleTransformationsChecked = false,
-          roundingToleranceChecked = false,
-          adjustedModelsChecked = false,
-          subgroupScopeChecked = false,
-          alternativeMethodsChecked = false
-        )
-        return emptyChecklist to emptyList()
+        val noAuditEvidence = InspectionChannel.entries.map { ch ->
+          ChannelInspectionEvidence(
+            channel = ch,
+            outcome = ChannelInspectionOutcome.NOT_INSPECTED,
+            artifactRef = "",
+            summary = "No statistical audit report available."
+          )
+        }
+        return DiscrepancyCrossCheckChecklist.fromEvidence(noAuditEvidence) to emptyList()
       }
 
       val crossLinks = statAudit.crossLinks
@@ -4952,30 +5126,57 @@ class Reviewer2PipelineService {
         val sourceVerified = quoteCheck.matchKind == QuoteMatchKind.EXACT &&
           extractionConfidence >= 4 &&
           (rec.pageNumber <= 0 || quoteCheck.resolvedPage == rec.pageNumber)
+
+        val recClaimProp = extractScientificProposition(rec.reportedValue)
+        val recSourceProp = extractScientificProposition("${rec.sourceEvidence} $recWindow")
+        val recComparison = compareScientificPropositions(
+          claimProp = recClaimProp,
+          evidenceProp = recSourceProp,
+          requireClaimCriticalFieldsInEvidence = false,
+          compareNumericMagnitudes = true,
+          requireAllClaimNumerics = true
+        )
+        val typedRec = TypedPropositionEntailmentEngine.extractProposition(
+          id = "REC_${rec.checkId}",
+          text = "${rec.reportedValue} (${rec.section})"
+        )
+        val typedSource = TypedPropositionEntailmentEngine.extractProposition(
+          id = "QUOTE_${rec.checkId}",
+          text = "${rec.sourceEvidence}. $recWindow"
+        )
+        val analysisPopMismatch = typedRec.analysisPopulation != null &&
+          typedSource.analysisPopulation != null &&
+          !typedRec.analysisPopulation.equals(typedSource.analysisPopulation, ignoreCase = true)
+        val ciLevelMismatch = typedRec.confidenceLevel != null &&
+          typedSource.confidenceLevel != null &&
+          kotlin.math.abs(typedRec.confidenceLevel - typedSource.confidenceLevel) > 0.005
+        val recPropCompatible = recComparison.status == PropositionCompatibility.COMPATIBLE &&
+          !analysisPopMismatch &&
+          !ciLevelMismatch
+
+        val assumptionsResolved = rec.assumptionContract?.assumptionsUnknown?.isEmpty() != false
         val estimandCompatible = sourceVerified &&
           conflictingQualifier == null &&
-          (rec.assumptionContract?.assumptionsUnknown?.isEmpty() != false)
+          assumptionsResolved &&
+          recPropCompatible
 
-        val checklist = DiscrepancyCrossCheckChecklist(
-          primaryTablesChecked = readiness.tablesAndFiguresDetectable && quoteCheck.matchKind == QuoteMatchKind.EXACT,
-          figuresChecked = (readiness.tablesAndFiguresDetectable || imagesSentCount > 0) && quoteCheck.matchKind == QuoteMatchKind.EXACT,
-          supplementsChecked = readiness.supplementStatus == SupplementStatus.PRESENT,
-          scaleTransformationsChecked = quoteCheck.matchKind == QuoteMatchKind.EXACT &&
-            !hasScaleLink &&
-            conflictingQualifier?.contains("scale", ignoreCase = true) != true,
-          roundingToleranceChecked = quoteCheck.matchKind == QuoteMatchKind.EXACT &&
-            rec.tolerance.isNotBlank() &&
-            !rec.tolerance.equals("N/A", ignoreCase = true),
-          adjustedModelsChecked = quoteCheck.matchKind == QuoteMatchKind.EXACT &&
-            !hasAdjShiftLink &&
-            conflictingQualifier?.contains("weighted/imputed/propensity", ignoreCase = true) != true,
-          subgroupScopeChecked = quoteCheck.matchKind == QuoteMatchKind.EXACT && !hasSubgroupLink,
-          alternativeMethodsChecked = quoteCheck.matchKind == QuoteMatchKind.EXACT &&
-            conflictingQualifier?.contains("bootstrap", ignoreCase = true) != true &&
-            conflictingQualifier?.contains("robust", ignoreCase = true) != true &&
-            conflictingQualifier?.contains("Bayesian", ignoreCase = true) != true &&
-            conflictingQualifier?.contains("one-sided", ignoreCase = true) != true
+        val channelEvidence = buildChannelInspectionEvidence(
+          artifactId = rec.checkId,
+          manuscriptText = manuscriptText,
+          evidenceWindow = recWindow,
+          readiness = readiness,
+          statAudit = statAudit,
+          quoteExact = quoteCheck.matchKind == QuoteMatchKind.EXACT,
+          imagesSentCount = imagesSentCount,
+          hasScaleLink = hasScaleLink,
+          hasAdjShiftLink = hasAdjShiftLink,
+          hasSubgroupLink = hasSubgroupLink,
+          conflictingQualifier = conflictingQualifier,
+          toleranceExplicit = rec.tolerance.isNotBlank() && !rec.tolerance.equals("N/A", ignoreCase = true),
+          propCompatible = recPropCompatible,
+          assumptionsResolved = assumptionsResolved
         )
+        val checklist = DiscrepancyCrossCheckChecklist.fromEvidence(channelEvidence)
         perFindingChecklists.add(checklist)
         statuses.add(
           QuantitativeAdjudicationContracts.mapStatus(
@@ -5009,26 +5210,28 @@ class Reviewer2PipelineService {
         val dSourceVerified = quoteCheck.matchKind == QuoteMatchKind.EXACT &&
           extractionConfidence >= 4 &&
           (d.pageNumber <= 0 || quoteCheck.resolvedPage == d.pageNumber)
+        val dEntailed = dEntailment == TypedEntailmentStatus.ENTAILED
         val dEstimandCompatible = dSourceVerified &&
           dQualifier == null &&
-          dEntailment == TypedEntailmentStatus.ENTAILED
-        val dChecklist = DiscrepancyCrossCheckChecklist(
-          primaryTablesChecked = readiness.tablesAndFiguresDetectable && quoteCheck.matchKind == QuoteMatchKind.EXACT,
-          figuresChecked = (readiness.tablesAndFiguresDetectable || imagesSentCount > 0) && quoteCheck.matchKind == QuoteMatchKind.EXACT,
-          supplementsChecked = readiness.supplementStatus == SupplementStatus.PRESENT,
-          scaleTransformationsChecked = quoteCheck.matchKind == QuoteMatchKind.EXACT &&
-            !hasScaleLink &&
-            dQualifier?.contains("scale", ignoreCase = true) != true,
-          roundingToleranceChecked = quoteCheck.matchKind == QuoteMatchKind.EXACT &&
-            d.findingType != StatisticalFindingType.ARITHMETIC_ERROR,
-          adjustedModelsChecked = quoteCheck.matchKind == QuoteMatchKind.EXACT &&
-            !hasAdjShiftLink &&
-            dQualifier?.contains("weighted/imputed/propensity", ignoreCase = true) != true,
-          subgroupScopeChecked = quoteCheck.matchKind == QuoteMatchKind.EXACT && !hasSubgroupLink,
-          alternativeMethodsChecked = quoteCheck.matchKind == QuoteMatchKind.EXACT &&
-            dQualifier == null &&
-            dEntailment == TypedEntailmentStatus.ENTAILED
+          dEntailed
+
+        val dChannelEvidence = buildChannelInspectionEvidence(
+          artifactId = d.findingId,
+          manuscriptText = manuscriptText,
+          evidenceWindow = dWindow,
+          readiness = readiness,
+          statAudit = statAudit,
+          quoteExact = quoteCheck.matchKind == QuoteMatchKind.EXACT,
+          imagesSentCount = imagesSentCount,
+          hasScaleLink = hasScaleLink,
+          hasAdjShiftLink = hasAdjShiftLink,
+          hasSubgroupLink = hasSubgroupLink,
+          conflictingQualifier = dQualifier,
+          toleranceExplicit = d.findingType != StatisticalFindingType.ARITHMETIC_ERROR,
+          propCompatible = dEntailed,
+          assumptionsResolved = dEntailed
         )
+        val dChecklist = DiscrepancyCrossCheckChecklist.fromEvidence(dChannelEvidence)
         perFindingChecklists.add(dChecklist)
         statuses.add(
           QuantitativeAdjudicationContracts.mapDomainStatus(
@@ -5041,27 +5244,35 @@ class Reviewer2PipelineService {
       }
 
       val aggregateChecklist = if (perFindingChecklists.isEmpty()) {
-        DiscrepancyCrossCheckChecklist(
-          primaryTablesChecked = readiness.tablesAndFiguresDetectable,
-          figuresChecked = readiness.tablesAndFiguresDetectable || imagesSentCount > 0,
-          supplementsChecked = readiness.supplementStatus == SupplementStatus.PRESENT,
-          scaleTransformationsChecked = !hasScaleLink && statAudit.reconstructions.isEmpty(),
-          roundingToleranceChecked = false,
-          adjustedModelsChecked = !hasAdjShiftLink && statAudit.claims.isNotEmpty(),
-          subgroupScopeChecked = !hasSubgroupLink && statAudit.claims.isNotEmpty(),
-          alternativeMethodsChecked = false
-        )
+        val emptyAuditEvidence = InspectionChannel.entries.map { ch ->
+          ChannelInspectionEvidence(
+            channel = ch,
+            outcome = ChannelInspectionOutcome.NOT_INSPECTED,
+            artifactRef = "",
+            summary = "No discrepancy findings inspected across channel ${ch.displayLabel}."
+          )
+        }
+        DiscrepancyCrossCheckChecklist.fromEvidence(emptyAuditEvidence)
       } else {
-        DiscrepancyCrossCheckChecklist(
-          primaryTablesChecked = perFindingChecklists.all { it.primaryTablesChecked },
-          figuresChecked = perFindingChecklists.all { it.figuresChecked },
-          supplementsChecked = perFindingChecklists.all { it.supplementsChecked },
-          scaleTransformationsChecked = perFindingChecklists.all { it.scaleTransformationsChecked },
-          roundingToleranceChecked = perFindingChecklists.all { it.roundingToleranceChecked },
-          adjustedModelsChecked = perFindingChecklists.all { it.adjustedModelsChecked },
-          subgroupScopeChecked = perFindingChecklists.all { it.subgroupScopeChecked },
-          alternativeMethodsChecked = perFindingChecklists.all { it.alternativeMethodsChecked }
-        )
+        val combinedEvidence = InspectionChannel.entries.map { channel ->
+          val perChannel = perFindingChecklists.mapNotNull { cl ->
+            cl.channelEvidence.firstOrNull { it.channel == channel }
+          }
+          val allPassed = perChannel.isNotEmpty() &&
+            perChannel.all { it.outcome == ChannelInspectionOutcome.RULED_OUT_BY_EVIDENCE }
+          val firstBlocking = perChannel.firstOrNull { it.outcome != ChannelInspectionOutcome.RULED_OUT_BY_EVIDENCE }
+          if (allPassed) {
+            perChannel.first()
+          } else {
+            firstBlocking ?: ChannelInspectionEvidence(
+              channel = channel,
+              outcome = ChannelInspectionOutcome.NOT_INSPECTED,
+              artifactRef = "",
+              summary = "Channel ${channel.displayLabel} not uniformly reconciled across all findings."
+            )
+          }
+        }
+        DiscrepancyCrossCheckChecklist.fromEvidence(combinedEvidence)
       }
       return aggregateChecklist to statuses
     }
@@ -5264,7 +5475,11 @@ class Reviewer2PipelineService {
       extractionConfidence: Int,
       hasSubstantiveEditorialProse: Boolean = true,
       truncatedStatisticalClaimCount: Int = 0,
-      refereeDecision: RefereeDecision? = null
+      refereeDecision: RefereeDecision? = null,
+      serverAttestation: ServerAttestation? = null,
+      expectedAnalysisId: String = "",
+      expectedManuscriptSha256: String = "",
+      expectedAuditCommitment: String = ""
     ): String {
       if (refereeDecision == RefereeDecision.INSUFFICIENT_EVIDENCE ||
         refereeDecision == RefereeDecision.OUT_OF_SCOPE
@@ -5280,6 +5495,14 @@ class Reviewer2PipelineService {
       }
       if (anyJsonRepaired || omittedOrPartialPromptPagesCount > 0 || extractionConfidence <= 2 || truncatedStatisticalClaimCount > 0) {
         return "PARTIALLY_VALIDATED"
+      }
+      val hasVerifiedAttestation = serverAttestation?.verify(
+        expectedAnalysisId = expectedAnalysisId,
+        expectedManuscriptSha256 = expectedManuscriptSha256,
+        expectedAuditCommitment = expectedAuditCommitment
+      ) == true
+      if (!hasVerifiedAttestation) {
+        return "PROVISIONAL"
       }
       if (refereeDecision != null && !refereeDecision.isVerified) {
         return "ADJUDICATED_WITH_CAVEATS"

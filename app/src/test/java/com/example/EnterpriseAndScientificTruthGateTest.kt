@@ -152,6 +152,16 @@ class EnterpriseAndScientificTruthGateTest {
   // =========================================================================
   @Test
   fun p0_02_computeValidationStatus_blocksVerifiedForEmptyLedgerOrLowExtraction() {
+    val validAttestation = com.example.data.ai.referee.ServerAttestation(
+      issuer = "papercritic-referee-signer",
+      keyId = "k-2026-11",
+      analysisId = "ana-p0-02",
+      manuscriptSha256 = "a".repeat(64),
+      auditCommitment = "b".repeat(64),
+      validationStatus = "VERIFIED",
+      attestedAtMs = 1_700_000_000_000L,
+      signatureHex = "c".repeat(64)
+    )
     val emptyWithProse = Reviewer2PipelineService.computeValidationStatus(
       resolvedVerdict = "MINOR_REVISION",
       adjudicatedFindings = emptyList(),
@@ -159,7 +169,8 @@ class EnterpriseAndScientificTruthGateTest {
       omittedOrPartialPromptPagesCount = 0,
       wasPromptTrimmed = false,
       extractionConfidence = 5,
-      hasSubstantiveEditorialProse = true
+      hasSubstantiveEditorialProse = true,
+      serverAttestation = validAttestation.copy(validationStatus = "ADJUDICATED_WITH_CAVEATS")
     )
     assertEquals("ADJUDICATED_WITH_CAVEATS", emptyWithProse)
 
@@ -177,7 +188,8 @@ class EnterpriseAndScientificTruthGateTest {
       omittedOrPartialPromptPagesCount = 0,
       wasPromptTrimmed = false,
       extractionConfidence = 3,
-      hasSubstantiveEditorialProse = true
+      hasSubstantiveEditorialProse = true,
+      serverAttestation = validAttestation.copy(validationStatus = "ADJUDICATED_WITH_CAVEATS")
     )
     assertEquals("ADJUDICATED_WITH_CAVEATS", lowExtraction)
 
@@ -188,9 +200,22 @@ class EnterpriseAndScientificTruthGateTest {
       omittedOrPartialPromptPagesCount = 0,
       wasPromptTrimmed = false,
       extractionConfidence = 5,
-      hasSubstantiveEditorialProse = true
+      hasSubstantiveEditorialProse = true,
+      serverAttestation = validAttestation
     )
     assertEquals("VERIFIED", cleanVerified)
+
+    val unattestedClientRun = Reviewer2PipelineService.computeValidationStatus(
+      resolvedVerdict = "MINOR_REVISION",
+      adjudicatedFindings = listOf(verifiedFinding),
+      anyJsonRepaired = false,
+      omittedOrPartialPromptPagesCount = 0,
+      wasPromptTrimmed = false,
+      extractionConfidence = 5,
+      hasSubstantiveEditorialProse = true,
+      serverAttestation = null
+    )
+    assertEquals("PROVISIONAL", unattestedClientRun)
 
     val provisional = Reviewer2PipelineService.computeValidationStatus(
       resolvedVerdict = "PROVISIONAL_APPRAISAL_DESIGN_UNCERTAIN",
@@ -1034,7 +1059,7 @@ class EnterpriseAndScientificTruthGateTest {
       coverageReport = scanned10Coverage.copy(visionPagesAttached = 10),
       attachedBitmapCount = 10,
       useExternalTextOnlyProvider = false,
-      pdfVisionDigestSha256 = "vis-digest-10pages"
+      pdfVisionDigestSha256 = "d".repeat(64)
     )
     assertTrue("10-page scanned PDF with all 10 page images attached and bound digest passes multimodal readiness gate", fullGate.isReady)
   }
@@ -1974,7 +1999,7 @@ class EnterpriseAndScientificTruthGateTest {
         rawDb.close()
       }
 
-      // 2. Open with Room at v11 running real MIGRATION_5_6 -> ... -> MIGRATION_10_11
+      // 2. Open with Room at v12 running real MIGRATION_5_6 -> ... -> MIGRATION_11_12
       migratedDb = Room.databaseBuilder(context, PaperCriticSqlDatabase::class.java, dbName)
         .addMigrations(
           PaperCriticSqlDatabase.MIGRATION_5_6,
@@ -1982,7 +2007,8 @@ class EnterpriseAndScientificTruthGateTest {
           PaperCriticSqlDatabase.MIGRATION_7_8,
           PaperCriticSqlDatabase.MIGRATION_8_9,
           PaperCriticSqlDatabase.MIGRATION_9_10,
-          PaperCriticSqlDatabase.MIGRATION_10_11
+          PaperCriticSqlDatabase.MIGRATION_10_11,
+          PaperCriticSqlDatabase.MIGRATION_11_12
         )
         .allowMainThreadQueries()
         .build()

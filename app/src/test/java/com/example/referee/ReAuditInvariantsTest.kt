@@ -204,12 +204,13 @@ class ReAuditInvariantsTest {
     )
     assertFalse("Attached bitmaps without vision digest must be rejected", unbound.isReady)
 
+    val validDigest = "b".repeat(64)
     val bound = Reviewer2PipelineService.evaluateDocumentReadinessGate(
       manuscriptText = scannedText,
       coverageReport = coverage,
       attachedBitmapCount = 3,
       useExternalTextOnlyProvider = false,
-      pdfVisionDigestSha256 = "sha256-bound-vision-pages"
+      pdfVisionDigestSha256 = validDigest
     )
     assertTrue("Bound vision pages on multimodal route should proceed as READY_WITH_LIMITATIONS", bound.isReady)
 
@@ -217,10 +218,21 @@ class ReAuditInvariantsTest {
       manuscriptText = scannedText,
       coverageReport = coverage,
       attachedBitmapCount = 3,
-      pdfVisionDigestSha256 = "sha256-bound-vision-pages"
+      pdfVisionDigestSha256 = validDigest
     )
     assertEquals(DocumentReadiness.READY_WITH_LIMITATIONS, assessment.readiness)
     assertFalse(assessment.allowsVerifiedVerdict)
+
+    val tamperedDigest = DocumentReadinessEvaluator.assess(
+      manuscriptText = scannedText,
+      coverageReport = coverage,
+      attachedBitmapCount = 3,
+      pdfVisionDigestSha256 = validDigest,
+      recomputedVisionDigestSha256 = "c".repeat(64)
+    )
+    assertEquals(DocumentReadiness.INCOMPLETE, tamperedDigest.readiness)
+    assertFalse(tamperedDigest.visionPagesBound)
+    assertFalse(tamperedDigest.visionDigestVerified)
   }
 
   @Test

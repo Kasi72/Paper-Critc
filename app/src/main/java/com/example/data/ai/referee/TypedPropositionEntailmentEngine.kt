@@ -493,6 +493,49 @@ object TypedPropositionEntailmentEngine {
     )
   }
 
+  private fun sameOrCompatibleSubject(cProp: ScientificProposition, eProp: ScientificProposition): Boolean {
+    if (cProp.outcome != null && eProp.outcome != null) {
+      val cOut = cProp.outcome.split("+").toSet()
+      val eOut = eProp.outcome.split("+").toSet()
+      if (cOut.intersect(eOut).isEmpty()) return false
+    }
+    if (cProp.population != null && eProp.population != null) {
+      val cPop = cProp.population.split("+").toSet()
+      val ePop = eProp.population.split("+").toSet()
+      if (cPop.intersect(ePop).isEmpty()) return false
+    }
+    if (cProp.interventionOrExposure != null && eProp.interventionOrExposure != null) {
+      if (!armMatches(cProp.interventionOrExposure, eProp.interventionOrExposure)) return false
+    }
+    return true
+  }
+
+  private fun sameSubjectAndEstimandConflict(cProp: ScientificProposition, eProp: ScientificProposition): Boolean {
+    val sharesSubjectAnchor =
+      (cProp.outcome != null && eProp.outcome != null &&
+        cProp.outcome.split("+").toSet().intersect(eProp.outcome.split("+").toSet()).isNotEmpty()) ||
+        (cProp.interventionOrExposure != null && eProp.interventionOrExposure != null &&
+          armMatches(cProp.interventionOrExposure, eProp.interventionOrExposure))
+    if (!sharesSubjectAnchor) return false
+    if (cProp.population != null && eProp.population != null &&
+      cProp.population.split("+").toSet().intersect(eProp.population.split("+").toSet()).isEmpty()
+    ) return false
+    if (cProp.analysisPopulation != null && eProp.analysisPopulation != null &&
+      cProp.analysisPopulation != eProp.analysisPopulation
+    ) return false
+    if (cProp.adjustmentStatus != null && eProp.adjustmentStatus != null &&
+      cProp.adjustmentStatus != eProp.adjustmentStatus
+    ) return false
+    if (cProp.timePoint != null && eProp.timePoint != null) {
+      val cDays = parseTimePointDays(cProp.timePoint)
+      val eDays = parseTimePointDays(eProp.timePoint)
+      if (cDays != null && eDays != null && abs(cDays - eDays) > maxOf(2.0, 0.15 * maxOf(cDays, eDays))) {
+        return false
+      }
+    }
+    return true
+  }
+
   fun evaluateEntailment(
     claimText: String,
     matchedQuote: String,
@@ -554,18 +597,37 @@ object TypedPropositionEntailmentEngine {
       )
     }
 
-    // Evaluate each substantive claim clause independently against each individual evidence clause.
-    // A claim clause succeeds ONLY if a SINGLE evidence clause entails all of its fields without borrowing
-    // numbers/populations/arms from a different sentence or clause.
+    // Evaluate EVERY evidence clause per claim clause independently without short-circuiting on the
+    // first ENTAILED clause: a direct contradiction or same-subject estimand conflict anywhere in
+    // the matched evidence/window MUST override a matching earlier clause.
     val perClaimBest = claimClauses.map { (cText, cProp) ->
       val assessments = evidenceClauses.map { (eText, eProp) ->
         checkClausePair(cText, cProp, eText, eProp)
       }
-      assessments.firstOrNull { it.status == EntailmentStatus.ENTAILED }
-        ?: assessments.firstOrNull { it.status == EntailmentStatus.CONTRADICTED }
-        ?: assessments.firstOrNull { it.status == EntailmentStatus.PARTIALLY_SUPPORTED }
-        ?: assessments.firstOrNull { it.status == EntailmentStatus.UNRESOLVED }
-        ?: assessments.first()
+      val sameSubjectContradiction = assessments.firstOrNull { a ->
+        a.status == EntailmentStatus.CONTRADICTED && sameOrCompatibleSubject(cProp, a.evidenceProposition)
+      }
+      val entailedMatch = assessments.firstOrNull { it.status == EntailmentStatus.ENTAILED }
+      val sameSubjectConflict = if (entailedMatch != null) {
+        assessments.firstOrNull { a ->
+          a !== entailedMatch &&
+            (a.status == EntailmentStatus.NOT_ENTAILED || a.status == EntailmentStatus.CONTRADICTED) &&
+            sameSubjectAndEstimandConflict(cProp, a.evidenceProposition)
+        }
+      } else null
+
+      when {
+        sameSubjectContradiction != null -> sameSubjectContradiction
+        sameSubjectConflict != null -> sameSubjectConflict.copy(
+          status = EntailmentStatus.UNRESOLVED,
+          reason = "Unresolved same-subject conflict across evidence clauses (${sameSubjectConflict.mismatchedFields.joinToString(", ").ifBlank { "conflicting evidence" }})."
+        )
+        entailedMatch != null -> entailedMatch
+        else -> assessments.firstOrNull { it.status == EntailmentStatus.CONTRADICTED }
+          ?: assessments.firstOrNull { it.status == EntailmentStatus.PARTIALLY_SUPPORTED }
+          ?: assessments.firstOrNull { it.status == EntailmentStatus.UNRESOLVED }
+          ?: assessments.first()
+      }
     }
 
     val contradicted = perClaimBest.firstOrNull { it.status == EntailmentStatus.CONTRADICTED }
@@ -592,7 +654,7 @@ object TypedPropositionEntailmentEngine {
       mismatchedFields = emptyList(),
       unresolvedCriticalFields = emptyList(),
       exactQuoteMatched = true,
-      reason = "All ${claimClauses.size} claim clause(s) verified by matching single evidence clause(s) without cross-clause merging."
+      reason = "All ${claimClauses.size} claim clause(s) verified by matching single evidence clause(s) across all inspected evidence clauses without cross-clause merging."
     )
   }
 }

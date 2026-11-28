@@ -8,6 +8,7 @@ import android.net.Uri
 import android.provider.OpenableColumns
 import android.util.Log
 import android.util.Xml
+import com.example.data.ai.referee.PdfVisionPageRecord
 import com.tom_roush.pdfbox.android.PDFBoxResourceLoader
 import com.tom_roush.pdfbox.pdmodel.PDDocument
 import com.tom_roush.pdfbox.text.PDFTextStripper
@@ -16,6 +17,7 @@ import java.io.ByteArrayInputStream
 import java.io.ByteArrayOutputStream
 import java.io.InputStream
 import java.io.InputStreamReader
+import java.security.MessageDigest
 import java.util.Locale
 import java.util.zip.ZipInputStream
 import kotlinx.coroutines.CancellationException
@@ -104,6 +106,8 @@ data class DocumentCoverageReport(
   val omittedPages: List<Int> = emptyList(),
   val visionPagesAttached: Int = 0,
   val visionPageNumbers: List<Int> = emptyList(),
+  val pdfVisionDigestSha256: String = "",
+  val visionPageRecords: List<PdfVisionPageRecord> = emptyList(),
   val extractionEngine: String = "PDFBox-Android",
   val extractionConfidence: Int = 5, // 1–5 scale reflecting fidelity of text & layout extraction; 0 = UNKNOWN
   val warnings: List<String> = emptyList(),
@@ -290,6 +294,93 @@ data class DocumentCoverageReport(
   }
 }
 
+data class PdfVisionManifestResult(
+  val visionEnabled: Boolean,
+  val bitmapCount: Int,
+  val selectedPageIndices: List<Int>,
+  val pageRecords: List<PdfVisionPageRecord>,
+  val sha256Hex: String
+)
+
+/**
+ * Shared canonical PDF page-bitmap cryptographic hasher.
+ * Binds ordered `(pageNumber, width, height, config, ARGB byte payload)` into a deterministic
+ * 64-char SHA-256 hex digest at extraction time, consent time, readiness check, and inference time.
+ */
+object PdfVisionHasher {
+  private val SHA256_HEX_REGEX = Regex("^[0-9a-fA-F]{64}$")
+
+  fun isValidSha256Hex(value: String): Boolean = SHA256_HEX_REGEX.matches(value.trim())
+
+  fun computeManifest(
+    bitmaps: List<Bitmap>,
+    visionEnabled: Boolean = true,
+    selectedPageIndices: List<Int> = (1..bitmaps.size).toList()
+  ): PdfVisionManifestResult {
+    val normalizedPages = if (!visionEnabled || bitmaps.isEmpty()) {
+      emptyList()
+    } else if (selectedPageIndices.size == bitmaps.size) {
+      selectedPageIndices
+    } else {
+      (0 until bitmaps.size).map { idx -> selectedPageIndices.getOrElse(idx) { idx + 1 } }
+    }
+    val digest = MessageDigest.getInstance("SHA-256")
+    val header = "pdf_vision_v1|enabled=$visionEnabled|count=${if (visionEnabled) bitmaps.size else 0}|pages=${normalizedPages.joinToString(",")}|"
+    digest.update(header.toByteArray(Charsets.UTF_8))
+
+    val pageRecords = mutableListOf<PdfVisionPageRecord>()
+    if (visionEnabled && bitmaps.isNotEmpty()) {
+      bitmaps.forEachIndexed { idx, bmp ->
+        val pageNum = normalizedPages.getOrElse(idx) { idx + 1 }
+        val w = if (bmp.isRecycled) 0 else bmp.width
+        val h = if (bmp.isRecycled) 0 else bmp.height
+        val cfg = if (bmp.isRecycled) "RECYCLED" else (bmp.config?.name ?: "UNKNOWN")
+        val meta = "page=$pageNum;idx=$idx;w=$w;h=$h;cfg=$cfg;recycled=${bmp.isRecycled}|"
+        digest.update(meta.toByteArray(Charsets.UTF_8))
+
+        val pageDigest = MessageDigest.getInstance("SHA-256")
+        pageDigest.update(meta.toByteArray(Charsets.UTF_8))
+        if (!bmp.isRecycled && w > 0 && h > 0) {
+          val rowPixels = IntArray(w)
+          val rowBytes = ByteArray(w * 4)
+          for (y in 0 until h) {
+            bmp.getPixels(rowPixels, 0, w, 0, y, w, 1)
+            var outIdx = 0
+            for (x in 0 until w) {
+              val px = rowPixels[x]
+              rowBytes[outIdx++] = ((px ushr 24) and 0xFF).toByte()
+              rowBytes[outIdx++] = ((px ushr 16) and 0xFF).toByte()
+              rowBytes[outIdx++] = ((px ushr 8) and 0xFF).toByte()
+              rowBytes[outIdx++] = (px and 0xFF).toByte()
+            }
+            digest.update(rowBytes)
+            pageDigest.update(rowBytes)
+          }
+        }
+        val pageHex = pageDigest.digest().joinToString("") { "%02x".format(it) }
+        pageRecords.add(
+          PdfVisionPageRecord(
+            pageNumber = pageNum,
+            width = w,
+            height = h,
+            config = cfg,
+            sha256Hex = pageHex
+          )
+        )
+      }
+    }
+
+    val hex = digest.digest().joinToString("") { "%02x".format(it) }
+    return PdfVisionManifestResult(
+      visionEnabled = visionEnabled,
+      bitmapCount = if (visionEnabled) bitmaps.size else 0,
+      selectedPageIndices = normalizedPages,
+      pageRecords = pageRecords,
+      sha256Hex = hex
+    )
+  }
+}
+
 data class ExtractedManuscriptFile(
   val fileName: String,
   val format: ManuscriptInputFormat,
@@ -300,6 +391,8 @@ data class ExtractedManuscriptFile(
   val pages: List<ExtractedPage> = emptyList(),
   val pdfPageBitmaps: List<Bitmap> = emptyList(),
   val visionPageNumbers: List<Int> = emptyList(),
+  val pdfVisionDigestSha256: String = "",
+  val visionPageRecords: List<PdfVisionPageRecord> = emptyList(),
   val coverageReport: DocumentCoverageReport = DocumentCoverageReport(
     totalPages = pageCount,
     extractedPages = pageCount,
@@ -820,6 +913,16 @@ object ManuscriptExtractor {
       warningCount = warnings.size + if (omittedPages.isNotEmpty()) 1 else 0
     )
 
+    val visionManifest = if (renderedPages.isNotEmpty()) {
+      PdfVisionHasher.computeManifest(
+        bitmaps = renderedPages,
+        visionEnabled = true,
+        selectedPageIndices = renderedPageNumbers
+      )
+    } else {
+      null
+    }
+
     val coverage = DocumentCoverageReport(
       totalPages = totalPageCount,
       extractedPages = if (extractedPages.isNotEmpty()) extractedNonEmptyCount else if (totalWords > 80) totalPageCount else 0,
@@ -829,6 +932,8 @@ object ManuscriptExtractor {
       omittedPages = omittedPages.distinct().sorted(),
       visionPagesAttached = renderedPages.size,
       visionPageNumbers = renderedPageNumbers,
+      pdfVisionDigestSha256 = visionManifest?.sha256Hex.orEmpty(),
+      visionPageRecords = visionManifest?.pageRecords.orEmpty(),
       extractionEngine = extractionEngine,
       extractionConfidence = extractionConfidence,
       warnings = warnings.distinct()
@@ -854,6 +959,8 @@ object ManuscriptExtractor {
       pages = extractedPages,
       pdfPageBitmaps = renderedPages,
       visionPageNumbers = renderedPageNumbers,
+      pdfVisionDigestSha256 = visionManifest?.sha256Hex.orEmpty(),
+      visionPageRecords = visionManifest?.pageRecords.orEmpty(),
       coverageReport = coverage,
       summaryNotice = notice
     )

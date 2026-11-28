@@ -46,7 +46,20 @@ function buildLegacyReviewPayload(userId, nowTimestamp) {
   };
 }
 
-function buildFullV4ReviewPayload(userId, nowTimestamp, overrides = {}) {
+function buildSampleAttestationJson() {
+  return JSON.stringify({
+    issuer: "papercritic-referee-signer",
+    keyId: "k-2026-11",
+    analysisId: "ana-1",
+    manuscriptSha256: "a".repeat(64),
+    auditCommitment: "b".repeat(64),
+    validationStatus: "VERIFIED",
+    attestedAtMs: 1700000000000,
+    signatureHex: "f".repeat(64),
+  });
+}
+
+function buildFullV5ReviewPayload(userId, nowTimestamp, overrides = {}) {
   // Weighted composite: (6*25 + 8*20 + 7*15 + 7*15 + 5*15 + 4*10) / 10.0 = 63.5 -> 64
   return {
     ...buildLegacyReviewPayload(userId, nowTimestamp),
@@ -73,6 +86,19 @@ function buildFullV4ReviewPayload(userId, nowTimestamp, overrides = {}) {
     reviewMode: "POST_PUBLICATION_APPRAISAL",
     coverageDisclosure: "12/12 page(s) extracted • Engine: PDFBox-Android (Full ToUnicode) • Visual Pages Pass 1: P1,P5,P8,P9 • Pass 2: P8,P9",
     validationStatus: "VERIFIED",
+    schemaVersion: 5,
+    findingsChunkCount: 0,
+    findingsChecksum: "",
+    narrativeChunkCount: 0,
+    narrativeChecksum: "",
+    serverAttestationJson: buildSampleAttestationJson(),
+    refereeDecision: "MATERIAL_CONCERNS",
+    analysisManifestJson: "{\"analysisId\":\"ana-1\",\"consentVerified\":true}",
+    abstentionSummaryJson: "{\"shouldAbstainFromVerifiedVerdict\":false}",
+    readinessSummaryJson: "{\"readiness\":\"READY\"}",
+    auditLogJson: "[{\"sequence\":0,\"entryHash\":\"abc\"}]",
+    auditCommitment: "a".repeat(64),
+    refereeCoverageJson: "{\"standardizedLabel\":\"Complete\"}",
     structuredFindingsJson: JSON.stringify([
       {
         id: "Q-01",
@@ -121,27 +147,25 @@ test("Unauthenticated user cannot read, list, or write reviews", async () => {
       .doc(ALICE_UID)
       .collection("reviews")
       .doc("r_unauth")
-      .set(buildFullV4ReviewPayload(ALICE_UID, new Date(Date.now() - 1000)))
+      .set(buildFullV5ReviewPayload(ALICE_UID, new Date(Date.now() - 1000)))
   );
 });
 
-test("Round-trip preservation: Firestore read-back preserves every v4 provenance, rubric, confidence, and findings field", async () => {
+test("Round-trip preservation & strict v5 immutability: create preserves fields; post-create only bookmark/personalNotes may update", async () => {
   const aliceDb = testEnv.authenticatedContext(ALICE_UID).firestore();
   const reviewsCol = aliceDb.collection("users").doc(ALICE_UID).collection("reviews");
 
-  // Empty collection list must succeed (aligns with Kotlin observeReviews / getUserReviews)
   await assertSucceeds(reviewsCol.where("userId", "==", ALICE_UID).get());
 
   const now = new Date(Date.now() - 1000);
-  const written = buildFullV4ReviewPayload(ALICE_UID, now);
-  const reviewRef = reviewsCol.doc("review_v4_roundtrip");
+  const written = buildFullV5ReviewPayload(ALICE_UID, now);
+  const reviewRef = reviewsCol.doc("review_v5_roundtrip");
 
   await assertSucceeds(reviewRef.set(written));
   const snap = await assertSucceeds(reviewRef.get());
   assert.equal(snap.exists, true);
   const loaded = snap.data();
 
-  // Exact round-trip field-by-field assertion across all 18 v4 fields + composite & verdict
   const fieldsToVerify = [
     "credibilityScore",
     "verdict",
@@ -151,47 +175,51 @@ test("Round-trip preservation: Firestore read-back preserves every v4 provenance
     "originalityScore",
     "mathRigorScore",
     "reproducibilityScore",
-    "methodologyJustification",
-    "significanceJustification",
-    "clarityJustification",
-    "originalityJustification",
-    "mathRigorJustification",
-    "reproducibilityJustification",
     "refereeConfidence",
     "extractionConfidence",
     "reviewMode",
     "coverageDisclosure",
     "validationStatus",
     "structuredFindingsJson",
+    "serverAttestationJson",
+    "refereeDecision",
+    "auditCommitment",
   ];
   for (const field of fieldsToVerify) {
     assert.equal(loaded[field], written[field], `Round-trip mismatch on field '${field}'`);
   }
 
-  // Mode-aligned updates across CLINICAL and JOURNAL modes succeed when verdict matches reviewMode
+  // Post-creation: annotation updates succeed independently
   await assertSucceeds(
     reviewRef.update({
-      reviewMode: "CLINICAL_EVIDENCE_APPRAISAL",
-      verdict: "MODERATE_CERTAINTY",
-      validationStatus: "ADJUDICATED_WITH_CAVEATS",
+      bookmarked: true,
       updatedAt: new Date(Date.now() - 500),
     })
   );
   await assertSucceeds(
     reviewRef.update({
-      reviewMode: "JOURNAL_REFEREE",
-      verdict: "MINOR_REVISION_WITH_CAVEATS",
-      validationStatus: "PROVISIONAL",
-      bookmarked: true,
       personalNotes: "Verified after erratum.",
       updatedAt: new Date(Date.now() - 250),
     })
   );
-  await assertSucceeds(
+
+  // Post-creation: ANY mutation to verdict, rubric, findings, attestation, or provenance MUST fail
+  await assertFails(
     reviewRef.update({
-      reviewMode: "POST_PUBLICATION_APPRAISAL",
-      verdict: "PROVISIONAL_APPRAISAL_DESIGN_UNCERTAIN",
-      validationStatus: "LEGACY_UNVALIDATED",
+      verdict: "HIGH_CREDIBILITY",
+      updatedAt: new Date(Date.now() - 100),
+    })
+  );
+  await assertFails(
+    reviewRef.update({
+      reviewMode: "CLINICAL_EVIDENCE_APPRAISAL",
+      verdict: "MODERATE_CERTAINTY",
+      updatedAt: new Date(Date.now() - 100),
+    })
+  );
+  await assertFails(
+    reviewRef.update({
+      serverAttestationJson: "",
       updatedAt: new Date(Date.now() - 100),
     })
   );
@@ -199,7 +227,7 @@ test("Round-trip preservation: Firestore read-back preserves every v4 provenance
   await assertSucceeds(reviewRef.delete());
 });
 
-test("Backward-compatible cloud migration: legacy doc can be upgraded in-place to full consistent v4 record", async () => {
+test("Pre-v5 legacy docs: cannot be created directly, remain immutable on analysis, and allow annotation-only updates", async () => {
   const aliceDb = testEnv.authenticatedContext(ALICE_UID).firestore();
   const created = new Date(Date.now() - 5000);
   const reviewRef = aliceDb
@@ -208,17 +236,45 @@ test("Backward-compatible cloud migration: legacy doc can be upgraded in-place t
     .collection("reviews")
     .doc("legacy_doc_001");
 
-  // Seed legacy pre-v4 document (without rubric scores or reviewMode)
-  await assertSucceeds(reviewRef.set(buildLegacyReviewPayload(ALICE_UID, created)));
+  // Direct client creation of pre-v5 doc without v5 provenance MUST fail
+  await assertFails(reviewRef.set(buildLegacyReviewPayload(ALICE_UID, created)));
 
-  // Upgrade in-place with full consistent v4 payload while preserving original createdAt
-  const upgraded = buildFullV4ReviewPayload(ALICE_UID, created, {
-    updatedAt: new Date(Date.now() - 500),
+  // Seed legacy doc via admin context (representing pre-existing Firestore record)
+  await testEnv.withSecurityRulesDisabled(async (context) => {
+    await context
+      .firestore()
+      .collection("users")
+      .doc(ALICE_UID)
+      .collection("reviews")
+      .doc("legacy_doc_001")
+      .set(buildLegacyReviewPayload(ALICE_UID, created));
   });
-  await assertSucceeds(reviewRef.set(upgraded));
+
+  // Owner can still update bookmark & personalNotes on pre-v5 docs
+  await assertSucceeds(
+    reviewRef.update({
+      bookmarked: true,
+      updatedAt: new Date(Date.now() - 500),
+    })
+  );
+  await assertSucceeds(
+    reviewRef.update({
+      personalNotes: "Legacy note retained safely.",
+      updatedAt: new Date(Date.now() - 250),
+    })
+  );
+
+  // Owner CANNOT overwrite legacy doc's verdict/rubric in-place
+  await assertFails(
+    reviewRef.set(
+      buildFullV5ReviewPayload(ALICE_UID, created, {
+        updatedAt: new Date(Date.now() - 100),
+      })
+    )
+  );
 });
 
-test("Cross-user isolation: Bob cannot read, list, update, or delete Alice's v4 review", async () => {
+test("Cross-user isolation: Bob cannot read, list, update, or delete Alice's v5 review", async () => {
   const now = new Date(Date.now() - 1000);
   await testEnv.withSecurityRulesDisabled(async (context) => {
     await context
@@ -227,7 +283,7 @@ test("Cross-user isolation: Bob cannot read, list, update, or delete Alice's v4 
       .doc(ALICE_UID)
       .collection("reviews")
       .doc("alice_rev_1")
-      .set(buildFullV4ReviewPayload(ALICE_UID, now));
+      .set(buildFullV5ReviewPayload(ALICE_UID, now));
   });
 
   const bobDb = testEnv.authenticatedContext(BOB_UID).firestore();
@@ -245,25 +301,52 @@ test("Cross-user isolation: Bob cannot read, list, update, or delete Alice's v4 
   await assertFails(aliceDocFromBob.delete());
 });
 
-test("Strict schema integrity: rejects zero rubric scores, cross-mode verdicts, composite mismatch, partial rubrics, ghost keys, and createdAt tampering", async () => {
+test("Strict schema & attestation trust boundary: rejects unattested VERIFIED/ADJUDICATED_WITH_CAVEATS, zero rubric scores, cross-mode verdicts, composite mismatch, partial rubrics, ghost keys, and createdAt tampering", async () => {
   const aliceDb = testEnv.authenticatedContext(ALICE_UID).firestore();
   const created = new Date(Date.now() - 5000);
   const reviewsCol = aliceDb.collection("users").doc(ALICE_UID).collection("reviews");
 
-  // 1. Reject zero rubric score (v4 requires 1..10)
+  // 0. Reject VERIFIED and ADJUDICATED_WITH_CAVEATS without valid serverAttestationJson
+  await assertFails(
+    reviewsCol.doc("bad_unattested_verified").set(
+      buildFullV5ReviewPayload(ALICE_UID, created, {
+        validationStatus: "VERIFIED",
+        serverAttestationJson: "",
+      })
+    )
+  );
+  await assertFails(
+    reviewsCol.doc("bad_unattested_caveats").set(
+      buildFullV5ReviewPayload(ALICE_UID, created, {
+        validationStatus: "ADJUDICATED_WITH_CAVEATS",
+        serverAttestationJson: "{\"issuer\":\"forged\"}",
+      })
+    )
+  );
+  // PROVISIONAL without serverAttestationJson succeeds cleanly
+  await assertSucceeds(
+    reviewsCol.doc("ok_unattested_provisional").set(
+      buildFullV5ReviewPayload(ALICE_UID, created, {
+        validationStatus: "PROVISIONAL",
+        serverAttestationJson: "",
+      })
+    )
+  );
+
+  // 1. Reject zero rubric score (requires 1..10 unless INSUFFICIENT_EVIDENCE_FOR_ASSESSMENT)
   await assertFails(
     reviewsCol.doc("bad_zero_rubric").set(
-      buildFullV4ReviewPayload(ALICE_UID, created, {
+      buildFullV5ReviewPayload(ALICE_UID, created, {
         methodologyScore: 0,
         credibilityScore: 49,
       })
     )
   );
 
-  // 2. Reject cross-mode verdicts (clinical review with ACCEPT; journal review with HIGH_CERTAINTY; post-pub with ACCEPT)
+  // 2. Reject cross-mode verdicts
   await assertFails(
     reviewsCol.doc("bad_clinical_accept").set(
-      buildFullV4ReviewPayload(ALICE_UID, created, {
+      buildFullV5ReviewPayload(ALICE_UID, created, {
         reviewMode: "CLINICAL_EVIDENCE_APPRAISAL",
         verdict: "ACCEPT",
       })
@@ -271,7 +354,7 @@ test("Strict schema integrity: rejects zero rubric scores, cross-mode verdicts, 
   );
   await assertFails(
     reviewsCol.doc("bad_referee_certainty").set(
-      buildFullV4ReviewPayload(ALICE_UID, created, {
+      buildFullV5ReviewPayload(ALICE_UID, created, {
         reviewMode: "JOURNAL_REFEREE",
         verdict: "HIGH_CERTAINTY",
       })
@@ -279,39 +362,39 @@ test("Strict schema integrity: rejects zero rubric scores, cross-mode verdicts, 
   );
   await assertFails(
     reviewsCol.doc("bad_postpub_accept").set(
-      buildFullV4ReviewPayload(ALICE_UID, created, {
+      buildFullV5ReviewPayload(ALICE_UID, created, {
         reviewMode: "POST_PUBLICATION_APPRAISAL",
         verdict: "ACCEPT",
       })
     )
   );
 
-  // 3. Reject composite credibilityScore contradicting the 6 persisted dimensions (true weighted = 64, not 85)
+  // 3. Reject composite credibilityScore contradicting the 6 persisted dimensions
   await assertFails(
     reviewsCol.doc("bad_composite_mismatch").set(
-      buildFullV4ReviewPayload(ALICE_UID, created, {
+      buildFullV5ReviewPayload(ALICE_UID, created, {
         credibilityScore: 85,
       })
     )
   );
 
-  // 4. Reject partial v4 rubric (missing reproducibilityScore while reviewMode/other scores are present)
-  const partialRubric = buildFullV4ReviewPayload(ALICE_UID, created);
+  // 4. Reject partial rubric (missing reproducibilityScore)
+  const partialRubric = buildFullV5ReviewPayload(ALICE_UID, created);
   delete partialRubric.reproducibilityScore;
   await assertFails(reviewsCol.doc("bad_partial_rubric").set(partialRubric));
 
-  // 5. Reject payload containing unexpected "id" key (@DocumentId must stay out of map)
+  // 5. Reject payload containing unexpected "id" key
   await assertFails(
     reviewsCol.doc("review_bad_id").set({
-      ...buildFullV4ReviewPayload(ALICE_UID, created),
+      ...buildFullV5ReviewPayload(ALICE_UID, created),
       id: "review_bad_id",
     })
   );
 
-  const reviewRef = reviewsCol.doc("review_v4_002");
-  await assertSucceeds(reviewRef.set(buildFullV4ReviewPayload(ALICE_UID, created)));
+  const reviewRef = reviewsCol.doc("review_v5_002");
+  await assertSucceeds(reviewRef.set(buildFullV5ReviewPayload(ALICE_UID, created)));
 
-  // 6. Reject ghost field injection, out-of-range confidence, invalid status, and createdAt tampering
+  // 6. Reject ghost field injection, out-of-range fields, and createdAt tampering on update
   await assertFails(
     reviewRef.update({
       isAdminApproved: true,
@@ -326,26 +409,13 @@ test("Strict schema integrity: rejects zero rubric scores, cross-mode verdicts, 
   );
   await assertFails(
     reviewRef.update({
-      extractionConfidence: 0,
-      updatedAt: new Date(Date.now() - 500),
-    })
-  );
-  await assertFails(
-    reviewRef.update({
-      reviewMode: "CLINICAL_EVIDENCE_APPRAISAL",
-      verdict: "ACCEPT",
-      updatedAt: new Date(Date.now() - 500),
-    })
-  );
-  await assertFails(
-    reviewRef.update({
       createdAt: new Date(Date.now() - 1000),
       updatedAt: new Date(Date.now() - 500),
     })
   );
 });
 
-test("v5 lossless chunked findings, unverified empty publicationYear, and concurrent field-level bookmark/notes updates", async () => {
+test("v5 lossless chunked findings (immutable chunks), unverified empty publicationYear, and concurrent field-level bookmark/notes updates", async () => {
   const aliceDb = testEnv.authenticatedContext(ALICE_UID).firestore();
   const bobDb = testEnv.authenticatedContext(BOB_UID).firestore();
   const created = new Date(Date.now() - 3000);
@@ -353,7 +423,7 @@ test("v5 lossless chunked findings, unverified empty publicationYear, and concur
 
   await assertSucceeds(
     reviewRef.set(
-      buildFullV4ReviewPayload(ALICE_UID, created, {
+      buildFullV5ReviewPayload(ALICE_UID, created, {
         publicationYear: "",
         structuredFindingsJson: "",
         schemaVersion: 5,
@@ -371,6 +441,12 @@ test("v5 lossless chunked findings, unverified empty publicationYear, and concur
       totalChunks: 2,
       payload: "[{\"id\":\"F-01\"}]",
       checksum: "deadbeef",
+    })
+  );
+  // Post-create chunk overwrite MUST fail
+  await assertFails(
+    chunk0Ref.update({
+      payload: "[{\"id\":\"F-TAMPERED\"}]",
     })
   );
 
@@ -414,8 +490,9 @@ test("Unassessed readiness-gate zero-score records and lossless narrative_chunks
 
   await assertSucceeds(
     unassessedRef.set(
-      buildFullV4ReviewPayload(ALICE_UID, created, {
+      buildFullV5ReviewPayload(ALICE_UID, created, {
         verdict: "INSUFFICIENT_EVIDENCE_FOR_ASSESSMENT",
+        refereeDecision: "INSUFFICIENT_EVIDENCE",
         credibilityScore: 0,
         methodologyScore: 0,
         significanceScore: 0,
@@ -424,6 +501,7 @@ test("Unassessed readiness-gate zero-score records and lossless narrative_chunks
         mathRigorScore: 0,
         reproducibilityScore: 0,
         validationStatus: "UNVERIFIED",
+        serverAttestationJson: "",
         narrativeChunkCount: 1,
         narrativeChecksum: "cafebabe",
       })
@@ -441,7 +519,6 @@ test("Unassessed readiness-gate zero-score records and lossless narrative_chunks
     })
   );
 
-  // Cross-user access to narrative_chunks MUST fail
   await assertFails(
     bobDb
       .collection("users")
@@ -457,15 +534,16 @@ test("Unassessed readiness-gate zero-score records and lossless narrative_chunks
   await assertSucceeds(unassessedRef.delete());
 });
 
-test("Referee provenance, manifest, abstention, auditCommitment immutability, and strict bounds rules", async () => {
+test("Referee provenance, manifest, abstention, auditCommitment immutability, analysis_jobs rules, and max-payload CEL stress", async () => {
   const aliceDb = testEnv.authenticatedContext(ALICE_UID).firestore();
+  const bobDb = testEnv.authenticatedContext(BOB_UID).firestore();
   const created = new Date(Date.now() - 1500);
   const ref = aliceDb.collection("users").doc(ALICE_UID).collection("reviews").doc("review_referee_meta_01");
   const commitHash = "a".repeat(64);
 
   await assertSucceeds(
     ref.set(
-      buildFullV4ReviewPayload(ALICE_UID, created, {
+      buildFullV5ReviewPayload(ALICE_UID, created, {
         verdict: "REQUIRES_CORRECTION",
         refereeDecision: "VERIFIED_WITH_MINOR_CONCERNS",
         analysisManifestJson: "{\"analysisId\":\"ana-1\",\"modelId\":\"gemini-3.8-flash\"}",
@@ -478,7 +556,7 @@ test("Referee provenance, manifest, abstention, auditCommitment immutability, an
     )
   );
 
-  // Bookmark partial update MUST still succeed even when auditCommitment is immutable
+  // Bookmark partial update succeeds while all provenance fields remain immutable
   await assertSucceeds(
     ref.update({
       bookmarked: true,
@@ -486,7 +564,6 @@ test("Referee provenance, manifest, abstention, auditCommitment immutability, an
     })
   );
 
-  // Tampering auditCommitment or auditLogJson after commitment is set MUST fail
   await assertFails(
     ref.update({
       auditCommitment: "b".repeat(64),
@@ -500,13 +577,15 @@ test("Referee provenance, manifest, abstention, auditCommitment immutability, an
     })
   );
 
-  // PROVISIONAL_APPRAISAL verdict paired with PROVISIONAL_APPRAISAL refereeDecision succeeds
+  // PROVISIONAL_APPRAISAL verdict paired with PROVISIONAL_APPRAISAL refereeDecision succeeds without attestation
   const provRef = aliceDb.collection("users").doc(ALICE_UID).collection("reviews").doc("review_prov_01");
   await assertSucceeds(
     provRef.set(
-      buildFullV4ReviewPayload(ALICE_UID, created, {
+      buildFullV5ReviewPayload(ALICE_UID, created, {
         verdict: "PROVISIONAL_APPRAISAL",
         refereeDecision: "PROVISIONAL_APPRAISAL",
+        validationStatus: "PROVISIONAL",
+        serverAttestationJson: "",
       })
     )
   );
@@ -514,7 +593,7 @@ test("Referee provenance, manifest, abstention, auditCommitment immutability, an
   // Contradictory PROVISIONAL_APPRAISAL refereeDecision + HIGH_CREDIBILITY verdict MUST fail
   await assertFails(
     aliceDb.collection("users").doc(ALICE_UID).collection("reviews").doc("review_contradict_01").set(
-      buildFullV4ReviewPayload(ALICE_UID, created, {
+      buildFullV5ReviewPayload(ALICE_UID, created, {
         credibilityScore: 95,
         methodologyScore: 10,
         significanceScore: 10,
@@ -531,7 +610,7 @@ test("Referee provenance, manifest, abstention, auditCommitment immutability, an
   // Unknown refereeDecision enum MUST fail
   await assertFails(
     aliceDb.collection("users").doc(ALICE_UID).collection("reviews").doc("review_referee_bad_01").set(
-      buildFullV4ReviewPayload(ALICE_UID, created, {
+      buildFullV5ReviewPayload(ALICE_UID, created, {
         refereeDecision: "UNKNOWN_VERDICT",
       })
     )
@@ -540,19 +619,57 @@ test("Referee provenance, manifest, abstention, auditCommitment immutability, an
   // Oversized narrative & malformed JSON shape MUST fail
   await assertFails(
     aliceDb.collection("users").doc(ALICE_UID).collection("reviews").doc("review_oversized_abs").set(
-      buildFullV4ReviewPayload(ALICE_UID, created, {
+      buildFullV5ReviewPayload(ALICE_UID, created, {
         abstractSummary: "A".repeat(5001),
       })
     )
   );
   await assertFails(
     aliceDb.collection("users").doc(ALICE_UID).collection("reviews").doc("review_bad_json_shape").set(
-      buildFullV4ReviewPayload(ALICE_UID, created, {
+      buildFullV5ReviewPayload(ALICE_UID, created, {
         auditLogJson: "not-json-array",
       })
     )
   );
 
+  // Max-size payload CEL stress check (~110KB combined payload) must stay well under 1000 CEL limit
+  const maxRef = aliceDb.collection("users").doc(ALICE_UID).collection("reviews").doc("review_max_cel_stress");
+  await assertSucceeds(
+    maxRef.set(
+      buildFullV5ReviewPayload(ALICE_UID, created, {
+        formattedDossier: "D".repeat(39990),
+        structuredFindingsJson: `[{"id":"M-1","note":"${"X".repeat(40000)}"}]`,
+        auditLogJson: `[{"seq":0,"hash":"${"h".repeat(20000)}"}]`,
+        analysisManifestJson: `{"id":"${"m".repeat(7500)}"}`,
+      })
+    )
+  );
+
+  // analysis_jobs/{jobId} rules
+  const jobsCol = aliceDb.collection("users").doc(ALICE_UID).collection("analysis_jobs");
+  const validJob = {
+    userId: ALICE_UID,
+    jobId: "job_001",
+    status: "PENDING",
+    manuscriptSha256: "a".repeat(64),
+    consentDigestAtApproval: "b".repeat(64),
+    reviewMode: "POST_PUBLICATION_APPRAISAL",
+    createdAt: created,
+  };
+  await assertSucceeds(jobsCol.doc("job_001").set(validJob));
+  await assertFails(
+    jobsCol.doc("job_bad_status").set({ ...validJob, jobId: "job_bad_status", status: "COMPLETED" })
+  );
+  await assertFails(
+    jobsCol.doc("job_bad_hash").set({ ...validJob, jobId: "job_bad_hash", manuscriptSha256: "short" })
+  );
+  await assertFails(jobsCol.doc("job_001").update({ status: "COMPLETED" }));
+  await assertFails(
+    bobDb.collection("users").doc(ALICE_UID).collection("analysis_jobs").doc("job_001").get()
+  );
+
+  await assertSucceeds(jobsCol.doc("job_001").delete());
+  await assertSucceeds(maxRef.delete());
   await assertSucceeds(provRef.delete());
   await assertSucceeds(ref.delete());
 });

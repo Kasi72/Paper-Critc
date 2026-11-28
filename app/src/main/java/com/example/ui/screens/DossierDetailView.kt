@@ -99,6 +99,7 @@ import com.example.data.ai.referee.AuditLogVerificationStatus
 import com.example.data.ai.referee.DocumentReadinessAssessment
 import com.example.data.ai.referee.RefereeCoverageMetrics
 import com.example.data.ai.referee.RefereeDecision
+import com.example.data.ai.referee.ServerAttestation
 import com.example.data.ai.referee.TamperEvidentAuditLog
 import com.example.data.model.FindingStatus
 import com.example.data.model.LedgerLoadState
@@ -643,6 +644,51 @@ fun DossierDetailView(
               fontSize = 9.5.sp,
               fontWeight = FontWeight.Bold,
               color = refColor
+            )
+          }
+        }
+
+        val serverAttestationVerified = remember(
+          review.id,
+          review.serverAttestationJson,
+          analysisManifest?.analysisId,
+          analysisManifest?.manuscriptSha256,
+          review.auditCommitment
+        ) {
+          ServerAttestation.isVerifiedAttestationJson(
+            raw = review.serverAttestationJson,
+            expectedAnalysisId = analysisManifest?.analysisId.orEmpty(),
+            expectedManuscriptSha256 = analysisManifest?.manuscriptSha256.orEmpty(),
+            expectedAuditCommitment = review.auditCommitment
+          )
+        }
+
+        if (!serverAttestationVerified) {
+          Spacer(modifier = Modifier.height(6.dp))
+          val warnShape = SquircleShape(cornerRadius = 8.dp, smoothing = 0.88f)
+          Column(
+            modifier = Modifier
+              .fillMaxWidth()
+              .clip(warnShape)
+              .background(CupertinoAmber.copy(alpha = 0.14f))
+              .border(0.85.dp, CupertinoAmber.copy(alpha = 0.55f), warnShape)
+              .padding(horizontal = 10.dp, vertical = 7.dp)
+              .testTag("dossier_client_unattested_warning"),
+            verticalArrangement = Arrangement.spacedBy(2.dp)
+          ) {
+            Text(
+              text = "CLIENT-GENERATED APPRAISAL — NO SERVER ATTESTATION",
+              style = MaterialTheme.typography.labelSmall,
+              fontFamily = JetBrainsMonoFamily,
+              fontSize = 9.5.sp,
+              fontWeight = FontWeight.Bold,
+              color = CupertinoAmber
+            )
+            Text(
+              text = "Generated and checked client-side without a cryptographic server attestation signature. Treat as provisional appraisal rather than externally attested certification.",
+              style = MaterialTheme.typography.labelSmall,
+              fontSize = 10.sp,
+              color = MaterialTheme.colorScheme.onSurface
             )
           }
         }

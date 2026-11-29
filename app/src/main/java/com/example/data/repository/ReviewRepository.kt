@@ -715,17 +715,22 @@ class ReviewRepository(
       updatedAtValue: Any,
       packagedLedger: ReviewFindingCodec.LosslessLedgerPackage = ReviewFindingCodec.packageForCloud(review.structuredFindingsJson),
       packagedNarratives: NarrativeSectionCodec.LosslessNarrativePackage = NarrativeSectionCodec.packageOverflowNarratives(review)
-    ): Map<String, Any> {
+    ): Map<String, Any?> {
       val resolvedMode = review.resolvedReviewMode()
       val rubric = review.toRubric()
       val isUnassessed = !rubric.isAssessed
       val normalizedVerdict = if (isUnassessed) {
-        "INSUFFICIENT_EVIDENCE_FOR_ASSESSMENT"
+        val candidate = normalizeVerdict(review.verdict, resolvedMode)
+        if (candidate == "PROVISIONAL_APPRAISAL" || candidate == "PROVISIONAL_APPRAISAL_DESIGN_UNCERTAIN") {
+          candidate
+        } else {
+          "INSUFFICIENT_EVIDENCE_FOR_ASSESSMENT"
+        }
       } else {
         normalizeVerdict(review.verdict, resolvedMode)
       }
       val authoritativeComposite = if (isUnassessed) 0L else rubric.overallCredibilityScore.toLong().coerceIn(0L, 100L)
-      val basePayload = mutableMapOf<String, Any>(
+      val basePayload = mutableMapOf<String, Any?>(
         "userId" to uid,
         "title" to review.title.trim().take(500).ifEmpty { "Untitled Manuscript" },
         "authors" to review.authors.trim().take(500).ifEmpty { "Authors not verified" },
@@ -734,7 +739,7 @@ class ReviewRepository(
         "isEmpirical" to review.isEmpirical,
         "credibilityScore" to authoritativeComposite,
         "verdict" to normalizedVerdict,
-        // Structured 6-axis rubric (0 if unassessed readiness block, otherwise strictly 1..10)
+        // Structured 6-axis rubric (0 if unassessed/screening signal, otherwise strictly 1..10)
         "methodologyScore" to if (isUnassessed) 0 else rubric.methodology.coerceIn(1, 10),
         "significanceScore" to if (isUnassessed) 0 else rubric.significance.coerceIn(1, 10),
         "clarityScore" to if (isUnassessed) 0 else rubric.clarity.coerceIn(1, 10),
@@ -787,6 +792,35 @@ class ReviewRepository(
         "auditCommitment" to review.auditCommitment.trim().take(128),
         "refereeCoverageJson" to review.refereeCoverageJson.trim().take(4000).ifBlank { "{}" }
       )
+      if (isUnassessed ||
+        review.engineManifestSha256.isNotBlank() ||
+        review.medicalAuditDossierJson.isNotBlank() ||
+        review.seniorClinicianSummary.isNotBlank()
+      ) {
+        val resolvedScoreStatus = if (normalizedVerdict == "INSUFFICIENT_EVIDENCE_FOR_ASSESSMENT") {
+          "NOT_ASSESSED"
+        } else {
+          "SCREENING_SIGNAL"
+        }
+        basePayload["scoreStatus"] = resolvedScoreStatus
+        basePayload["scoreValue"] = null
+        basePayload["compositeScore"] = null
+      }
+      if (review.engineManifestJson.isNotBlank()) {
+        basePayload["engineManifestJson"] = review.engineManifestJson.trim().take(8000)
+      }
+      if (review.engineManifestSha256.isNotBlank()) {
+        basePayload["engineManifestSha256"] = review.engineManifestSha256.trim().lowercase(Locale.US)
+      }
+      if (review.medicalAuditDossierJson.isNotBlank()) {
+        basePayload["medicalAuditDossierJson"] = review.medicalAuditDossierJson.trim().take(60000)
+      }
+      if (review.seniorClinicianSummary.isNotBlank()) {
+        basePayload["seniorClinicianSummary"] = review.seniorClinicianSummary.trim().take(6000)
+      }
+      if (review.codeReproducibilityState.isNotBlank()) {
+        basePayload["codeReproducibilityState"] = review.codeReproducibilityState.trim()
+      }
       return basePayload
     }
 

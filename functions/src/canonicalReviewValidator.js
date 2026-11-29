@@ -9,13 +9,23 @@ const {
   resolveSectionForOffset,
   computeCanonicalAnchorId,
 } = require("./refereeEngine");
+const {
+  ALLOWED_CODE_REPRO_STATES,
+  ALLOWED_SCORE_STATUSES,
+  buildServerEngineManifest,
+} = require("./medicalPsychiatryEngine");
 
 const HEX64_REGEX = /^[0-9a-fA-F]{64}$/;
 const ALLOWED_EVIDENCE_STATES = new Set(Object.values(EVIDENCE_STATES));
 const AUTOMATED_ONLY_EVIDENCE_STATES = new Set([
   EVIDENCE_STATES.SOURCE_LOCATED,
+  EVIDENCE_STATES.DATA_EXTRACTED,
   EVIDENCE_STATES.ARITHMETIC_RECONSTRUCTED,
+  EVIDENCE_STATES.STATISTICALLY_CONSISTENT,
   EVIDENCE_STATES.RULE_SCREENED,
+  EVIDENCE_STATES.POTENTIAL_BIAS,
+  EVIDENCE_STATES.CLINICALLY_RELEVANT_CONCERN,
+  EVIDENCE_STATES.INDETERMINATE,
   EVIDENCE_STATES.UNVERIFIED,
 ]);
 
@@ -238,6 +248,9 @@ function validateCanonicalReviewBeforeSigning({
     ["coverageDisclosure", 2000],
     ["structuredFindingsJson", 60000],
     ["analysisManifestJson", 8000],
+    ["engineManifestJson", 8000],
+    ["medicalAuditDossierJson", 60000],
+    ["seniorClinicianSummary", 6000],
     ["abstentionSummaryJson", 8000],
     ["readinessSummaryJson", 6000],
     ["auditLogJson", 24000],
@@ -288,6 +301,21 @@ function validateCanonicalReviewBeforeSigning({
           : "Automated screening outputs cannot emit calibrated 1..10 rubric scores or a composite credibilityScore (all must equal 0 / SCREENING_SIGNALS_ONLY) without external benchmark validation and human adjudication."
       );
     }
+    if (
+      reviewDoc.scoreStatus !== undefined &&
+      reviewDoc.scoreStatus !== ALLOWED_SCORE_STATUSES.NOT_ASSESSED &&
+      reviewDoc.scoreStatus !== ALLOWED_SCORE_STATUSES.SCREENING_SIGNAL
+    ) {
+      errors.push(
+        `Automated screening scoreStatus must be NOT_ASSESSED or SCREENING_SIGNAL (got '${reviewDoc.scoreStatus}').`
+      );
+    }
+    if (reviewDoc.scoreValue !== undefined && reviewDoc.scoreValue !== null) {
+      errors.push(`Automated screening scoreValue must be null (got ${reviewDoc.scoreValue}).`);
+    }
+    if (reviewDoc.compositeScore !== undefined && reviewDoc.compositeScore !== null) {
+      errors.push(`Automated screening compositeScore must be null (got ${reviewDoc.compositeScore}).`);
+    }
   } else {
     let allIntsInRange = true;
     for (const f of scoreFields) {
@@ -311,6 +339,48 @@ function validateCanonicalReviewBeforeSigning({
         errors.push(
           `credibilityScore (${reviewDoc.credibilityScore}) does not match canonical composite (${expectedComposite}).`
         );
+      }
+      if (reviewDoc.scoreStatus !== undefined && reviewDoc.scoreStatus !== ALLOWED_SCORE_STATUSES.EXPERT_CALIBRATED) {
+        errors.push(`Expert-calibrated review must set scoreStatus='EXPERT_CALIBRATED' (got '${reviewDoc.scoreStatus}').`);
+      }
+      if (reviewDoc.compositeScore !== undefined && reviewDoc.compositeScore !== expectedComposite) {
+        errors.push(
+          `compositeScore (${reviewDoc.compositeScore}) does not match canonical composite (${expectedComposite}).`
+        );
+      }
+    }
+  }
+  if (reviewDoc.codeReproducibilityState !== undefined && reviewDoc.codeReproducibilityState !== "") {
+    const allowedCodeStates = new Set(Object.values(ALLOWED_CODE_REPRO_STATES));
+    if (!allowedCodeStates.has(reviewDoc.codeReproducibilityState)) {
+      errors.push(`Invalid codeReproducibilityState '${reviewDoc.codeReproducibilityState}'.`);
+    } else if (
+      !recomputedReplicationCodeSha256 &&
+      reviewDoc.codeReproducibilityState !== ALLOWED_CODE_REPRO_STATES.CODE_NOT_SUPPLIED
+    ) {
+      errors.push(
+        `codeReproducibilityState cannot be '${reviewDoc.codeReproducibilityState}' when no replication code was supplied.`
+      );
+    }
+  }
+  if (reviewDoc.engineManifestSha256 !== undefined && reviewDoc.engineManifestSha256 !== "") {
+    const manifestSha = String(reviewDoc.engineManifestSha256).trim().toLowerCase();
+    if (!HEX64_REGEX.test(manifestSha)) {
+      errors.push("engineManifestSha256 must be a 64-character hex SHA-256 digest.");
+    } else if (typeof reviewDoc.engineManifestJson === "string" && reviewDoc.engineManifestJson.trim()) {
+      const parsedEngineManifest = parseJsonStrict(
+        reviewDoc.engineManifestJson,
+        "object",
+        "engineManifestJson",
+        errors
+      );
+      if (parsedEngineManifest) {
+        const recomputedEngineManifest = buildServerEngineManifest(parsedEngineManifest);
+        if (recomputedEngineManifest.engineManifestSha256 !== manifestSha) {
+          errors.push(
+            `engineManifestSha256 (${manifestSha}) disagrees with recomputed engine manifest SHA-256 (${recomputedEngineManifest.engineManifestSha256}).`
+          );
+        }
       }
     }
   }

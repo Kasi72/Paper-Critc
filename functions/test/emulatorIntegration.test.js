@@ -385,6 +385,95 @@ References
     });
     assert.equal(streamResult.status, "COMPLETED");
 
+    // Verify end-to-end production wiring of the medical/psychiatry/statistical/RoB/manifest engine on the written review
+    const streamReviewDoc = await db.doc(`users/${userId}/reviews/${streamResult.reviewId}`).get();
+    assert.equal(streamReviewDoc.exists, true);
+    const streamReview = streamReviewDoc.data();
+    assert.equal(streamReview.scoreStatus, "SCREENING_SIGNAL");
+    assert.equal(streamReview.scoreValue, null);
+    assert.equal(streamReview.compositeScore, null);
+    assert.equal(typeof streamReview.engineManifestSha256, "string");
+    assert.equal(streamReview.engineManifestSha256.length, 64);
+    assert.ok(streamReview.engineManifestJson.includes("paper_critic_engine_manifest_v1"));
+    assert.ok(streamReview.medicalAuditDossierJson.includes("BOUNDED_RECONSTRUCTION_PROTOTYPE"));
+    assert.ok(streamReview.seniorClinicianSummary.includes("human psychiatric adjudication is required"));
+    assert.equal(streamReview.codeReproducibilityState, "CODE_NOT_SUPPLIED");
+    const parsedManifest = JSON.parse(streamReview.analysisManifestJson);
+    assert.equal(parsedManifest.engineManifestSha256, streamReview.engineManifestSha256);
+
+    // Verify server-enforced human adjudication workflow (submitServerHumanAdjudication)
+    const { submitServerHumanAdjudication } = fnModule._internals;
+    await db.doc("expert_reviewers/dr_psych_1").set({
+      reviewerUid: "dr_psych_1",
+      fullName: "Dr. E. Vance",
+      specialty: "Board-Certified Psychiatrist",
+      qualificationsVerified: true,
+      conflictOfInterestDeclared: true,
+      hasDisqualifyingConflictOfInterest: false,
+      coiDisclosureStatement: "No competing financial or clinical trial allegiance interests.",
+      active: true,
+    });
+    await db.doc("expert_reviewers/dr_biostat_2").set({
+      reviewerUid: "dr_biostat_2",
+      fullName: "Dr. R. Lin",
+      specialty: "Clinical Biostatistician",
+      qualificationsVerified: true,
+      conflictOfInterestDeclared: true,
+      hasDisqualifyingConflictOfInterest: false,
+      coiDisclosureStatement: "No competing financial or statistical consulting interests.",
+      active: true,
+    });
+    const findingsList = JSON.parse(streamReview.structuredFindingsJson);
+    assert.ok(findingsList.length > 0);
+    const targetFindingId = findingsList[0].id;
+
+    // 1. Self-approval or non-independent reviewers MUST fail
+    await assert.rejects(
+      () =>
+        submitServerHumanAdjudication({
+          store,
+          userId,
+          reviewId: streamResult.reviewId,
+          findingId: targetFindingId,
+          primaryReviewerUid: "dr_psych_1",
+          secondaryReviewerUid: "dr_psych_1",
+          primaryCoiStatement: "No competing interests.",
+          secondaryCoiStatement: "No competing interests.",
+          hasDisqualifyingCoi: false,
+          rationale: "Duplicate reviewer test must fail.",
+          targetState: "HUMAN_CONFIRMED",
+          promoteReviewToExpertCalibrated: false,
+          signerConfig: { privateKeyPem: privateKey, keyId: "emu-key-v1" },
+          nowMs,
+        }),
+      /REVIEWER_INDEPENDENCE_VIOLATION/
+    );
+
+    // 2. Two independent verified expert reviewers with COI declarations succeed and create immutable v2 review
+    const adjResult = await submitServerHumanAdjudication({
+      store,
+      userId,
+      reviewId: streamResult.reviewId,
+      findingId: targetFindingId,
+      primaryReviewerUid: "dr_psych_1",
+      secondaryReviewerUid: "dr_biostat_2",
+      primaryCoiStatement: "No competing financial or clinical trial allegiance interests.",
+      secondaryCoiStatement: "No competing financial or statistical consulting interests.",
+      hasDisqualifyingCoi: false,
+      rationale: "Independently verified primary outcome 2x2 counts, trial registry NCT09998888, and RoB 2 domains.",
+      targetState: "HUMAN_CONFIRMED",
+      promoteReviewToExpertCalibrated: false,
+      signerConfig: { privateKeyPem: privateKey, keyId: "emu-key-v1" },
+      nowMs,
+    });
+    assert.equal(adjResult.promotedEvidenceState, "HUMAN_CONFIRMED");
+    assert.equal(adjResult.revisionVersion, 2);
+    const v2Doc = await db.doc(`users/${userId}/reviews/${adjResult.newReviewVersionId}`).get();
+    assert.equal(v2Doc.exists, true);
+    const v2Findings = JSON.parse(v2Doc.data().structuredFindingsJson);
+    const promotedFinding = v2Findings.find((f) => f.id === targetFindingId);
+    assert.equal(promotedFinding.evidenceState, "HUMAN_CONFIRMED");
+
     // Full retention graph cascade purge on expiry deletes blobs, session, upload, consent, job, nonce, and review
     const purgeResult = await purgeExpiredManuscriptUploads({
       store,

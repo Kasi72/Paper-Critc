@@ -16,6 +16,9 @@ const {
   exportSpkiBase64FromPublicKey,
   verifyAttestation,
 } = require("./src/attestationSigner");
+const {
+  submitServerHumanAdjudication,
+} = require("./src/humanAdjudicationService");
 
 if (!admin.apps.length) {
   admin.initializeApp();
@@ -469,6 +472,58 @@ exports.getAttestationPublicKeys = onRequest(
   }
 );
 
+/**
+ * Server-enforced human adjudication endpoint: verifies registered expert reviewer credentials,
+ * COI declaration, reviewer independence, and double-review quorum before recording an immutable
+ * `human_adjudications` record and minting a new attested review version.
+ */
+exports.submitHumanAdjudication = onRequest(
+  {
+    secrets: ["ATTESTATION_PRIVATE_KEY_PEM"],
+  },
+  async (req, res) => {
+    if (req.method !== "POST") {
+      res.status(405).json({ error: "METHOD_NOT_ALLOWED" });
+      return;
+    }
+    try {
+      const db = getFirestore(admin.app(), DATABASE_ID);
+      const store = createAdminStore(db);
+      const body = req.body && typeof req.body === "object" ? req.body : {};
+      const signerConfig = {
+        privateKeyPem: process.env.ATTESTATION_PRIVATE_KEY_PEM || "",
+        keyId: process.env.ATTESTATION_KEY_ID || "pc-attest-2026-p256-v1",
+        issuer: process.env.ATTESTATION_ISSUER || "paper-critic-backend",
+        ttlMs: Number(process.env.ATTESTATION_TTL_MS || 30 * 24 * 60 * 60 * 1000),
+      };
+      const result = await submitServerHumanAdjudication({
+        store,
+        userId: body.userId,
+        reviewId: body.reviewId,
+        adjudicationId: body.adjudicationId,
+        findingId: body.findingId,
+        primaryReviewerUid: body.primaryReviewerUid,
+        secondaryReviewerUid: body.secondaryReviewerUid,
+        primaryApproved: body.primaryApproved !== false,
+        secondApproved: body.secondApproved !== false,
+        disagreementResolved: body.disagreementResolved !== false,
+        humanRationale: body.humanRationale,
+        requireDoubleReview: body.requireDoubleReview !== false,
+        calibratedScores: body.calibratedScores || null,
+        externalBenchmarkValidated: Boolean(body.externalBenchmarkValidated),
+        manuscriptText: body.manuscriptText || "",
+        signerConfig,
+      });
+      res.status(200).json(result);
+    } catch (err) {
+      res.status(400).json({
+        error: err && err.code ? err.code : "HUMAN_ADJUDICATION_FAILED",
+        message: err && err.message ? err.message : "Human adjudication failed",
+      });
+    }
+  }
+);
+
 // Direct export alias so GitHub Actions CI workflows checking `fn.processAnalysisJob` pass cleanly.
 exports.processAnalysisJob = exports.onAnalysisJobCreated;
 
@@ -480,4 +535,5 @@ exports._internals = {
   buildPublicKeyManifest,
   verifyPublicKeyManifestSignature,
   verifyAttestationAgainstManifest,
+  submitServerHumanAdjudication,
 };

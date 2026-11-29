@@ -1,6 +1,11 @@
 "use strict";
 
 const { sha256Hex } = require("./attestationSigner");
+const {
+  ALLOWED_CODE_REPRO_STATES,
+  ALLOWED_SCORE_STATUSES,
+  buildBoundedMedicalAuditDossierServer,
+} = require("./medicalPsychiatryEngine");
 
 const HEX64_REGEX = /^[0-9a-fA-F]{64}$/;
 const UPLOAD_PATH_REGEX = /^users\/([a-zA-Z0-9_-]{1,128})\/manuscript_uploads\/([a-zA-Z0-9_-]{1,128})$/;
@@ -12,14 +17,21 @@ const ALLOWED_STORAGE_PROFILE_ID = "DEFAULT_PRIVATE_ARTIFACTS";
 
 /**
  * Explicit finding evidence states.
- * Automated server execution can ONLY produce `SOURCE_LOCATED`, `ARITHMETIC_RECONSTRUCTED`,
- * `RULE_SCREENED`, or `UNVERIFIED`.
- * `EXPERT_VERIFIED` is reserved exclusively for human-adjudicated / externally validated outputs.
+ * Automated server execution can ONLY produce `SOURCE_LOCATED`, `DATA_EXTRACTED`,
+ * `ARITHMETIC_RECONSTRUCTED`, `STATISTICALLY_CONSISTENT`, `RULE_SCREENED`, `POTENTIAL_BIAS`,
+ * `CLINICALLY_RELEVANT_CONCERN`, `INDETERMINATE`, or `UNVERIFIED`.
+ * `HUMAN_CONFIRMED` and `EXPERT_VERIFIED` are reserved exclusively for human-adjudicated / externally validated outputs.
  */
 const EVIDENCE_STATES = Object.freeze({
   SOURCE_LOCATED: "SOURCE_LOCATED",
+  DATA_EXTRACTED: "DATA_EXTRACTED",
   ARITHMETIC_RECONSTRUCTED: "ARITHMETIC_RECONSTRUCTED",
+  STATISTICALLY_CONSISTENT: "STATISTICALLY_CONSISTENT",
   RULE_SCREENED: "RULE_SCREENED",
+  POTENTIAL_BIAS: "POTENTIAL_BIAS",
+  CLINICALLY_RELEVANT_CONCERN: "CLINICALLY_RELEVANT_CONCERN",
+  INDETERMINATE: "INDETERMINATE",
+  HUMAN_CONFIRMED: "HUMAN_CONFIRMED",
   EXPERT_VERIFIED: "EXPERT_VERIFIED",
   UNVERIFIED: "UNVERIFIED",
 });
@@ -1239,7 +1251,12 @@ async function runServerRefereeAdjudication({
 
   // 5. Explicit Code Artifact Binding vs. Code Auditing Separation (ZERO credit for unexecuted code)
   const codeTrimmed = String(replicationCodeText || "").trim();
+  const codeReproducibilityState =
+    codeTrimmed.length > 0
+      ? ALLOWED_CODE_REPRO_STATES.CODE_BOUND_NOT_EXECUTED
+      : ALLOWED_CODE_REPRO_STATES.CODE_NOT_SUPPLIED;
   const codeAuditState = {
+    codeReproducibilityState,
     codeBound: codeTrimmed.length > 0,
     codeSha256: codeTrimmed.length > 0 ? recomputedReplicationCodeSha256 : "",
     codeByteSize: Buffer.byteLength(String(replicationCodeText || ""), "utf8"),
@@ -1561,22 +1578,38 @@ async function runServerRefereeAdjudication({
   const mathAuditReport = `Narrow arithmetic consistency screen: discovered=${claimsDiscovered}, reconstructed=${claimsReconstructed}, consistentChecks=${consistentArithmeticChecks}, indeterminate=${indeterminateStatisticalChecks}, discrepancies=${majorStatisticalDiscrepancies}.`;
   const codeAuditReport = codeAuditState.label;
   const editorNote = `Decision=${refereeDecision}, Verdict=${verdict} (${job.reviewMode}), ValidationStatus=${validationStatus}, ScoringStatus=${scoringStatus}. Engine role: manuscript-bound automated screening and audit assistant with cryptographic provenance; human scientific adjudication required (externallyValidated=false).`;
+  const medicalAuditBundle = buildBoundedMedicalAuditDossierServer({
+    manuscriptText,
+    replicationCodeText,
+    consistentArithmeticChecks,
+    majorStatisticalDiscrepancies,
+    indeterminateStatisticalChecks,
+    hasMultiplicityAdjustment,
+  });
+  const scoreStatus = shouldAbstain
+    ? ALLOWED_SCORE_STATUSES.NOT_ASSESSED
+    : ALLOWED_SCORE_STATUSES.SCREENING_SIGNAL;
+
   const formattedDossier = [
     `# Automated Scientific Screening Dossier (Cryptographic Provenance): ${title}`,
     `Authors: ${authors} (confidence=${metadataExtraction.authors.confidence}) | Year: ${publicationYear || "Unconfirmed"} (confidence=${metadataExtraction.publicationYear.confidence})`,
-    `Study Design: ${design} | Readiness: ${readinessCode} | Vision: ${pdfVisionState.state} | Decision: ${refereeDecision} | Verdict: ${verdict}`,
-    `Scoring Status: ${scoringStatus} (Calibrated 1-10 scores and composite credibilityScore withheld pending human adjudication)`,
+    `Study Design: ${design} (${medicalAuditBundle.medicalAuditDossier.routingResult.effectiveClassification}) | Readiness: ${readinessCode} | Vision: ${pdfVisionState.state} | Decision: ${refereeDecision} | Verdict: ${verdict}`,
+    `Scoring Status: ${scoringStatus} / scoreStatus=${scoreStatus} (Calibrated 1-10 scores and composite credibilityScore withheld pending human adjudication)`,
+    `Engine Manifest SHA-256: ${medicalAuditBundle.engineManifestSha256}`,
     `Manuscript SHA-256: ${recomputedManuscriptSha256}`,
     `Notice: Manuscript-bound automated screening output only. No finding is EXPERT_VERIFIED; human scientific adjudication is required.`,
     "",
     "## Executive Summary",
     abstractSummary,
     "",
+    "## Senior-Clinician Medical & Psychiatry Synthesis",
+    medicalAuditBundle.seniorClinicianSummary,
+    "",
     "## Narrow Arithmetic & Quantitative Consistency Screening",
     mathAuditReport,
     "",
     "## Code Artifact Binding & Audit Status",
-    codeAuditReport,
+    `${codeAuditReport} [${codeReproducibilityState}]`,
     "",
     "## Source-Anchored Findings",
     ...findings.map((f) => `- [${f.severity}/${f.evidenceState}${f.outcome ? `/${f.outcome}` : ""}] ${f.id} ${f.title}: ${f.allegation}`),
@@ -1599,6 +1632,16 @@ async function runServerRefereeAdjudication({
     credibilityScore,
     scores,
     scoringStatus,
+    scoreStatus,
+    scoreValue: null,
+    compositeScore: null,
+    codeReproducibilityState,
+    engineManifest: medicalAuditBundle.engineManifest,
+    engineManifestJson: medicalAuditBundle.engineManifestJson,
+    engineManifestSha256: medicalAuditBundle.engineManifestSha256,
+    medicalAuditDossier: medicalAuditBundle.medicalAuditDossier,
+    medicalAuditDossierJson: medicalAuditBundle.medicalAuditDossierJson,
+    seniorClinicianSummary: medicalAuditBundle.seniorClinicianSummary,
     screeningSignals,
     methodologyJustification: `Automated screening signal: ${screeningSignals.axes.methodology}. Calibrated 1-10 score withheld (SCREENING_SIGNALS_ONLY).`,
     significanceJustification: `Automated screening signal: ${screeningSignals.axes.significance}. Calibrated 1-10 score withheld (SCREENING_SIGNALS_ONLY).`,

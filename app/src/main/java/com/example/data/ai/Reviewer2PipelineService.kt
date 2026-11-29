@@ -10,6 +10,7 @@ import com.example.data.ai.epistemic.ReportingStatus
 import com.example.data.ai.referee.AppraisalDomain
 import com.example.data.ai.referee.AttestationKeyRegistry
 import com.example.data.ai.referee.AutonomousRefereeOrchestrator
+import com.example.data.ai.referee.BoundedMedicalAuditorOrchestrator
 import com.example.data.ai.referee.ChannelInspectionEvidence
 import com.example.data.ai.referee.ChannelInspectionOutcome
 import com.example.data.ai.referee.DiscrepancyCrossCheckChecklist
@@ -45,6 +46,7 @@ import com.example.data.model.PipelineOptions
 import com.example.data.model.ReviewFinding
 import com.example.data.model.ReviewFindingCodec
 import com.example.data.model.ReviewMode
+import com.example.data.model.ScoreStatus
 import com.example.util.ConfidenceSummary
 import com.example.util.CoverageLevel
 import com.example.util.CoverageMetric
@@ -886,6 +888,13 @@ class Reviewer2PipelineService {
         text = manuscriptText,
         parentArchetype = forensicReport.studyDesign
       )
+      val boundedMedicalAudit = withContext(Dispatchers.Default) {
+        BoundedMedicalAuditorOrchestrator.runFullBoundedAudit(
+          manuscriptText = manuscriptText,
+          documentSha256 = TamperEvidentAuditLog.sha256Hex(manuscriptText),
+          replicationCodeText = replicationCodeText
+        )
+      }
 
       // P1-10 Single Canonical Pre-Inference Document-Readiness & Consent Gate:
       // Short-circuit BEFORE running expensive LLM passes when consent fails or essential text/pages are inaccessible.
@@ -1007,7 +1016,15 @@ class Reviewer2PipelineService {
           auditLogJson = earlyOut.auditLogJson,
           auditCommitment = earlyOut.auditCommitment,
           refereeCoverageJson = earlyOut.coverageMetrics.toJson(),
-          serverAttestationJson = ""
+          serverAttestationJson = "",
+          scoreStatus = ScoreStatus.NOT_ASSESSED.name,
+          scoreValue = null,
+          compositeScore = null,
+          engineManifestJson = boundedMedicalAudit.engineManifest.toJson().toString(),
+          engineManifestSha256 = boundedMedicalAudit.engineManifestSha256,
+          medicalAuditDossierJson = boundedMedicalAudit.toJson().toString(),
+          seniorClinicianSummary = boundedMedicalAudit.seniorClinicianSummary,
+          codeReproducibilityState = boundedMedicalAudit.codeReproducibilityState.name
         )
       }
 
@@ -1428,9 +1445,11 @@ class Reviewer2PipelineService {
       imagesSentCount = pass2Result.imagesSentCount,
       recomputedVisionManifest = liveBitmapVisionManifest
     )
-    val (detPartition, llmPartition) = adjudicated.adjudicatedFindings.partition {
+    val (rawDetPartition, llmPartition) = adjudicated.adjudicatedFindings.partition {
       it.id.startsWith("Q-") || it.id.startsWith("STAT-") || it.id.startsWith("FORENSIC-") || it.id.startsWith("DET-")
     }
+    val existingIds = (rawDetPartition + llmPartition).map { it.id }.toSet()
+    val detPartition = rawDetPartition + boundedMedicalAudit.allFindings.filter { it.id !in existingIds }
     val prelimResolvedTitle = com.example.util.DossierFormattingEngine.normalizeTitle(
       pass1Json.optString("extractedTitle", "").trim().ifBlank { title }
     )
@@ -1855,7 +1874,19 @@ class Reviewer2PipelineService {
       auditLogJson = refereeOutput.auditLogJson,
       auditCommitment = refereeOutput.auditCommitment,
       refereeCoverageJson = refereeOutput.coverageMetrics.toJson(),
-      serverAttestationJson = ""
+      serverAttestationJson = "",
+      scoreStatus = if (verdict == "INSUFFICIENT_EVIDENCE_FOR_ASSESSMENT" || credibilityScore == 0L) {
+        ScoreStatus.NOT_ASSESSED.name
+      } else {
+        ScoreStatus.SCREENING_SIGNAL.name
+      },
+      scoreValue = null,
+      compositeScore = null,
+      engineManifestJson = boundedMedicalAudit.engineManifest.toJson().toString(),
+      engineManifestSha256 = boundedMedicalAudit.engineManifestSha256,
+      medicalAuditDossierJson = boundedMedicalAudit.toJson().toString(),
+      seniorClinicianSummary = boundedMedicalAudit.seniorClinicianSummary,
+      codeReproducibilityState = boundedMedicalAudit.codeReproducibilityState.name
     )
     } finally {
       remotePayloadCleanupHook?.cleanupAll("pipeline_finished")

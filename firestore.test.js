@@ -1021,6 +1021,68 @@ test("Referee provenance, manifest, abstention, auditCommitment immutability, an
   await assertFails(noncesCol.doc("nonce_secure_random_123456").get());
   await assertFails(noncesCol.get());
 
+  // Explicit score semantics & bounded medical auditor fields on client review writes:
+  // Clients MAY write scoreStatus in ['NOT_ASSESSED', 'SCREENING_SIGNAL'] with scoreValue: null and compositeScore: null,
+  // plus engineManifestSha256 and 7-state codeReproducibilityState.
+  const boundedMedicalRef = aliceDb.collection("users").doc(ALICE_UID).collection("reviews").doc("rev_bounded_med_01");
+  await assertSucceeds(
+    boundedMedicalRef.set(
+      buildFullV5ReviewPayload(ALICE_UID, created, {
+        scoreStatus: "SCREENING_SIGNAL",
+        scoreValue: null,
+        compositeScore: null,
+        engineManifestJson: "{\"schema\":\"paper_critic_engine_manifest_v1\"}",
+        engineManifestSha256: "e".repeat(64),
+        medicalAuditDossierJson: "{\"engineManifestSha256\":\"" + "e".repeat(64) + "\"}",
+        seniorClinicianSummary: "Source-anchored screening summary requiring human adjudication.",
+        codeReproducibilityState: "CODE_STATIC_CHECKED",
+      })
+    )
+  );
+  // Clients MUST NOT claim scoreStatus == "EXPERT_CALIBRATED" or non-null scoreValue / compositeScore
+  await assertFails(
+    aliceDb.collection("users").doc(ALICE_UID).collection("reviews").doc("rev_forged_calibrated").set(
+      buildFullV5ReviewPayload(ALICE_UID, created, {
+        scoreStatus: "EXPERT_CALIBRATED",
+        scoreValue: null,
+        compositeScore: null,
+      })
+    )
+  );
+  await assertFails(
+    aliceDb.collection("users").doc(ALICE_UID).collection("reviews").doc("rev_forged_score_val").set(
+      buildFullV5ReviewPayload(ALICE_UID, created, {
+        scoreStatus: "SCREENING_SIGNAL",
+        scoreValue: 85,
+        compositeScore: null,
+      })
+    )
+  );
+  await assertFails(
+    aliceDb.collection("users").doc(ALICE_UID).collection("reviews").doc("rev_bad_code_state").set(
+      buildFullV5ReviewPayload(ALICE_UID, created, {
+        codeReproducibilityState: "CODE_MAGICALLY_VERIFIED",
+      })
+    )
+  );
+
+  // Server-only human_adjudications/{adjudicationId} and expert_reviewers/{reviewerUid} MUST deny all client writes
+  const adjCol = boundedMedicalRef.collection("human_adjudications");
+  await assertFails(
+    adjCol.doc("adj_client_forged").set({
+      adjudicationId: "adj_client_forged",
+      reviewId: "rev_bounded_med_01",
+      promotedEvidenceState: "HUMAN_CONFIRMED",
+    })
+  );
+  await assertFails(
+    aliceDb.collection("expert_reviewers").doc(ALICE_UID).set({
+      reviewerUid: ALICE_UID,
+      qualificationsVerified: true,
+    })
+  );
+
+  await assertSucceeds(boundedMedicalRef.delete());
   await assertSucceeds(sessionsCol.doc("sess_upload_obj_001_g1").delete());
   await assertSucceeds(blobsCol.doc("sess_upload_obj_001_g1_chunk_0").delete());
   await assertSucceeds(consentsCol.doc("consent_clinical_ok").delete());

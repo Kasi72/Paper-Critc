@@ -84,10 +84,16 @@ enum class FindingEvidenceState(
   val allowedForAutomatedScreening: Boolean
 ) {
   SOURCE_LOCATED("SOURCE LOCATED", true),
+  DATA_EXTRACTED("DATA EXTRACTED", true),
   ARITHMETIC_RECONSTRUCTED("ARITHMETIC RECONSTRUCTED", true),
+  STATISTICALLY_CONSISTENT("STATISTICALLY CONSISTENT", true),
   RULE_SCREENED("RULE SCREENED", true),
-  EXPERT_VERIFIED("EXPERT VERIFIED", false),
-  UNVERIFIED("UNVERIFIED", true);
+  POTENTIAL_BIAS("POTENTIAL BIAS", true),
+  CLINICALLY_RELEVANT_CONCERN("CLINICALLY RELEVANT CONCERN", true),
+  INDETERMINATE("INDETERMINATE", true),
+  UNVERIFIED("UNVERIFIED", true),
+  HUMAN_CONFIRMED("HUMAN CONFIRMED", false),
+  EXPERT_VERIFIED("EXPERT VERIFIED", false);
 
   companion object {
     fun fromNameOrDefault(raw: String?): FindingEvidenceState =
@@ -98,9 +104,8 @@ enum class FindingEvidenceState(
 
 /**
  * Structured, evidence-anchored critical appraisal finding (e.g., M-01, Q-01, R-01).
- * Automated screening may only emit [FindingEvidenceState.SOURCE_LOCATED],
- * [FindingEvidenceState.ARITHMETIC_RECONSTRUCTED], [FindingEvidenceState.RULE_SCREENED], or
- * [FindingEvidenceState.UNVERIFIED] — never [FindingEvidenceState.EXPERT_VERIFIED].
+ * Automated screening may only emit automated evidence states ([FindingEvidenceState.allowedForAutomatedScreening] == true)
+ * and never [FindingEvidenceState.HUMAN_CONFIRMED] or [FindingEvidenceState.EXPERT_VERIFIED].
  */
 data class ReviewFinding(
   val id: String,
@@ -118,7 +123,12 @@ data class ReviewFinding(
   val overturnEvidence: String = "", // Minimum concrete evidence that would overturn this critique
   val provenanceSummary: String = "", // Page, deterministic/model source, parserVersion, ruleVersion, promptCoverage
   val propositionId: String = "", // Canonical ScientificProposition identifier when extracted
-  val evidenceState: String = "" // SOURCE_LOCATED, ARITHMETIC_RECONSTRUCTED, RULE_SCREENED, EXPERT_VERIFIED, UNVERIFIED
+  val evidenceState: String = "", // SOURCE_LOCATED, DATA_EXTRACTED, ARITHMETIC_RECONSTRUCTED, STATISTICALLY_CONSISTENT, RULE_SCREENED, POTENTIAL_BIAS, CLINICALLY_RELEVANT_CONCERN, INDETERMINATE, UNVERIFIED, HUMAN_CONFIRMED, EXPERT_VERIFIED
+  val category: String = "",
+  val calculationTraceJson: String = "",
+  val assumptions: List<String> = emptyList(),
+  val uncertainty: String = "",
+  val recommendedHumanAction: String = ""
 )
 
 object ReviewFindingCodec {
@@ -143,6 +153,15 @@ object ReviewFindingCodec {
       if (f.provenanceSummary.isNotBlank()) obj.put("provenanceSummary", f.provenanceSummary)
       if (f.propositionId.isNotBlank()) obj.put("propositionId", f.propositionId)
       if (f.evidenceState.isNotBlank()) obj.put("evidenceState", f.evidenceState)
+      if (f.category.isNotBlank()) obj.put("category", f.category)
+      if (f.calculationTraceJson.isNotBlank()) obj.put("calculationTraceJson", f.calculationTraceJson)
+      if (f.assumptions.isNotEmpty()) {
+        val assumpArr = JSONArray()
+        f.assumptions.forEach { assumpArr.put(it) }
+        obj.put("assumptions", assumpArr)
+      }
+      if (f.uncertainty.isNotBlank()) obj.put("uncertainty", f.uncertainty)
+      if (f.recommendedHumanAction.isNotBlank()) obj.put("recommendedHumanAction", f.recommendedHumanAction)
       arr.put(obj)
     }
     return arr.toString()
@@ -156,6 +175,15 @@ object ReviewFindingCodec {
         for (i in 0 until arr.length()) {
           val obj = arr.optJSONObject(i)
             ?: throw IllegalArgumentException("Structured findings JSON element at index $i is not a JSON object.")
+          val assumptionsArr = obj.optJSONArray("assumptions")
+          val decodedAssumptions = if (assumptionsArr != null) {
+            buildList {
+              for (a in 0 until assumptionsArr.length()) {
+                val item = assumptionsArr.optString(a, "").trim()
+                if (item.isNotBlank()) add(item)
+              }
+            }
+          } else emptyList()
           add(
             ReviewFinding(
               id = obj.optString("id", "F-${i + 1}"),
@@ -173,7 +201,12 @@ object ReviewFindingCodec {
               overturnEvidence = obj.optString("overturnEvidence", ""),
               provenanceSummary = obj.optString("provenanceSummary", ""),
               propositionId = obj.optString("propositionId", ""),
-              evidenceState = obj.optString("evidenceState", "")
+              evidenceState = obj.optString("evidenceState", ""),
+              category = obj.optString("category", ""),
+              calculationTraceJson = obj.optString("calculationTraceJson", ""),
+              assumptions = decodedAssumptions,
+              uncertainty = obj.optString("uncertainty", ""),
+              recommendedHumanAction = obj.optString("recommendedHumanAction", "")
             )
           )
         }
@@ -515,13 +548,31 @@ enum class LedgerLoadState(val displayLabel: String) {
 }
 
 /**
+ * Explicit score calibration status (Gemini Implementation Review P1 Fix):
+ * - [NOT_ASSESSED]: Manuscript blocked by readiness/abstention gate prior to scoring (`scoreValue = null`, `compositeScore = null`, legacy integer scores `0`).
+ * - [SCREENING_SIGNAL]: Automated screening signals only; numeric 1..10 scores and composite score are withheld (`scoreValue = null`, `compositeScore = null`, legacy integer scores `0`).
+ * - [EXPERT_CALIBRATED]: Human-adjudicated and externally benchmark-calibrated review (`scoreValue in 1..10`, `compositeScore in 1..100`).
+ */
+enum class ScoreStatus {
+  NOT_ASSESSED,
+  SCREENING_SIGNAL,
+  EXPERT_CALIBRATED;
+
+  companion object {
+    fun fromRawOrNull(raw: String?): ScoreStatus? {
+      val normalized = raw?.trim()?.uppercase() ?: return null
+      if (normalized == "SCREENING_SIGNALS_ONLY") return SCREENING_SIGNAL
+      return entries.firstOrNull { it.name == normalized }
+    }
+  }
+}
+
+/**
  * Structured evaluation rubric for critical journal paper review.
- * Captures quantitative ratings (1–10) and qualitative referee justifications
+ * Captures quantitative ratings (1–10 when [scoreStatus] == `EXPERT_CALIBRATED`, or null/0 when
+ * [scoreStatus] is `NOT_ASSESSED` or `SCREENING_SIGNAL`) and qualitative referee justifications
  * across core peer-review dimensions: Methodology, Significance, Clarity,
  * Originality, Mathematical Rigor, and Reproducibility.
- *
- * The composite [overallCredibilityScore] is computed strictly from the 6 weighted dimensions
- * via [computeWeightedScore] so the headline score and rubric NEVER disagree.
  */
 data class PaperReviewRubric(
   val methodology: Int = 7,
@@ -540,10 +591,33 @@ data class PaperReviewRubric(
   val extractionConfidence: Int = 4, // 1–5 document extraction & source verification confidence
   val overallCredibilityScore: Int = computeWeightedScore(7, 7, 8, 7, 7, 6),
   val recommendedVerdict: String = "SOUND_WITH_CAVEATS",
-  val isAssessed: Boolean = true
+  val isAssessed: Boolean = true,
+  val scoreStatus: String = if (isAssessed) ScoreStatus.EXPERT_CALIBRATED.name else ScoreStatus.NOT_ASSESSED.name,
+  val scoreValue: Int? = if (isAssessed && overallCredibilityScore in 1..100) overallCredibilityScore else null,
+  val compositeScore: Int? = if (isAssessed && overallCredibilityScore in 1..100) overallCredibilityScore else null,
+  val scoreValues: Map<String, Int?> = if (isAssessed) {
+    mapOf(
+      "methodology" to methodology.takeIf { it in 1..10 },
+      "significance" to significance.takeIf { it in 1..10 },
+      "clarity" to clarity.takeIf { it in 1..10 },
+      "originality" to originality.takeIf { it in 1..10 },
+      "mathematicalRigor" to mathematicalRigor.takeIf { it in 1..10 },
+      "reproducibility" to reproducibility.takeIf { it in 1..10 }
+    )
+  } else {
+    mapOf(
+      "methodology" to null,
+      "significance" to null,
+      "clarity" to null,
+      "originality" to null,
+      "mathematicalRigor" to null,
+      "reproducibility" to null
+    )
+  }
 ) {
   fun criteriaList(): List<RubricCriterionEvaluation> {
-    fun scoreVal(raw: Int) = if (isAssessed) raw.coerceIn(1, 10) else 0
+    fun scoreVal(raw: Int) = if (isAssessed && scoreStatus == ScoreStatus.EXPERT_CALIBRATED.name) raw.coerceIn(1, 10) else 0
+    fun nullableVal(raw: Int): Int? = if (isAssessed && scoreStatus == ScoreStatus.EXPERT_CALIBRATED.name) raw.coerceIn(1, 10) else null
     return listOf(
       RubricCriterionEvaluation(
         criterion = "Methodology",
@@ -551,7 +625,9 @@ data class PaperReviewRubric(
         score = scoreVal(methodology),
         maxScore = 10,
         weightPercent = 25,
-        justification = methodologyJustification
+        justification = methodologyJustification,
+        scoreStatus = scoreStatus,
+        scoreValue = nullableVal(methodology)
       ),
       RubricCriterionEvaluation(
         criterion = "Significance",
@@ -559,7 +635,9 @@ data class PaperReviewRubric(
         score = scoreVal(significance),
         maxScore = 10,
         weightPercent = 20,
-        justification = significanceJustification
+        justification = significanceJustification,
+        scoreStatus = scoreStatus,
+        scoreValue = nullableVal(significance)
       ),
       RubricCriterionEvaluation(
         criterion = "Clarity",
@@ -567,7 +645,9 @@ data class PaperReviewRubric(
         score = scoreVal(clarity),
         maxScore = 10,
         weightPercent = 15,
-        justification = clarityJustification
+        justification = clarityJustification,
+        scoreStatus = scoreStatus,
+        scoreValue = nullableVal(clarity)
       ),
       RubricCriterionEvaluation(
         criterion = "Originality",
@@ -575,7 +655,9 @@ data class PaperReviewRubric(
         score = scoreVal(originality),
         maxScore = 10,
         weightPercent = 15,
-        justification = originalityJustification
+        justification = originalityJustification,
+        scoreStatus = scoreStatus,
+        scoreValue = nullableVal(originality)
       ),
       RubricCriterionEvaluation(
         criterion = "Mathematical Rigor",
@@ -583,7 +665,9 @@ data class PaperReviewRubric(
         score = scoreVal(mathematicalRigor),
         maxScore = 10,
         weightPercent = 15,
-        justification = mathematicalRigorJustification
+        justification = mathematicalRigorJustification,
+        scoreStatus = scoreStatus,
+        scoreValue = nullableVal(mathematicalRigor)
       ),
       RubricCriterionEvaluation(
         criterion = "Reproducibility",
@@ -591,7 +675,9 @@ data class PaperReviewRubric(
         score = scoreVal(reproducibility),
         maxScore = 10,
         weightPercent = 10,
-        justification = reproducibilityJustification
+        justification = reproducibilityJustification,
+        scoreStatus = scoreStatus,
+        scoreValue = nullableVal(reproducibility)
       )
     )
   }
@@ -619,35 +705,69 @@ data class PaperReviewRubric(
       return weighted.roundToInt().coerceIn(0, 100)
     }
 
-    fun fromPaperReview(review: PaperReview): PaperReviewRubric {
-      val isExplicitlyUnassessed = review.verdict.equals("INSUFFICIENT_EVIDENCE_FOR_ASSESSMENT", ignoreCase = true) &&
-        review.credibilityScore == 0L &&
-        review.methodologyScore == 0 &&
+    fun resolveScoreStatus(review: PaperReview): ScoreStatus {
+      val explicit = ScoreStatus.fromRawOrNull(review.scoreStatus)
+      val allAxesZero = review.methodologyScore == 0 &&
         review.significanceScore == 0 &&
         review.clarityScore == 0 &&
         review.originalityScore == 0 &&
         review.mathRigorScore == 0 &&
         review.reproducibilityScore == 0
 
-      if (isExplicitlyUnassessed) {
+      if ((review.verdict.equals("INSUFFICIENT_EVIDENCE_FOR_ASSESSMENT", ignoreCase = true) ||
+          review.verdict.equals("UNASSESSED", ignoreCase = true)) &&
+        review.credibilityScore == 0L &&
+        allAxesZero
+      ) {
+        return ScoreStatus.NOT_ASSESSED
+      }
+      if (explicit != null) {
+        return explicit
+      }
+      if (allAxesZero && review.credibilityScore == 0L) {
+        return ScoreStatus.SCREENING_SIGNAL
+      }
+      return ScoreStatus.EXPERT_CALIBRATED
+    }
+
+    fun fromPaperReview(review: PaperReview): PaperReviewRubric {
+      val resolvedStatus = resolveScoreStatus(review)
+
+      if (resolvedStatus == ScoreStatus.NOT_ASSESSED || resolvedStatus == ScoreStatus.SCREENING_SIGNAL) {
+        val fallbackNote = if (resolvedStatus == ScoreStatus.NOT_ASSESSED) {
+          "Not assessed (blocked prior to quantitative evaluation)."
+        } else {
+          "Automated screening signal only; calibrated 1-10 numeric score withheld pending human expert adjudication."
+        }
         return PaperReviewRubric(
           methodology = 0,
-          methodologyJustification = review.methodologyJustification.ifBlank { "Not assessed (blocked prior to model inference)." },
+          methodologyJustification = review.methodologyJustification.ifBlank { fallbackNote },
           clarity = 0,
-          clarityJustification = review.clarityJustification.ifBlank { "Not assessed (blocked prior to model inference)." },
+          clarityJustification = review.clarityJustification.ifBlank { fallbackNote },
           significance = 0,
-          significanceJustification = review.significanceJustification.ifBlank { "Not assessed (blocked prior to model inference)." },
+          significanceJustification = review.significanceJustification.ifBlank { fallbackNote },
           originality = 0,
-          originalityJustification = review.originalityJustification.ifBlank { "Not assessed (blocked prior to model inference)." },
+          originalityJustification = review.originalityJustification.ifBlank { fallbackNote },
           mathematicalRigor = 0,
-          mathematicalRigorJustification = review.mathRigorJustification.ifBlank { "Not assessed (blocked prior to model inference)." },
+          mathematicalRigorJustification = review.mathRigorJustification.ifBlank { fallbackNote },
           reproducibility = 0,
-          reproducibilityJustification = review.reproducibilityJustification.ifBlank { "Not assessed (blocked prior to model inference)." },
+          reproducibilityJustification = review.reproducibilityJustification.ifBlank { fallbackNote },
           refereeConfidence = review.refereeConfidence.coerceIn(1, 5),
           extractionConfidence = review.extractionConfidence.coerceIn(1, 5),
           overallCredibilityScore = 0,
           recommendedVerdict = review.verdict,
-          isAssessed = false
+          isAssessed = false,
+          scoreStatus = resolvedStatus.name,
+          scoreValue = null,
+          compositeScore = null,
+          scoreValues = mapOf(
+            "methodology" to null,
+            "significance" to null,
+            "clarity" to null,
+            "originality" to null,
+            "mathematicalRigor" to null,
+            "reproducibility" to null
+          )
         )
       }
 
@@ -695,11 +815,24 @@ data class PaperReviewRubric(
           refereeConfidence = review.refereeConfidence.coerceIn(1, 5),
           extractionConfidence = review.extractionConfidence.coerceIn(1, 5),
           overallCredibilityScore = exactComposite,
-          recommendedVerdict = review.verdict
+          recommendedVerdict = review.verdict,
+          isAssessed = true,
+          scoreStatus = ScoreStatus.EXPERT_CALIBRATED.name,
+          scoreValue = review.scoreValue ?: review.compositeScore ?: exactComposite,
+          compositeScore = review.compositeScore ?: exactComposite,
+          scoreValues = mapOf(
+            "methodology" to review.methodologyScore,
+            "significance" to review.significanceScore,
+            "clarity" to review.clarityScore,
+            "originality" to review.originalityScore,
+            "mathematicalRigor" to review.mathRigorScore,
+            "reproducibility" to review.reproducibilityScore
+          )
         )
       }
 
-      // Backward-compatible path for legacy cached/Firestore dossiers created prior to structured rubric fields
+      // Backward-compatible path ONLY for legacy cached/Firestore dossiers created prior to structured rubric fields
+      // that had a non-zero credibilityScore (> 0).
       val base = (review.credibilityScore / 10L).toInt().coerceIn(3, 10)
       val note = review.editorNote
 
@@ -713,12 +846,12 @@ data class PaperReviewRubric(
         return match?.groupValues?.getOrNull(1)?.trim()?.takeIf { it.isNotBlank() } ?: fallback
       }
 
-      val methodologyScore = extractScore("Methodology", base)
-      val clarityScore = extractScore("Clarity", (base + 1).coerceAtMost(10))
-      val significanceScore = extractScore("Significance", base)
-      val originalityScore = extractScore("Novelty", (base + 1).coerceAtMost(10))
-      val mathScore = extractScore("Math", base)
-      val reproScore = extractScore("Reproducibility", (base - 1).coerceAtLeast(3))
+      val methodologyScore = if (review.methodologyScore in 1..10) review.methodologyScore else extractScore("Methodology", base)
+      val clarityScore = if (review.clarityScore in 1..10) review.clarityScore else extractScore("Clarity", (base + 1).coerceAtMost(10))
+      val significanceScore = if (review.significanceScore in 1..10) review.significanceScore else extractScore("Significance", base)
+      val originalityScore = if (review.originalityScore in 1..10) review.originalityScore else extractScore("Novelty", (base + 1).coerceAtMost(10))
+      val mathScore = if (review.mathRigorScore in 1..10) review.mathRigorScore else extractScore("Math", base)
+      val reproScore = if (review.reproducibilityScore in 1..10) review.reproducibilityScore else extractScore("Reproducibility", (base - 1).coerceAtLeast(3))
       val confidenceMatch = Regex("""\[CONFIDENCE:(\d)/5\]""", RegexOption.IGNORE_CASE).find(note)
       val confidence = confidenceMatch?.groupValues?.getOrNull(1)?.toIntOrNull()?.coerceIn(1, 5) ?: 4
       val exactComposite = computeWeightedScore(
@@ -739,42 +872,42 @@ data class PaperReviewRubric(
       }
 
       return PaperReviewRubric(
-        methodology = if (review.methodologyScore in 1..10) review.methodologyScore else methodologyScore,
+        methodology = methodologyScore,
         methodologyJustification = review.methodologyJustification.ifBlank {
           extractJustification(
             "Methodology",
             cleanSnippet(review.keyMethodology, "Evaluated via methodological design & verification cascade.")
           )
         },
-        clarity = if (review.clarityScore in 1..10) review.clarityScore else clarityScore,
+        clarity = clarityScore,
         clarityJustification = review.clarityJustification.ifBlank {
           extractJustification(
             "Clarity",
             cleanSnippet(review.copyeditSuggestions, "Evaluated via reporting clarity and academic copyediting pass.")
           )
         },
-        significance = if (review.significanceScore in 1..10) review.significanceScore else significanceScore,
+        significance = significanceScore,
         significanceJustification = review.significanceJustification.ifBlank {
           extractJustification(
             "Significance",
             cleanSnippet(review.coreContributions, "Evaluated via claimed contributions and applicability synthesis.")
           )
         },
-        originality = if (review.originalityScore in 1..10) review.originalityScore else originalityScore,
+        originality = originalityScore,
         originalityJustification = review.originalityJustification.ifBlank {
           extractJustification(
             "Originality",
             cleanSnippet(review.researchQuestion, "Evaluated via research question originality and novelty delta.")
           )
         },
-        mathematicalRigor = if (review.mathRigorScore in 1..10) review.mathRigorScore else mathScore,
+        mathematicalRigor = mathScore,
         mathematicalRigorJustification = review.mathRigorJustification.ifBlank {
           extractJustification(
             "Math",
             cleanSnippet(review.mathAuditReport, "Evaluated via statistical and numerical consistency audit.")
           )
         },
-        reproducibility = if (review.reproducibilityScore in 1..10) review.reproducibilityScore else reproScore,
+        reproducibility = reproScore,
         reproducibilityJustification = review.reproducibilityJustification.ifBlank {
           extractJustification(
             "Reproducibility",
@@ -784,7 +917,19 @@ data class PaperReviewRubric(
         refereeConfidence = confidence,
         extractionConfidence = review.extractionConfidence.coerceIn(1, 5),
         overallCredibilityScore = exactComposite,
-        recommendedVerdict = review.verdict
+        recommendedVerdict = review.verdict,
+        isAssessed = true,
+        scoreStatus = ScoreStatus.EXPERT_CALIBRATED.name,
+        scoreValue = exactComposite,
+        compositeScore = exactComposite,
+        scoreValues = mapOf(
+          "methodology" to methodologyScore,
+          "significance" to significanceScore,
+          "clarity" to clarityScore,
+          "originality" to originalityScore,
+          "mathematicalRigor" to mathScore,
+          "reproducibility" to reproScore
+        )
       )
     }
   }
@@ -796,7 +941,9 @@ data class RubricCriterionEvaluation(
   val score: Int,
   val maxScore: Int = 10,
   val weightPercent: Int,
-  val justification: String
+  val justification: String,
+  val scoreStatus: String = if (score in 1..10) ScoreStatus.EXPERT_CALIBRATED.name else ScoreStatus.SCREENING_SIGNAL.name,
+  val scoreValue: Int? = score.takeIf { it in 1..10 }
 )
 
 @IgnoreExtraProperties
@@ -823,6 +970,10 @@ data class PaperReview(
   val originalityJustification: String = "",
   val mathRigorJustification: String = "",
   val reproducibilityJustification: String = "",
+  // Explicit score semantics (NOT_ASSESSED | SCREENING_SIGNAL | EXPERT_CALIBRATED) with nullable scoreValue & compositeScore
+  val scoreStatus: String = "",
+  val scoreValue: Int? = null,
+  val compositeScore: Int? = null,
   // Separated confidence & appraisal provenance metadata
   val refereeConfidence: Int = 4,
   val extractionConfidence: Int = 4,
@@ -843,6 +994,11 @@ data class PaperReview(
   val auditCommitment: String = "",
   val refereeCoverageJson: String = "",
   val serverAttestationJson: String = "",
+  val engineManifestJson: String = "",
+  val engineManifestSha256: String = "",
+  val medicalAuditDossierJson: String = "",
+  val seniorClinicianSummary: String = "",
+  val codeReproducibilityState: String = "CODE_NOT_SUPPLIED",
   // Narrative dossier sections
   val abstractSummary: String = "",
   val researchQuestion: String = "",
@@ -864,6 +1020,9 @@ data class PaperReview(
 ) {
   @Exclude
   fun toRubric(): PaperReviewRubric = PaperReviewRubric.fromPaperReview(this)
+
+  @Exclude
+  fun resolvedScoreStatus(): ScoreStatus = PaperReviewRubric.resolveScoreStatus(this)
 
   @Exclude
   fun isUnassessed(): Boolean = !toRubric().isAssessed

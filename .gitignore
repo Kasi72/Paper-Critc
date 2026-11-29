@@ -18,5 +18,8 @@ local.properties
 debug.keystore
 *-debug.log
 node_modules/
+app/build/
+.build-outputs/
+.aistudio/
 
 

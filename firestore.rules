@@ -16,26 +16,18 @@ service cloud.firestore {
 
     function isValidV5RubricAndMode(d) {
       return (d.reviewMode + ':' + d.refereeDecision + ':' + d.verdict).matches(
-               '^((POST_PUBLICATION_APPRAISAL|JOURNAL_REFEREE|CLINICAL_EVIDENCE_APPRAISAL):(INSUFFICIENT_EVIDENCE|OUT_OF_SCOPE):INSUFFICIENT_EVIDENCE_FOR_ASSESSMENT' +
-               '|(POST_PUBLICATION_APPRAISAL|JOURNAL_REFEREE|CLINICAL_EVIDENCE_APPRAISAL):PROVISIONAL_APPRAISAL:PROVISIONAL_APPRAISAL(_DESIGN_UNCERTAIN)?' +
-               '|POST_PUBLICATION_APPRAISAL:VERIFIED_NO_MAJOR_CONCERNS:(HIGH_CREDIBILITY|SOUND_WITH_CAVEATS)' +
-               '|POST_PUBLICATION_APPRAISAL:VERIFIED_WITH_MINOR_CONCERNS:SOUND_WITH_CAVEATS' +
-               '|POST_PUBLICATION_APPRAISAL:MATERIAL_CONCERNS:(SOUND_WITH_CAVEATS|REQUIRES_CORRECTION|MAJOR_CONCERNS|LOW_CREDIBILITY)' +
-               '|POST_PUBLICATION_APPRAISAL:MAJOR_UNRESOLVED_CONCERNS:(REQUIRES_CORRECTION|MAJOR_CONCERNS|LOW_CREDIBILITY)' +
-               '|JOURNAL_REFEREE:VERIFIED_NO_MAJOR_CONCERNS:(ACCEPT|MINOR_REVISION(_WITH_CAVEATS)?)' +
-               '|JOURNAL_REFEREE:VERIFIED_WITH_MINOR_CONCERNS:MINOR_REVISION(_WITH_CAVEATS)?' +
-               '|JOURNAL_REFEREE:MATERIAL_CONCERNS:(MINOR_REVISION_WITH_CAVEATS|MAJOR_REVISION|REJECT(_AND_RESUBMIT)?)' +
-               '|JOURNAL_REFEREE:MAJOR_UNRESOLVED_CONCERNS:(MAJOR_REVISION|REJECT(_AND_RESUBMIT)?)' +
-               '|CLINICAL_EVIDENCE_APPRAISAL:VERIFIED_NO_MAJOR_CONCERNS:(HIGH|MODERATE)_CERTAINTY' +
-               '|CLINICAL_EVIDENCE_APPRAISAL:VERIFIED_WITH_MINOR_CONCERNS:MODERATE_CERTAINTY' +
-               '|CLINICAL_EVIDENCE_APPRAISAL:MATERIAL_CONCERNS:(MODERATE|LOW|VERY_LOW)_CERTAINTY' +
-               '|CLINICAL_EVIDENCE_APPRAISAL:MAJOR_UNRESOLVED_CONCERNS:(LOW|VERY_LOW)_CERTAINTY)$'
+               '^((POST_PUBLICATION_APPRAISAL|JOURNAL_REFEREE|CLINICAL_EVIDENCE_APPRAISAL):(INSUFFICIENT_EVIDENCE|OUT_OF_SCOPE):INSUFFICIENT_EVIDENCE_FOR_ASSESSMENT|(POST_PUBLICATION_APPRAISAL|JOURNAL_REFEREE|CLINICAL_EVIDENCE_APPRAISAL):PROVISIONAL_APPRAISAL:PROVISIONAL_APPRAISAL(_DESIGN_UNCERTAIN)?|POST_PUBLICATION_APPRAISAL:VERIFIED_NO_MAJOR_CONCERNS:(HIGH_CREDIBILITY|SOUND_WITH_CAVEATS)|POST_PUBLICATION_APPRAISAL:VERIFIED_WITH_MINOR_CONCERNS:SOUND_WITH_CAVEATS|POST_PUBLICATION_APPRAISAL:MATERIAL_CONCERNS:(SOUND_WITH_CAVEATS|REQUIRES_CORRECTION|MAJOR_CONCERNS|LOW_CREDIBILITY)|POST_PUBLICATION_APPRAISAL:MAJOR_UNRESOLVED_CONCERNS:(REQUIRES_CORRECTION|MAJOR_CONCERNS|LOW_CREDIBILITY)|JOURNAL_REFEREE:VERIFIED_NO_MAJOR_CONCERNS:(ACCEPT|MINOR_REVISION(_WITH_CAVEATS)?)|JOURNAL_REFEREE:VERIFIED_WITH_MINOR_CONCERNS:MINOR_REVISION(_WITH_CAVEATS)?|JOURNAL_REFEREE:MATERIAL_CONCERNS:(MINOR_REVISION_WITH_CAVEATS|MAJOR_REVISION|REJECT(_AND_RESUBMIT)?)|JOURNAL_REFEREE:MAJOR_UNRESOLVED_CONCERNS:(MAJOR_REVISION|REJECT(_AND_RESUBMIT)?)|CLINICAL_EVIDENCE_APPRAISAL:VERIFIED_NO_MAJOR_CONCERNS:(HIGH|MODERATE)_CERTAINTY|CLINICAL_EVIDENCE_APPRAISAL:VERIFIED_WITH_MINOR_CONCERNS:MODERATE_CERTAINTY|CLINICAL_EVIDENCE_APPRAISAL:MATERIAL_CONCERNS:(MODERATE|LOW|VERY_LOW)_CERTAINTY|CLINICAL_EVIDENCE_APPRAISAL:MAJOR_UNRESOLVED_CONCERNS:(LOW|VERY_LOW)_CERTAINTY)$'
              ) &&
+             d.get('scoreValue', null) == null &&
+             d.get('compositeScore', null) == null &&
              ((d.credibilityScore == 0 &&
                d.methodologyScore == 0 && d.significanceScore == 0 && d.clarityScore == 0 &&
                d.originalityScore == 0 && d.mathRigorScore == 0 && d.reproducibilityScore == 0 &&
-               (d.verdict == 'INSUFFICIENT_EVIDENCE_FOR_ASSESSMENT' || d.validationStatus != 'VERIFIED')) ||
+               (d.verdict == 'INSUFFICIENT_EVIDENCE_FOR_ASSESSMENT' || d.validationStatus != 'VERIFIED') &&
+               d.get('scoreStatus', 'SCREENING_SIGNAL') in ['NOT_ASSESSED', 'SCREENING_SIGNAL'] &&
+               (d.get('scoreStatus', 'SCREENING_SIGNAL') != 'NOT_ASSESSED' || d.verdict == 'INSUFFICIENT_EVIDENCE_FOR_ASSESSMENT')) ||
               (d.verdict != 'INSUFFICIENT_EVIDENCE_FOR_ASSESSMENT' &&
+               d.get('scoreStatus', 'SCREENING_SIGNAL') == 'SCREENING_SIGNAL' &&
                d.methodologyScore is int && d.methodologyScore >= 1 && d.methodologyScore <= 10 &&
                d.significanceScore is int && d.significanceScore >= 1 && d.significanceScore <= 10 &&
                d.clarityScore is int && d.clarityScore >= 1 && d.clarityScore <= 10 &&
@@ -50,7 +42,8 @@ service cloud.firestore {
     // and can NEVER write a non-empty serverAttestationJson. Only the trusted backend Admin SDK
     // worker (which bypasses client security rules) can write attested VERIFIED reviews.
     function isAllowedClientValidationState(d) {
-      return d.validationStatus in ['PARTIALLY_VALIDATED', 'PROVISIONAL', 'UNVERIFIED', 'LEGACY_UNVALIDATED', 'REQUIRES_REANALYSIS'] &&
+      return d.validationStatus is string &&
+             d.validationStatus.matches('^(PARTIALLY_VALIDATED|PROVISIONAL|UNVERIFIED|LEGACY_UNVALIDATED|REQUIRES_REANALYSIS)$') &&
              d.serverAttestationJson is string &&
              d.serverAttestationJson == '';
     }
@@ -64,31 +57,20 @@ service cloud.firestore {
         'originalityScore', 'mathRigorScore', 'reproducibilityScore',
         'methodologyJustification', 'significanceJustification', 'clarityJustification',
         'originalityJustification', 'mathRigorJustification', 'reproducibilityJustification',
+        'scoreStatus', 'scoreValue', 'compositeScore',
         'refereeConfidence', 'extractionConfidence', 'reviewMode',
         'coverageDisclosure', 'validationStatus', 'structuredFindingsJson',
         'schemaVersion', 'findingsChunkCount', 'findingsChecksum',
         'narrativeChunkCount', 'narrativeChecksum', 'serverAttestationJson',
         'refereeDecision', 'analysisManifestJson', 'abstentionSummaryJson',
         'readinessSummaryJson', 'auditLogJson', 'auditCommitment', 'refereeCoverageJson',
+        'engineManifestJson', 'engineManifestSha256', 'medicalAuditDossierJson',
+        'seniorClinicianSummary', 'codeReproducibilityState',
         'abstractSummary', 'researchQuestion', 'keyMethodology', 'coreContributions',
         'redTeamCritique', 'blueTeamVerification', 'mathAuditReport',
         'codeAuditReport', 'editorNote', 'copyeditSuggestions',
         'reviewerQuestions', 'formattedDossier', 'bookmarked',
         'personalNotes', 'createdAt', 'updatedAt'
-      ]) &&
-      d.keys().hasAll([
-        'userId', 'title', 'authors', 'publicationYear', 'venueOrCitation',
-        'isEmpirical', 'credibilityScore', 'verdict',
-        'methodologyScore', 'significanceScore', 'clarityScore',
-        'originalityScore', 'mathRigorScore', 'reproducibilityScore',
-        'refereeConfidence', 'extractionConfidence', 'reviewMode',
-        'coverageDisclosure', 'validationStatus', 'structuredFindingsJson',
-        'schemaVersion', 'findingsChunkCount', 'findingsChecksum',
-        'narrativeChunkCount', 'narrativeChecksum', 'serverAttestationJson',
-        'refereeDecision', 'analysisManifestJson', 'abstentionSummaryJson',
-        'readinessSummaryJson', 'auditLogJson', 'auditCommitment', 'refereeCoverageJson',
-        'abstractSummary', 'formattedDossier', 'bookmarked', 'personalNotes',
-        'createdAt', 'updatedAt'
       ]) &&
       d.userId == userId &&
       d.schemaVersion is int && d.schemaVersion >= 5 && d.schemaVersion <= 20 &&
@@ -96,9 +78,14 @@ service cloud.firestore {
       d.authors is string && d.authors != '' && d.authors.size() <= 500 &&
       d.publicationYear is string && d.venueOrCitation is string &&
       d.isEmpirical is bool &&
-      d.credibilityScore is int && d.credibilityScore >= 0 && d.credibilityScore <= 100 &&
       d.reviewMode is string &&
       isValidV5RubricAndMode(d) &&
+      d.get('engineManifestJson', '') is string && d.get('engineManifestJson', '').size() <= 8000 &&
+      d.get('engineManifestSha256', '') is string && (d.get('engineManifestSha256', '') == '' || isValidSha256Hex(d.get('engineManifestSha256', ''))) &&
+      d.get('medicalAuditDossierJson', '') is string && d.get('medicalAuditDossierJson', '').size() <= 45000 &&
+      d.get('seniorClinicianSummary', '') is string && d.get('seniorClinicianSummary', '').size() <= 4000 &&
+      d.get('codeReproducibilityState', 'CODE_NOT_SUPPLIED') is string &&
+      d.get('codeReproducibilityState', 'CODE_NOT_SUPPLIED').matches('^CODE_(NOT_SUPPLIED|BOUND_NOT_EXECUTED|PARSED|STATIC_CHECKED|EXECUTED|REPRODUCED|REPRODUCTION_FAILED)$') &&
       d.abstractSummary is string && d.abstractSummary.size() <= 5000 &&
       d.researchQuestion is string && d.keyMethodology is string && d.coreContributions is string &&
       d.redTeamCritique is string && d.blueTeamVerification is string &&
@@ -387,6 +374,22 @@ service cloud.firestore {
         allow update: if false;
         allow delete: if isOwner(userId) && isValidId(reviewId) && isValidId(chunkId) && resource.data.userId == request.auth.uid;
       }
+
+      // Server-only immutable human adjudication ledger:
+      // Clients can read their review's adjudication records, but ONLY the server Admin SDK
+      // (after verifying reviewer identity, role, qualification, COI, independence, and double-review quorum)
+      // can create or modify adjudication records.
+      match /human_adjudications/{adjudicationId} {
+        allow get: if isOwner(userId) && isValidId(reviewId) && isValidId(adjudicationId) && resource.data.userId == request.auth.uid;
+        allow list: if isOwner(userId) && isValidId(reviewId);
+        allow create, update, delete: if false;
+      }
+    }
+
+    // Server-only expert reviewer credential registry: clients cannot forge or self-promote reviewer credentials.
+    match /expert_reviewers/{reviewerUid} {
+      allow get: if request.auth != null && request.auth.uid == reviewerUid;
+      allow list, create, update, delete: if false;
     }
 
     match /users/{userId}/upload_sessions/{sessionId} {

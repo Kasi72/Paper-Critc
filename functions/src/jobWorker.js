@@ -17,6 +17,11 @@ const {
 const {
   validateCanonicalReviewBeforeSigning,
 } = require("./canonicalReviewValidator");
+const {
+  ALLOWED_CODE_REPRO_STATES,
+  ALLOWED_SCORE_STATUSES,
+  buildServerEngineManifest,
+} = require("./medicalPsychiatryEngine");
 
 const HEX64_REGEX = /^[0-9a-fA-F]{64}$/;
 const NONCE_REGEX = /^[a-zA-Z0-9_-]{16,128}$/;
@@ -660,41 +665,17 @@ async function processAnalysisJob({
         )
       : "";
 
-    const manifestJson = JSON.stringify({
-      analysisId,
-      manuscriptSha256: contentBundle.recomputedManuscriptSha256,
-      manuscriptObjectGeneration: contentBundle.verifiedManuscriptObjectGeneration || 0,
-      manuscriptObjectEtag: contentBundle.verifiedManuscriptObjectEtag || "",
-      replicationCodeSha256: contentBundle.recomputedReplicationCodeSha256,
-      pdfVisionDigest: contentBundle.recomputedPdfVisionDigestSha256,
-      pdfVisionState: contentBundle.pdfVisionState?.state || "NOT_SUPPLIED",
-      providerRoute: String(adjudication.providerRoute || "PaperCriticAutomatedScreeningV3"),
-      modelId: String(adjudication.modelId || "automated-screening-engine-v3"),
-      engineRole: String(
-        adjudication.engineRole ||
-          "manuscript-bound automated screening and audit assistant with cryptographic provenance; human scientific adjudication required"
-      ),
-      scoringStatus: String(adjudication.scoringStatus || "SCREENING_SIGNALS_ONLY"),
-      humanAdjudicationRequired: true,
-      externallyValidated: false,
-      fallbackHistory: [],
-      promptVersion: "v8-automated-screening",
-      rulesetVersion: "referee-v8",
-      appVersion: "backend-4.0",
-      startedAtMs: nowMs,
-      completedAtMs: nowMs,
-      consentRecordPath: consentVerification.consentRecordPath,
-      consentDigestAtApproval: consentVerification.recomputedConsentDigest,
-      consentReviewMode: consentVerification.consentRecord.reviewMode,
-      consentPurpose: consentVerification.consentRecord.purpose,
-      consentPolicyVersion: consentVerification.consentRecord.policyVersion,
-      consentTermsVersion: consentVerification.consentRecord.termsVersion,
-      consentVerified: true,
-      revisionNumber,
-      supersedesReviewId,
-      priorAttestationSha256,
-      lineageCommitment,
-    });
+    const resolvedEngineManifest =
+      adjudication.engineManifest && typeof adjudication.engineManifest === "object"
+        ? adjudication.engineManifest
+        : buildServerEngineManifest();
+    const resolvedEngineManifestSha256 = String(
+      adjudication.engineManifestSha256 || resolvedEngineManifest.engineManifestSha256 || ""
+    ).toLowerCase();
+    const resolvedEngineManifestJson =
+      typeof adjudication.engineManifestJson === "string" && adjudication.engineManifestJson.trim()
+        ? adjudication.engineManifestJson
+        : JSON.stringify(resolvedEngineManifest);
 
     const expertGatePassed = Boolean(
       adjudication.humanAdjudicationVerified === true && adjudication.externalBenchmarkValidated === true
@@ -721,6 +702,66 @@ async function processAnalysisJob({
                 Number(reproducibilityScore) * 10 +
                 5) / 10
             );
+    const resolvedScoreStatus = String(
+      adjudication.scoreStatus ||
+        (verdict === "INSUFFICIENT_EVIDENCE_FOR_ASSESSMENT"
+          ? ALLOWED_SCORE_STATUSES.NOT_ASSESSED
+          : expertGatePassed
+            ? ALLOWED_SCORE_STATUSES.EXPERT_CALIBRATED
+            : ALLOWED_SCORE_STATUSES.SCREENING_SIGNAL)
+    );
+    const resolvedScoreValue =
+      resolvedScoreStatus === ALLOWED_SCORE_STATUSES.EXPERT_CALIBRATED ? credibilityScore : null;
+    const resolvedCompositeScore =
+      resolvedScoreStatus === ALLOWED_SCORE_STATUSES.EXPERT_CALIBRATED ? credibilityScore : null;
+    const resolvedCodeReproState = String(
+      adjudication.codeReproducibilityState ||
+        (contentBundle.recomputedReplicationCodeSha256
+          ? ALLOWED_CODE_REPRO_STATES.CODE_BOUND_NOT_EXECUTED
+          : ALLOWED_CODE_REPRO_STATES.CODE_NOT_SUPPLIED)
+    );
+
+    const manifestJson = JSON.stringify({
+      analysisId,
+      manuscriptSha256: contentBundle.recomputedManuscriptSha256,
+      manuscriptObjectGeneration: contentBundle.verifiedManuscriptObjectGeneration || 0,
+      manuscriptObjectEtag: contentBundle.verifiedManuscriptObjectEtag || "",
+      replicationCodeSha256: contentBundle.recomputedReplicationCodeSha256,
+      codeReproducibilityState: resolvedCodeReproState,
+      pdfVisionDigest: contentBundle.recomputedPdfVisionDigestSha256,
+      pdfVisionState: contentBundle.pdfVisionState?.state || "NOT_SUPPLIED",
+      providerRoute: String(adjudication.providerRoute || "PaperCriticAutomatedScreeningV3"),
+      modelId: String(adjudication.modelId || "automated-screening-engine-v3"),
+      engineRole: String(
+        adjudication.engineRole ||
+          "manuscript-bound automated screening and audit assistant with cryptographic provenance; human scientific adjudication required"
+      ),
+      scoringStatus: String(adjudication.scoringStatus || "SCREENING_SIGNALS_ONLY"),
+      scoreStatus: resolvedScoreStatus,
+      scoreValue: resolvedScoreValue,
+      compositeScore: resolvedCompositeScore,
+      engineManifestSha256: resolvedEngineManifestSha256,
+      engineManifest: resolvedEngineManifest,
+      humanAdjudicationRequired: true,
+      externallyValidated: false,
+      fallbackHistory: [],
+      promptVersion: "v8-automated-screening",
+      rulesetVersion: "referee-v8",
+      appVersion: "backend-4.0",
+      startedAtMs: nowMs,
+      completedAtMs: nowMs,
+      consentRecordPath: consentVerification.consentRecordPath,
+      consentDigestAtApproval: consentVerification.recomputedConsentDigest,
+      consentReviewMode: consentVerification.consentRecord.reviewMode,
+      consentPurpose: consentVerification.consentRecord.purpose,
+      consentPolicyVersion: consentVerification.consentRecord.policyVersion,
+      consentTermsVersion: consentVerification.consentRecord.termsVersion,
+      consentVerified: true,
+      revisionNumber,
+      supersedesReviewId,
+      priorAttestationSha256,
+      lineageCommitment,
+    });
 
     const candidateReviewDoc = {
       userId,
@@ -737,6 +778,14 @@ async function processAnalysisJob({
       originalityScore,
       mathRigorScore,
       reproducibilityScore,
+      scoreStatus: resolvedScoreStatus,
+      scoreValue: resolvedScoreValue,
+      compositeScore: resolvedCompositeScore,
+      codeReproducibilityState: resolvedCodeReproState,
+      engineManifestJson: resolvedEngineManifestJson,
+      engineManifestSha256: resolvedEngineManifestSha256,
+      medicalAuditDossierJson: String(adjudication.medicalAuditDossierJson ?? ""),
+      seniorClinicianSummary: String(adjudication.seniorClinicianSummary ?? ""),
       methodologyJustification: String(adjudication.methodologyJustification ?? ""),
       significanceJustification: String(adjudication.significanceJustification ?? ""),
       clarityJustification: String(adjudication.clarityJustification ?? ""),

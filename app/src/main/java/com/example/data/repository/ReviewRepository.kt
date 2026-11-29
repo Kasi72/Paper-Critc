@@ -792,6 +792,8 @@ class ReviewRepository(
 
     /**
      * Canonical consent serialization format (`paper_critic_consent_v1`).
+     * Mode-bound and operation-bound: includes `reviewMode` and `purpose` so consent granted
+     * for one appraisal mode cannot be replayed for another mode.
      * Matches backend `functions/src/consentVerifier.js#buildCanonicalConsentPayload` byte-for-byte.
      */
     fun buildCanonicalConsentPayload(
@@ -801,6 +803,7 @@ class ReviewRepository(
       manuscriptSha256: String,
       replicationCodeSha256: String = "",
       pdfVisionDigestSha256: String = "",
+      reviewMode: ReviewMode = ReviewMode.POST_PUBLICATION_APPRAISAL,
       purpose: String,
       providerRoute: String,
       modelId: String,
@@ -815,6 +818,7 @@ class ReviewRepository(
       "manuscriptSha256=${manuscriptSha256.trim().lowercase(Locale.US)}",
       "replicationCodeSha256=${replicationCodeSha256.trim().lowercase(Locale.US)}",
       "pdfVisionDigestSha256=${pdfVisionDigestSha256.trim().lowercase(Locale.US)}",
+      "reviewMode=${reviewMode.name}",
       "purpose=${purpose.trim()}",
       "providerRoute=${providerRoute.trim()}",
       "modelId=${modelId.trim()}",
@@ -830,6 +834,7 @@ class ReviewRepository(
       manuscriptSha256: String,
       replicationCodeSha256: String = "",
       pdfVisionDigestSha256: String = "",
+      reviewMode: ReviewMode = ReviewMode.POST_PUBLICATION_APPRAISAL,
       purpose: String,
       providerRoute: String,
       modelId: String,
@@ -844,6 +849,7 @@ class ReviewRepository(
         manuscriptSha256 = manuscriptSha256,
         replicationCodeSha256 = replicationCodeSha256,
         pdfVisionDigestSha256 = pdfVisionDigestSha256,
+        reviewMode = reviewMode,
         purpose = purpose,
         providerRoute = providerRoute,
         modelId = modelId,
@@ -854,8 +860,75 @@ class ReviewRepository(
     )
 
     /**
+     * Streams a UTF-8 `InputStream` in bounded chunks while computing its exact SHA-256 digest
+     * and byte count in a single pass.
+     */
+    fun streamAndHashUtf8Chunks(
+      inputStream: java.io.InputStream,
+      maxChunkChars: Int = STREAM_CHUNK_CHARS,
+      maxTotalBytes: Int = MAX_PRIVATE_OBJECT_MANUSCRIPT_BYTES
+    ): StreamedArtifactDigest {
+      val digest = java.security.MessageDigest.getInstance("SHA-256")
+      val reader = java.io.BufferedReader(java.io.InputStreamReader(inputStream, Charsets.UTF_8))
+      val chunks = mutableListOf<StreamedObjectChunk>()
+      val buffer = CharArray(8192)
+      val currentChunk = StringBuilder()
+      var totalBytes = 0
+      var chunkIndex = 0
+
+      fun flushCurrentChunk() {
+        if (currentChunk.isEmpty()) return
+        val chunkStr = currentChunk.toString()
+        val chunkBytes = chunkStr.toByteArray(Charsets.UTF_8)
+        digest.update(chunkBytes)
+        totalBytes += chunkBytes.size
+        require(totalBytes <= maxTotalBytes) {
+          "Streamed artifact exceeds maximum allowed byte size ($totalBytes > $maxTotalBytes)."
+        }
+        chunks.add(
+          StreamedObjectChunk(
+            chunkIndex = chunkIndex++,
+            payloadUtf8 = chunkStr,
+            byteSize = chunkBytes.size,
+            chunkSha256Hex = ReviewFindingCodec.sha256Hex(chunkStr)
+          )
+        )
+        currentChunk.setLength(0)
+      }
+
+      var readCount = reader.read(buffer)
+      while (readCount != -1) {
+        var offset = 0
+        while (offset < readCount) {
+          val spaceLeft = maxChunkChars - currentChunk.length
+          val toCopy = minOf(spaceLeft, readCount - offset)
+          currentChunk.append(buffer, offset, toCopy)
+          offset += toCopy
+          if (currentChunk.length >= maxChunkChars) {
+            flushCurrentChunk()
+          }
+        }
+        readCount = reader.read(buffer)
+      }
+      flushCurrentChunk()
+
+      require(totalBytes >= 20) {
+        "Streamed artifact must be at least 20 UTF-8 bytes."
+      }
+      val fullSha256Hex = digest.digest().joinToString("") { "%02x".format(it) }
+      return StreamedArtifactDigest(
+        sha256Hex = fullSha256Hex,
+        byteSize = totalBytes,
+        chunks = chunks
+      )
+    }
+
+    /**
      * Builds a rule-compliant `manuscript_uploads/{uploadId}` payload for either
-     * `PRIVATE_OBJECT_STORE` (metadata + digests only) or `INLINE_BOUNDED` (<= 64KB UTF-8).
+     * `PRIVATE_OBJECT_STORE` (requires a verified [PrivateArtifactUploadReceipt] with server-resolved
+     * `storageProfileId = "DEFAULT_PRIVATE_ARTIFACTS"`, `uploadSessionId`, `manuscriptObjectGeneration`,
+     * and `manuscriptObjectEtag` — never accepts a client-controlled bucket or unverified digest)
+     * or `INLINE_BOUNDED` (<= 64KB UTF-8).
      */
     internal fun buildManuscriptUploadPayload(
       uid: String,
@@ -867,12 +940,8 @@ class ReviewRepository(
       declaredReplicationCodeSha256: String = "",
       pdfVisionManifestJson: String = "",
       declaredPdfVisionDigestSha256: String = "",
-      artifactStoragePath: String = "",
-      artifactStorageBucket: String = "",
+      privateUploadReceipt: PrivateArtifactUploadReceipt? = null,
       artifactEncryptionMode: String = "CMEK_OR_GOOGLE_MANAGED_AES256",
-      codeStoragePath: String = "",
-      manuscriptByteSize: Int = 0,
-      codeByteSize: Int = 0,
       title: String = "",
       authors: String = "",
       publicationYear: String = "",
@@ -892,27 +961,48 @@ class ReviewRepository(
       )
       when (storageMode) {
         UploadStorageMode.PRIVATE_OBJECT_STORE -> {
-          require(
-            artifactStoragePath.startsWith("private_artifacts/$uid/") &&
-              !artifactStoragePath.contains("..")
-          ) { "artifactStoragePath must be confined to private_artifacts/$uid/." }
-          require(artifactStorageBucket.trim().length in 3..128) {
-            "artifactStorageBucket must be 3..128 characters."
+          val receipt = requireNotNull(privateUploadReceipt) {
+            "PRIVATE_OBJECT_STORE requires a verified PrivateArtifactUploadReceipt from a completed streaming upload."
           }
-          require(manuscriptByteSize in 20..20_971_520) {
+          require(receipt.userId == uid && receipt.uploadId == uploadId) {
+            "PrivateArtifactUploadReceipt userId/uploadId mismatch."
+          }
+          require(receipt.storageProfileId == DEFAULT_STORAGE_PROFILE_ID) {
+            "storageProfileId must be '$DEFAULT_STORAGE_PROFILE_ID'."
+          }
+          require(receipt.sessionId.isNotBlank()) { "uploadSessionId must be non-blank." }
+          require(
+            receipt.artifactStoragePath.startsWith("private_artifacts/$uid/") &&
+              !receipt.artifactStoragePath.contains("..")
+          ) { "artifactStoragePath must be confined to private_artifacts/$uid/." }
+          require(receipt.objectGeneration >= 1L) {
+            "manuscriptObjectGeneration must be >= 1."
+          }
+          require(receipt.etag.trim().length in 16..128) {
+            "manuscriptObjectEtag must be 16..128 characters."
+          }
+          require(receipt.byteSize in 20..MAX_PRIVATE_OBJECT_MANUSCRIPT_BYTES) {
             "manuscriptByteSize must be between 20 bytes and 20MB."
           }
-          payload["artifactStoragePath"] = artifactStoragePath.trim()
-          payload["artifactStorageBucket"] = artifactStorageBucket.trim()
+          require(receipt.sha256Hex.equals(declaredManuscriptSha256.trim(), ignoreCase = true)) {
+            "PrivateArtifactUploadReceipt sha256Hex does not match declaredManuscriptSha256."
+          }
+          payload["storageProfileId"] = DEFAULT_STORAGE_PROFILE_ID
+          payload["uploadSessionId"] = receipt.sessionId.trim()
+          payload["artifactStoragePath"] = receipt.artifactStoragePath.trim()
+          payload["manuscriptObjectGeneration"] = receipt.objectGeneration
+          payload["manuscriptObjectEtag"] = receipt.etag.trim()
           payload["artifactEncryptionMode"] = artifactEncryptionMode.trim()
-          payload["manuscriptByteSize"] = manuscriptByteSize
-          if (codeStoragePath.isNotBlank()) {
+          payload["manuscriptByteSize"] = receipt.byteSize
+          if (receipt.codeStoragePath.isNotBlank()) {
             require(
-              codeStoragePath.startsWith("private_artifacts/$uid/") &&
-                !codeStoragePath.contains("..")
+              receipt.codeStoragePath.startsWith("private_artifacts/$uid/") &&
+                !receipt.codeStoragePath.contains("..")
             ) { "codeStoragePath must be confined to private_artifacts/$uid/." }
-            payload["codeStoragePath"] = codeStoragePath.trim()
-            payload["codeByteSize"] = codeByteSize.coerceIn(0, 5_242_880)
+            payload["codeStoragePath"] = receipt.codeStoragePath.trim()
+            payload["codeObjectGeneration"] = receipt.codeObjectGeneration.coerceAtLeast(1L)
+            payload["codeObjectEtag"] = receipt.codeObjectEtag.trim()
+            payload["codeByteSize"] = receipt.codeByteSize.coerceIn(0, MAX_PRIVATE_OBJECT_CODE_BYTES)
           }
         }
         UploadStorageMode.INLINE_BOUNDED -> {
@@ -955,12 +1045,13 @@ class ReviewRepository(
 
     /**
      * Builds a rule-compliant immutable `consent_records/{consentId}` payload bound to a
-     * specific [ManuscriptUploadRef] and recomputable server-side.
+     * specific [ManuscriptUploadRef], [ReviewMode], and operation purpose, recomputable server-side.
      */
     internal fun buildConsentRecordPayload(
       uid: String,
       consentId: String,
       uploadRef: ManuscriptUploadRef,
+      reviewMode: ReviewMode = ReviewMode.POST_PUBLICATION_APPRAISAL,
       purpose: String,
       providerRoute: String,
       modelId: String,
@@ -975,6 +1066,11 @@ class ReviewRepository(
       require(uploadRef.uploadPath == "users/$uid/manuscript_uploads/${uploadRef.uploadId}") {
         "Upload ref path mismatch."
       }
+      if (reviewMode == ReviewMode.CLINICAL_EVIDENCE_APPRAISAL) {
+        require(purpose.trim() == "CLINICAL_EVIDENCE_SCREENING" && policyVersion.trim() == "clinical-privacy-v1") {
+          "CLINICAL_EVIDENCE_APPRAISAL requires purpose='CLINICAL_EVIDENCE_SCREENING' and policyVersion='clinical-privacy-v1'."
+        }
+      }
       val digest = computeCanonicalConsentDigest(
         userId = uid,
         uploadId = uploadRef.uploadId,
@@ -982,6 +1078,7 @@ class ReviewRepository(
         manuscriptSha256 = uploadRef.manuscriptSha256,
         replicationCodeSha256 = uploadRef.replicationCodeSha256,
         pdfVisionDigestSha256 = uploadRef.pdfVisionDigestSha256,
+        reviewMode = reviewMode,
         purpose = purpose,
         providerRoute = providerRoute,
         modelId = modelId,
@@ -995,6 +1092,7 @@ class ReviewRepository(
         "uploadId" to uploadRef.uploadId,
         "manuscriptUploadPath" to uploadRef.uploadPath,
         "manuscriptSha256" to uploadRef.manuscriptSha256.lowercase(Locale.US),
+        "reviewMode" to reviewMode.name,
         "purpose" to purpose.trim(),
         "providerRoute" to providerRoute.trim().take(120),
         "modelId" to modelId.trim().take(120),
@@ -1005,6 +1103,12 @@ class ReviewRepository(
         "canonicalConsentDigestSha256" to digest,
         "createdAt" to createdAtValue
       )
+      if (uploadRef.manuscriptObjectGeneration > 0L) {
+        payload["manuscriptObjectGeneration"] = uploadRef.manuscriptObjectGeneration
+      }
+      if (uploadRef.manuscriptObjectEtag.isNotBlank()) {
+        payload["manuscriptObjectEtag"] = uploadRef.manuscriptObjectEtag
+      }
       if (uploadRef.replicationCodeSha256.isNotBlank()) {
         payload["replicationCodeSha256"] = uploadRef.replicationCodeSha256.lowercase(Locale.US)
       }
@@ -1020,7 +1124,7 @@ class ReviewRepository(
     /**
      * Builds a hardened, rule-compliant `analysis_jobs/{jobId}` payload requiring typed
      * [ManuscriptUploadRef] and [ConsentRecordRef] so production Android jobs always satisfy
-     * `firestore.rules` AND server-side digest + canonical consent verification.
+     * `firestore.rules` AND server-side digest + mode-bound canonical consent verification.
      */
     internal fun buildAnalysisJobPayload(
       uid: String,
@@ -1049,6 +1153,17 @@ class ReviewRepository(
       require(consentRef.manuscriptSha256.equals(uploadRef.manuscriptSha256, ignoreCase = true)) {
         "consentRef.manuscriptSha256 must match uploadRef.manuscriptSha256."
       }
+      require(consentRef.reviewMode == reviewMode) {
+        "consentRef.reviewMode (${consentRef.reviewMode}) does not match requested job reviewMode ($reviewMode)."
+      }
+      if (reviewMode == ReviewMode.CLINICAL_EVIDENCE_APPRAISAL) {
+        require(
+          consentRef.purpose == "CLINICAL_EVIDENCE_SCREENING" &&
+            consentRef.policyVersion == "clinical-privacy-v1"
+        ) {
+          "CLINICAL_EVIDENCE_APPRAISAL job requires a clinical-policy consent record."
+        }
+      }
       require(HEX64_REGEX.matches(uploadRef.manuscriptSha256.trim())) { "manuscriptSha256 must be 64-char hex." }
       require(HEX64_REGEX.matches(consentRef.canonicalConsentDigestSha256.trim())) {
         "consentDigestAtApproval must be 64-char hex."
@@ -1070,6 +1185,12 @@ class ReviewRepository(
         "consentApprovedAt" to Timestamp(java.util.Date(consentRef.approvedAtMs)),
         "expiresAt" to expiresAt
       )
+      if (uploadRef.manuscriptObjectGeneration > 0L) {
+        payload["manuscriptObjectGeneration"] = uploadRef.manuscriptObjectGeneration
+      }
+      if (uploadRef.manuscriptObjectEtag.isNotBlank()) {
+        payload["manuscriptObjectEtag"] = uploadRef.manuscriptObjectEtag
+      }
       if (uploadRef.replicationCodeSha256.isNotBlank()) {
         require(HEX64_REGEX.matches(uploadRef.replicationCodeSha256.trim())) {
           "replicationCodeSha256 must be 64-char hex."
@@ -1094,8 +1215,12 @@ class ReviewRepository(
       return payload
     }
 
+    const val DEFAULT_STORAGE_PROFILE_ID = "DEFAULT_PRIVATE_ARTIFACTS"
+    private const val STREAM_CHUNK_CHARS = 32_768
     private const val MAX_INLINE_MANUSCRIPT_BYTES = 65_536
     private const val MAX_INLINE_CODE_BYTES = 32_768
+    private const val MAX_PRIVATE_OBJECT_MANUSCRIPT_BYTES = 20_971_520
+    private const val MAX_PRIVATE_OBJECT_CODE_BYTES = 5_242_880
     private val HEX64_REGEX = Regex("^[0-9a-fA-F]{64}$")
     private val NONCE_REGEX = Regex("^[a-zA-Z0-9_\\-]{16,128}$")
 
@@ -1107,24 +1232,172 @@ class ReviewRepository(
   }
 
   /**
-   * Creates an immutable owner-isolated `users/{uid}/manuscript_uploads/{uploadId}` document
-   * (either bounded inline <= 64KB or private object-storage metadata reference) and returns a
-   * typed [ManuscriptUploadRef] required to create consent records and enqueue analysis jobs.
+   * Executes a real streaming private-artifact upload transaction:
+   * - Streams `manuscriptStream` (and optional `replicationCodeStream`) in bounded 32KB chunks
+   *   while computing the exact SHA-256 digest and byte count in a single pass.
+   * - Persists the immutable owner-scoped private object chunks (`users/{uid}/private_object_blobs/{sessionId}_chunk_{i}`)
+   *   and immutable completion receipt (`users/{uid}/upload_sessions/{sessionId}`) containing
+   *   `storageProfileId = "DEFAULT_PRIVATE_ARTIFACTS"`, `objectGeneration`, `etag`, `byteSize`, and `sha256Hex`.
+   * - Returns a verified [PrivateArtifactUploadReceipt] required to register a `PRIVATE_OBJECT_STORE`
+   *   manuscript upload.
+   */
+  suspend fun streamPrivateArtifactUpload(
+    uploadId: String,
+    manuscriptStream: java.io.InputStream,
+    replicationCodeStream: java.io.InputStream? = null,
+    objectGeneration: Long = 1L,
+    retentionDays: Long = 7L,
+    expectedUserId: String? = null
+  ): PrivateArtifactUploadReceipt {
+    val uid = requireUserId(expectedUserId)
+    require(objectGeneration >= 1L) { "objectGeneration must be >= 1." }
+    val sessionId = "sess_${uploadId}_g$objectGeneration"
+    val artifactStoragePath = "private_artifacts/$uid/$uploadId/manuscript_g$objectGeneration.txt"
+    val streamedManuscript = streamAndHashUtf8Chunks(
+      inputStream = manuscriptStream,
+      maxTotalBytes = MAX_PRIVATE_OBJECT_MANUSCRIPT_BYTES
+    )
+    val manuscriptEtag = "etag_${objectGeneration}_${streamedManuscript.sha256Hex.take(32)}"
+
+    var codeStoragePath = ""
+    var codeObjectGeneration = 0L
+    var codeObjectEtag = ""
+    var codeByteSize = 0
+    var codeSha256Hex = ""
+    var codeChunks: List<StreamedObjectChunk> = emptyList()
+
+    if (replicationCodeStream != null) {
+      val streamedCode = streamAndHashUtf8Chunks(
+        inputStream = replicationCodeStream,
+        maxTotalBytes = MAX_PRIVATE_OBJECT_CODE_BYTES
+      )
+      codeStoragePath = "private_artifacts/$uid/$uploadId/replication_code_g$objectGeneration.py"
+      codeObjectGeneration = objectGeneration
+      codeObjectEtag = "etag_${objectGeneration}_${streamedCode.sha256Hex.take(32)}"
+      codeByteSize = streamedCode.byteSize
+      codeSha256Hex = streamedCode.sha256Hex
+      codeChunks = streamedCode.chunks
+    }
+
+    val userDoc = db.collection("users").document(uid)
+    val blobsCol = userDoc.collection("private_object_blobs")
+    val sessionRef = userDoc.collection("upload_sessions").document(sessionId)
+    val nowMs = System.currentTimeMillis()
+    val retentionAt = Timestamp(java.util.Date(nowMs + retentionDays.coerceIn(1L, 30L) * 24L * 60L * 60_000L))
+
+    try {
+      for (chunk in streamedManuscript.chunks) {
+        val blobId = "${sessionId}_chunk_${chunk.chunkIndex}"
+        val blobPayload = mapOf(
+          "userId" to uid,
+          "blobId" to blobId,
+          "sessionId" to sessionId,
+          "uploadId" to uploadId,
+          "artifactStoragePath" to artifactStoragePath,
+          "objectGeneration" to objectGeneration,
+          "chunkIndex" to chunk.chunkIndex,
+          "totalChunks" to streamedManuscript.chunks.size,
+          "payloadUtf8" to chunk.payloadUtf8,
+          "chunkSha256Hex" to chunk.chunkSha256Hex,
+          "byteSize" to chunk.byteSize,
+          "createdAt" to FieldValue.serverTimestamp()
+        )
+        blobsCol.document(blobId).set(blobPayload).await()
+      }
+
+      if (codeChunks.isNotEmpty()) {
+        val codeSessionId = "${sessionId}_code"
+        for (chunk in codeChunks) {
+          val blobId = "${codeSessionId}_chunk_${chunk.chunkIndex}"
+          val blobPayload = mapOf(
+            "userId" to uid,
+            "blobId" to blobId,
+            "sessionId" to codeSessionId,
+            "uploadId" to uploadId,
+            "artifactStoragePath" to codeStoragePath,
+            "objectGeneration" to codeObjectGeneration,
+            "chunkIndex" to chunk.chunkIndex,
+            "totalChunks" to codeChunks.size,
+            "payloadUtf8" to chunk.payloadUtf8,
+            "chunkSha256Hex" to chunk.chunkSha256Hex,
+            "byteSize" to chunk.byteSize,
+            "createdAt" to FieldValue.serverTimestamp()
+          )
+          blobsCol.document(blobId).set(blobPayload).await()
+        }
+      }
+
+      val sessionPayload = mutableMapOf<String, Any>(
+        "userId" to uid,
+        "sessionId" to sessionId,
+        "uploadId" to uploadId,
+        "storageProfileId" to DEFAULT_STORAGE_PROFILE_ID,
+        "artifactStoragePath" to artifactStoragePath,
+        "objectGeneration" to objectGeneration,
+        "etag" to manuscriptEtag,
+        "byteSize" to streamedManuscript.byteSize,
+        "sha256Hex" to streamedManuscript.sha256Hex,
+        "chunkCount" to streamedManuscript.chunks.size,
+        "status" to "COMPLETED",
+        "createdAt" to FieldValue.serverTimestamp(),
+        "completedAt" to FieldValue.serverTimestamp(),
+        "retentionDeleteAfter" to retentionAt
+      )
+      if (codeStoragePath.isNotBlank()) {
+        sessionPayload["codeStoragePath"] = codeStoragePath
+        sessionPayload["codeObjectGeneration"] = codeObjectGeneration
+        sessionPayload["codeObjectEtag"] = codeObjectEtag
+        sessionPayload["codeByteSize"] = codeByteSize
+        sessionPayload["codeSha256Hex"] = codeSha256Hex
+        sessionPayload["codeChunkCount"] = codeChunks.size
+      }
+      sessionRef.set(sessionPayload).await()
+
+      return PrivateArtifactUploadReceipt(
+        userId = uid,
+        sessionId = sessionId,
+        uploadId = uploadId,
+        storageProfileId = DEFAULT_STORAGE_PROFILE_ID,
+        artifactStoragePath = artifactStoragePath,
+        objectGeneration = objectGeneration,
+        etag = manuscriptEtag,
+        byteSize = streamedManuscript.byteSize,
+        sha256Hex = streamedManuscript.sha256Hex,
+        chunkCount = streamedManuscript.chunks.size,
+        codeStoragePath = codeStoragePath,
+        codeObjectGeneration = codeObjectGeneration,
+        codeObjectEtag = codeObjectEtag,
+        codeByteSize = codeByteSize,
+        codeSha256Hex = codeSha256Hex,
+        codeChunkCount = codeChunks.size
+      )
+    } catch (e: CancellationException) {
+      throw e
+    } catch (e: Exception) {
+      handleFirestoreError(e, OperationType.CREATE, "users/$uid/upload_sessions/$sessionId")
+      throw e
+    }
+  }
+
+  /**
+   * Creates an immutable owner-isolated `users/{uid}/manuscript_uploads/{uploadId}` document:
+   * - In `INLINE_BOUNDED` mode (<= 64KB UTF-8), hashes `manuscriptText` and stores it bounded inline.
+   * - In `PRIVATE_OBJECT_STORE` mode, streams the real manuscript/code bytes via [streamPrivateArtifactUpload]
+   *   (or consumes a pre-verified [privateUploadReceipt]), binding the server-configured
+   *   `storageProfileId = "DEFAULT_PRIVATE_ARTIFACTS"`, `uploadSessionId`, `manuscriptObjectGeneration`,
+   *   and `manuscriptObjectEtag` into the upload metadata document. Never trusts caller-declared
+   *   digests without an actual uploaded artifact.
    */
   suspend fun createManuscriptUpload(
     manuscriptText: String = "",
     replicationCodeText: String = "",
+    manuscriptStream: java.io.InputStream? = null,
+    replicationCodeStream: java.io.InputStream? = null,
+    privateUploadReceipt: PrivateArtifactUploadReceipt? = null,
     pdfVisionManifestJson: String = "",
     declaredPdfVisionDigestSha256: String = "",
     storageMode: UploadStorageMode = UploadStorageMode.INLINE_BOUNDED,
-    declaredManuscriptSha256: String = "",
-    declaredReplicationCodeSha256: String = "",
-    artifactStoragePath: String = "",
-    artifactStorageBucket: String = "",
     artifactEncryptionMode: String = "CMEK_OR_GOOGLE_MANAGED_AES256",
-    codeStoragePath: String = "",
-    manuscriptByteSize: Int = 0,
-    codeByteSize: Int = 0,
     title: String = "",
     authors: String = "",
     publicationYear: String = "",
@@ -1133,22 +1406,55 @@ class ReviewRepository(
     expectedUserId: String? = null
   ): ManuscriptUploadRef {
     val uid = requireUserId(expectedUserId)
-    val uploadRef = db.collection("users").document(uid).collection("manuscript_uploads").document()
-    val uploadId = uploadRef.id
+    val uploadDocRef =
+      if (privateUploadReceipt != null) {
+        db.collection("users").document(uid).collection("manuscript_uploads").document(privateUploadReceipt.uploadId)
+      } else {
+        db.collection("users").document(uid).collection("manuscript_uploads").document()
+      }
+    val uploadId = uploadDocRef.id
     val uploadPath = "users/$uid/manuscript_uploads/$uploadId"
     val nowMs = System.currentTimeMillis()
     val retentionAt = Timestamp(java.util.Date(nowMs + retentionDays.coerceIn(1L, 30L) * 24L * 60L * 60_000L))
 
+    val verifiedReceipt: PrivateArtifactUploadReceipt? = when (storageMode) {
+      UploadStorageMode.INLINE_BOUNDED -> null
+      UploadStorageMode.PRIVATE_OBJECT_STORE -> {
+        when {
+          privateUploadReceipt != null -> privateUploadReceipt
+          manuscriptStream != null -> streamPrivateArtifactUpload(
+            uploadId = uploadId,
+            manuscriptStream = manuscriptStream,
+            replicationCodeStream = replicationCodeStream,
+            retentionDays = retentionDays,
+            expectedUserId = uid
+          )
+          manuscriptText.isNotEmpty() -> streamPrivateArtifactUpload(
+            uploadId = uploadId,
+            manuscriptStream = java.io.ByteArrayInputStream(manuscriptText.toByteArray(Charsets.UTF_8)),
+            replicationCodeStream = if (replicationCodeText.isNotEmpty()) {
+              java.io.ByteArrayInputStream(replicationCodeText.toByteArray(Charsets.UTF_8))
+            } else {
+              replicationCodeStream
+            },
+            retentionDays = retentionDays,
+            expectedUserId = uid
+          )
+          else -> throw IllegalArgumentException(
+            "PRIVATE_OBJECT_STORE requires actual manuscript content (manuscriptStream, manuscriptText, or verified PrivateArtifactUploadReceipt); metadata-only creation is forbidden."
+          )
+        }
+      }
+    }
+
     val resolvedManuscriptSha = when (storageMode) {
       UploadStorageMode.INLINE_BOUNDED -> ReviewFindingCodec.sha256Hex(manuscriptText)
-      UploadStorageMode.PRIVATE_OBJECT_STORE -> declaredManuscriptSha256.trim().lowercase(Locale.US)
+      UploadStorageMode.PRIVATE_OBJECT_STORE -> verifiedReceipt!!.sha256Hex.lowercase(Locale.US)
     }
-    val resolvedCodeSha = when {
-      storageMode == UploadStorageMode.INLINE_BOUNDED && replicationCodeText.isNotEmpty() ->
-        ReviewFindingCodec.sha256Hex(replicationCodeText)
-      declaredReplicationCodeSha256.isNotBlank() ->
-        declaredReplicationCodeSha256.trim().lowercase(Locale.US)
-      else -> ""
+    val resolvedCodeSha = when (storageMode) {
+      UploadStorageMode.INLINE_BOUNDED ->
+        if (replicationCodeText.isNotEmpty()) ReviewFindingCodec.sha256Hex(replicationCodeText) else ""
+      UploadStorageMode.PRIVATE_OBJECT_STORE -> verifiedReceipt!!.codeSha256Hex.lowercase(Locale.US)
     }
     val resolvedVisionSha = declaredPdfVisionDigestSha256.trim().lowercase(Locale.US)
 
@@ -1157,17 +1463,13 @@ class ReviewRepository(
       uploadId = uploadId,
       storageMode = storageMode,
       declaredManuscriptSha256 = resolvedManuscriptSha,
-      manuscriptText = manuscriptText,
-      replicationCodeText = replicationCodeText,
+      manuscriptText = if (storageMode == UploadStorageMode.INLINE_BOUNDED) manuscriptText else "",
+      replicationCodeText = if (storageMode == UploadStorageMode.INLINE_BOUNDED) replicationCodeText else "",
       declaredReplicationCodeSha256 = resolvedCodeSha,
       pdfVisionManifestJson = pdfVisionManifestJson,
       declaredPdfVisionDigestSha256 = resolvedVisionSha,
-      artifactStoragePath = artifactStoragePath,
-      artifactStorageBucket = artifactStorageBucket,
+      privateUploadReceipt = verifiedReceipt,
       artifactEncryptionMode = artifactEncryptionMode,
-      codeStoragePath = codeStoragePath,
-      manuscriptByteSize = manuscriptByteSize,
-      codeByteSize = codeByteSize,
       title = title,
       authors = authors,
       publicationYear = publicationYear,
@@ -1177,7 +1479,7 @@ class ReviewRepository(
     )
 
     try {
-      uploadRef.set(payload).await()
+      uploadDocRef.set(payload).await()
       return ManuscriptUploadRef(
         userId = uid,
         uploadId = uploadId,
@@ -1186,8 +1488,11 @@ class ReviewRepository(
         manuscriptSha256 = resolvedManuscriptSha,
         replicationCodeSha256 = resolvedCodeSha,
         pdfVisionDigestSha256 = resolvedVisionSha,
-        artifactStoragePath = artifactStoragePath,
-        artifactStorageBucket = artifactStorageBucket
+        storageProfileId = if (storageMode == UploadStorageMode.PRIVATE_OBJECT_STORE) DEFAULT_STORAGE_PROFILE_ID else "",
+        uploadSessionId = verifiedReceipt?.sessionId.orEmpty(),
+        artifactStoragePath = verifiedReceipt?.artifactStoragePath.orEmpty(),
+        manuscriptObjectGeneration = verifiedReceipt?.objectGeneration ?: 0L,
+        manuscriptObjectEtag = verifiedReceipt?.etag.orEmpty()
       )
     } catch (e: CancellationException) {
       throw e
@@ -1199,14 +1504,24 @@ class ReviewRepository(
 
   /**
    * Creates an immutable owner-isolated `users/{uid}/consent_records/{consentId}` document bound
-   * to [uploadRef] and returns a typed [ConsentRecordRef] verified server-side prior to execution.
+   * to [uploadRef] and [reviewMode], returning a typed [ConsentRecordRef] verified server-side
+   * prior to execution.
    */
   suspend fun createConsentRecord(
     uploadRef: ManuscriptUploadRef,
-    purpose: String = "SERVER_REFEREE_ANALYSIS",
+    reviewMode: ReviewMode = ReviewMode.POST_PUBLICATION_APPRAISAL,
+    purpose: String = if (reviewMode == ReviewMode.CLINICAL_EVIDENCE_APPRAISAL) {
+      "CLINICAL_EVIDENCE_SCREENING"
+    } else {
+      "SERVER_REFEREE_ANALYSIS"
+    },
     providerRoute: String = "PaperCriticAutomatedScreeningV3",
     modelId: String = "automated-screening-engine-v3",
-    policyVersion: String = "privacy-v1",
+    policyVersion: String = if (reviewMode == ReviewMode.CLINICAL_EVIDENCE_APPRAISAL) {
+      "clinical-privacy-v1"
+    } else {
+      "privacy-v1"
+    },
     termsVersion: String = "terms-v1",
     approvedAtMs: Long = System.currentTimeMillis() - 1000L,
     retentionDays: Long = 30L,
@@ -1224,6 +1539,7 @@ class ReviewRepository(
       uid = uid,
       consentId = consentId,
       uploadRef = uploadRef,
+      reviewMode = reviewMode,
       purpose = purpose,
       providerRoute = providerRoute,
       modelId = modelId,
@@ -1246,6 +1562,7 @@ class ReviewRepository(
         manuscriptSha256 = uploadRef.manuscriptSha256,
         replicationCodeSha256 = uploadRef.replicationCodeSha256,
         pdfVisionDigestSha256 = uploadRef.pdfVisionDigestSha256,
+        reviewMode = reviewMode,
         purpose = purpose,
         providerRoute = providerRoute,
         modelId = modelId,
@@ -1265,7 +1582,7 @@ class ReviewRepository(
   /**
    * Enqueues a server-attested analysis job under `users/{uid}/analysis_jobs/{jobId}` bound to
    * typed [ManuscriptUploadRef] and [ConsentRecordRef], with replay-protection nonce, idempotency
-   * key, consent timestamp binding, and bounded expiry.
+   * key, consent timestamp binding, mode equality check, and bounded expiry.
    */
   suspend fun enqueueAnalysisJob(
     uploadRef: ManuscriptUploadRef,
@@ -1312,6 +1629,38 @@ enum class UploadStorageMode {
   INLINE_BOUNDED
 }
 
+data class StreamedObjectChunk(
+  val chunkIndex: Int,
+  val payloadUtf8: String,
+  val byteSize: Int,
+  val chunkSha256Hex: String
+)
+
+data class StreamedArtifactDigest(
+  val sha256Hex: String,
+  val byteSize: Int,
+  val chunks: List<StreamedObjectChunk>
+)
+
+data class PrivateArtifactUploadReceipt(
+  val userId: String,
+  val sessionId: String,
+  val uploadId: String,
+  val storageProfileId: String,
+  val artifactStoragePath: String,
+  val objectGeneration: Long,
+  val etag: String,
+  val byteSize: Int,
+  val sha256Hex: String,
+  val chunkCount: Int,
+  val codeStoragePath: String = "",
+  val codeObjectGeneration: Long = 0L,
+  val codeObjectEtag: String = "",
+  val codeByteSize: Int = 0,
+  val codeSha256Hex: String = "",
+  val codeChunkCount: Int = 0
+)
+
 data class ManuscriptUploadRef(
   val userId: String,
   val uploadId: String,
@@ -1320,8 +1669,11 @@ data class ManuscriptUploadRef(
   val manuscriptSha256: String,
   val replicationCodeSha256: String = "",
   val pdfVisionDigestSha256: String = "",
+  val storageProfileId: String = "",
+  val uploadSessionId: String = "",
   val artifactStoragePath: String = "",
-  val artifactStorageBucket: String = ""
+  val manuscriptObjectGeneration: Long = 0L,
+  val manuscriptObjectEtag: String = ""
 )
 
 data class ConsentRecordRef(
@@ -1333,6 +1685,7 @@ data class ConsentRecordRef(
   val manuscriptSha256: String,
   val replicationCodeSha256: String = "",
   val pdfVisionDigestSha256: String = "",
+  val reviewMode: ReviewMode = ReviewMode.POST_PUBLICATION_APPRAISAL,
   val purpose: String,
   val providerRoute: String,
   val modelId: String,
@@ -1341,3 +1694,4 @@ data class ConsentRecordRef(
   val approvedAtMs: Long,
   val canonicalConsentDigestSha256: String
 )
+

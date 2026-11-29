@@ -31,10 +31,12 @@ service cloud.firestore {
                '|CLINICAL_EVIDENCE_APPRAISAL:MATERIAL_CONCERNS:(MODERATE|LOW|VERY_LOW)_CERTAINTY' +
                '|CLINICAL_EVIDENCE_APPRAISAL:MAJOR_UNRESOLVED_CONCERNS:(LOW|VERY_LOW)_CERTAINTY)$'
              ) &&
-             ((d.verdict == 'INSUFFICIENT_EVIDENCE_FOR_ASSESSMENT' && d.credibilityScore == 0 &&
+             ((d.credibilityScore == 0 &&
                d.methodologyScore == 0 && d.significanceScore == 0 && d.clarityScore == 0 &&
-               d.originalityScore == 0 && d.mathRigorScore == 0 && d.reproducibilityScore == 0) ||
-              (d.methodologyScore is int && d.methodologyScore >= 1 && d.methodologyScore <= 10 &&
+               d.originalityScore == 0 && d.mathRigorScore == 0 && d.reproducibilityScore == 0 &&
+               (d.verdict == 'INSUFFICIENT_EVIDENCE_FOR_ASSESSMENT' || d.validationStatus != 'VERIFIED')) ||
+              (d.verdict != 'INSUFFICIENT_EVIDENCE_FOR_ASSESSMENT' &&
+               d.methodologyScore is int && d.methodologyScore >= 1 && d.methodologyScore <= 10 &&
                d.significanceScore is int && d.significanceScore >= 1 && d.significanceScore <= 10 &&
                d.clarityScore is int && d.clarityScore >= 1 && d.clarityScore <= 10 &&
                d.originalityScore is int && d.originalityScore >= 1 && d.originalityScore <= 10 &&
@@ -158,13 +160,78 @@ service cloud.firestore {
              !p.matches('.*\\.\\..*');
     }
 
+    function isValidUploadSessionCreate(userId, sessionId) {
+      let d = request.resource.data;
+      return d.keys().hasOnly([
+        'userId', 'sessionId', 'uploadId', 'storageProfileId',
+        'artifactStoragePath', 'objectGeneration', 'etag', 'byteSize',
+        'sha256Hex', 'chunkCount', 'codeStoragePath', 'codeObjectGeneration',
+        'codeObjectEtag', 'codeByteSize', 'codeSha256Hex', 'codeChunkCount',
+        'status', 'createdAt', 'completedAt', 'retentionDeleteAfter'
+      ]) &&
+      d.keys().hasAll([
+        'userId', 'sessionId', 'uploadId', 'storageProfileId',
+        'artifactStoragePath', 'objectGeneration', 'etag', 'byteSize',
+        'sha256Hex', 'chunkCount', 'status', 'createdAt', 'completedAt'
+      ]) &&
+      d.userId == userId &&
+      d.sessionId == sessionId &&
+      isValidId(d.uploadId) &&
+      d.storageProfileId == 'DEFAULT_PRIVATE_ARTIFACTS' &&
+      isValidPrivateArtifactPath(userId, d.artifactStoragePath) &&
+      d.objectGeneration is int && d.objectGeneration >= 1 &&
+      d.etag is string && d.etag.size() >= 16 && d.etag.size() <= 128 &&
+      d.byteSize is int && d.byteSize >= 20 && d.byteSize <= 20971520 &&
+      isValidSha256Hex(d.sha256Hex) &&
+      d.chunkCount is int && d.chunkCount >= 1 && d.chunkCount <= 640 &&
+      d.status == 'COMPLETED' &&
+      (!('codeStoragePath' in d) || d.codeStoragePath == '' || isValidPrivateArtifactPath(userId, d.codeStoragePath)) &&
+      (!('codeObjectGeneration' in d) || (d.codeObjectGeneration is int && d.codeObjectGeneration >= 0)) &&
+      (!('codeObjectEtag' in d) || (d.codeObjectEtag is string && d.codeObjectEtag.size() <= 128)) &&
+      (!('codeByteSize' in d) || (d.codeByteSize is int && d.codeByteSize >= 0 && d.codeByteSize <= 5242880)) &&
+      (!('codeSha256Hex' in d) || (d.codeSha256Hex is string && (d.codeSha256Hex == '' || isValidSha256Hex(d.codeSha256Hex)))) &&
+      (!('codeChunkCount' in d) || (d.codeChunkCount is int && d.codeChunkCount >= 0 && d.codeChunkCount <= 160)) &&
+      d.createdAt is timestamp && d.createdAt <= request.time &&
+      d.completedAt is timestamp && d.completedAt <= request.time &&
+      (!('retentionDeleteAfter' in d) || (d.retentionDeleteAfter is timestamp && d.retentionDeleteAfter > d.createdAt));
+    }
+
+    function isValidPrivateObjectBlobCreate(userId, blobId) {
+      let d = request.resource.data;
+      return d.keys().hasOnly([
+        'userId', 'blobId', 'sessionId', 'uploadId', 'artifactStoragePath',
+        'objectGeneration', 'chunkIndex', 'totalChunks', 'payloadUtf8',
+        'chunkSha256Hex', 'byteSize', 'createdAt'
+      ]) &&
+      d.keys().hasAll([
+        'userId', 'blobId', 'sessionId', 'uploadId', 'artifactStoragePath',
+        'objectGeneration', 'chunkIndex', 'totalChunks', 'payloadUtf8',
+        'chunkSha256Hex', 'byteSize', 'createdAt'
+      ]) &&
+      d.userId == userId &&
+      d.blobId == blobId &&
+      isValidId(d.sessionId) &&
+      isValidId(d.uploadId) &&
+      isValidPrivateArtifactPath(userId, d.artifactStoragePath) &&
+      d.objectGeneration is int && d.objectGeneration >= 1 &&
+      d.chunkIndex is int && d.chunkIndex >= 0 && d.chunkIndex < 640 &&
+      d.totalChunks is int && d.totalChunks >= 1 && d.totalChunks <= 640 &&
+      d.chunkIndex < d.totalChunks &&
+      d.payloadUtf8 is string && d.payloadUtf8 != '' && d.payloadUtf8.size() <= 65536 &&
+      isValidSha256Hex(d.chunkSha256Hex) &&
+      d.byteSize is int && d.byteSize >= 1 && d.byteSize <= 65536 &&
+      d.createdAt is timestamp && d.createdAt <= request.time;
+    }
+
     function isValidManuscriptUploadCreate(userId, uploadId) {
       let d = request.resource.data;
       let isObjectStore = ('storageMode' in d) && d.storageMode == 'PRIVATE_OBJECT_STORE';
       return d.keys().hasOnly([
         'userId', 'uploadId', 'storageMode', 'manuscriptText', 'replicationCodeText',
-        'artifactStoragePath', 'artifactStorageBucket', 'artifactEncryptionMode',
-        'codeStoragePath', 'manuscriptByteSize', 'codeByteSize',
+        'storageProfileId', 'uploadSessionId', 'artifactStoragePath',
+        'manuscriptObjectGeneration', 'manuscriptObjectEtag', 'artifactEncryptionMode',
+        'codeStoragePath', 'codeObjectGeneration', 'codeObjectEtag',
+        'manuscriptByteSize', 'codeByteSize',
         'pdfVisionManifestJson', 'declaredManuscriptSha256', 'declaredReplicationCodeSha256',
         'declaredPdfVisionDigestSha256', 'title', 'authors', 'publicationYear',
         'venueOrCitation', 'createdAt', 'retentionDeleteAfter'
@@ -178,14 +245,23 @@ service cloud.firestore {
       isValidSha256Hex(d.declaredManuscriptSha256) &&
       (
         (isObjectStore &&
-          d.keys().hasAll(['artifactStoragePath', 'artifactStorageBucket', 'artifactEncryptionMode', 'manuscriptByteSize']) &&
+          d.keys().hasAll([
+            'storageProfileId', 'uploadSessionId', 'artifactStoragePath',
+            'manuscriptObjectGeneration', 'manuscriptObjectEtag',
+            'artifactEncryptionMode', 'manuscriptByteSize'
+          ]) &&
+          d.storageProfileId == 'DEFAULT_PRIVATE_ARTIFACTS' &&
+          isValidId(d.uploadSessionId) &&
           isValidPrivateArtifactPath(userId, d.artifactStoragePath) &&
-          d.artifactStorageBucket is string && d.artifactStorageBucket.size() >= 3 && d.artifactStorageBucket.size() <= 128 &&
+          d.manuscriptObjectGeneration is int && d.manuscriptObjectGeneration >= 1 &&
+          d.manuscriptObjectEtag is string && d.manuscriptObjectEtag.size() >= 16 && d.manuscriptObjectEtag.size() <= 128 &&
           d.artifactEncryptionMode in ['CMEK_OR_GOOGLE_MANAGED_AES256', 'CLIENT_ENVELOPE_AES256_GCM'] &&
           d.manuscriptByteSize is int && d.manuscriptByteSize >= 20 && d.manuscriptByteSize <= 20971520 &&
           (!('manuscriptText' in d) || d.manuscriptText == '') &&
           (!('replicationCodeText' in d) || d.replicationCodeText == '') &&
           (!('codeStoragePath' in d) || d.codeStoragePath == '' || isValidPrivateArtifactPath(userId, d.codeStoragePath)) &&
+          (!('codeObjectGeneration' in d) || (d.codeObjectGeneration is int && d.codeObjectGeneration >= 0)) &&
+          (!('codeObjectEtag' in d) || (d.codeObjectEtag is string && d.codeObjectEtag.size() <= 128)) &&
           (!('codeByteSize' in d) || (d.codeByteSize is int && d.codeByteSize >= 0 && d.codeByteSize <= 5242880))) ||
         (!isObjectStore &&
           d.keys().hasAll(['manuscriptText']) &&
@@ -210,13 +286,14 @@ service cloud.firestore {
       return d.keys().hasOnly([
         'userId', 'consentId', 'uploadId', 'manuscriptUploadPath',
         'manuscriptSha256', 'replicationCodeSha256', 'pdfVisionDigestSha256',
-        'purpose', 'providerRoute', 'modelId', 'policyVersion', 'termsVersion',
+        'manuscriptObjectGeneration', 'manuscriptObjectEtag',
+        'reviewMode', 'purpose', 'providerRoute', 'modelId', 'policyVersion', 'termsVersion',
         'approvedAtMs', 'approvedAt', 'canonicalConsentDigestSha256',
         'createdAt', 'retentionDeleteAfter'
       ]) &&
       d.keys().hasAll([
         'userId', 'consentId', 'uploadId', 'manuscriptUploadPath',
-        'manuscriptSha256', 'purpose', 'providerRoute', 'modelId',
+        'manuscriptSha256', 'reviewMode', 'purpose', 'providerRoute', 'modelId',
         'policyVersion', 'termsVersion', 'approvedAtMs', 'approvedAt',
         'canonicalConsentDigestSha256', 'createdAt'
       ]) &&
@@ -227,7 +304,11 @@ service cloud.firestore {
       isValidSha256Hex(d.manuscriptSha256) &&
       (!('replicationCodeSha256' in d) || (d.replicationCodeSha256 is string && (d.replicationCodeSha256 == '' || isValidSha256Hex(d.replicationCodeSha256)))) &&
       (!('pdfVisionDigestSha256' in d) || (d.pdfVisionDigestSha256 is string && (d.pdfVisionDigestSha256 == '' || isValidSha256Hex(d.pdfVisionDigestSha256)))) &&
-      d.purpose in ['SERVER_REFEREE_ANALYSIS', 'SERVER_ATTESTATION_REVALIDATION'] &&
+      (!('manuscriptObjectGeneration' in d) || (d.manuscriptObjectGeneration is int && d.manuscriptObjectGeneration >= 0)) &&
+      (!('manuscriptObjectEtag' in d) || (d.manuscriptObjectEtag is string && d.manuscriptObjectEtag.size() <= 128)) &&
+      d.reviewMode in ['POST_PUBLICATION_APPRAISAL', 'JOURNAL_REFEREE', 'CLINICAL_EVIDENCE_APPRAISAL'] &&
+      d.purpose in ['SERVER_REFEREE_ANALYSIS', 'SERVER_ATTESTATION_REVALIDATION', 'CLINICAL_EVIDENCE_SCREENING'] &&
+      (d.reviewMode != 'CLINICAL_EVIDENCE_APPRAISAL' || (d.purpose == 'CLINICAL_EVIDENCE_SCREENING' && d.policyVersion == 'clinical-privacy-v1')) &&
       d.providerRoute is string && d.providerRoute.size() >= 1 && d.providerRoute.size() <= 120 &&
       d.modelId is string && d.modelId.size() >= 1 && d.modelId.size() <= 120 &&
       d.policyVersion is string && d.policyVersion.size() >= 1 && d.policyVersion.size() <= 64 &&
@@ -245,6 +326,7 @@ service cloud.firestore {
       let d = request.resource.data;
       return d.keys().hasOnly([
         'userId', 'jobId', 'status', 'manuscriptSha256', 'manuscriptUploadPath',
+        'manuscriptObjectGeneration', 'manuscriptObjectEtag',
         'consentRecordPath', 'replicationCodeSha256', 'pdfVisionDigestSha256',
         'consentDigestAtApproval', 'reviewMode', 'nonce', 'idempotencyKey',
         'attemptCount', 'createdAt', 'consentApprovedAt',
@@ -261,6 +343,8 @@ service cloud.firestore {
       isValidSha256Hex(d.manuscriptSha256) &&
       d.manuscriptUploadPath is string &&
       d.manuscriptUploadPath.matches('^users/' + userId + '/manuscript_uploads/[a-zA-Z0-9_\\-]{1,128}$') &&
+      (!('manuscriptObjectGeneration' in d) || (d.manuscriptObjectGeneration is int && d.manuscriptObjectGeneration >= 0)) &&
+      (!('manuscriptObjectEtag' in d) || (d.manuscriptObjectEtag is string && d.manuscriptObjectEtag.size() <= 128)) &&
       d.consentRecordPath is string &&
       d.consentRecordPath.matches('^users/' + userId + '/consent_records/[a-zA-Z0-9_\\-]{1,128}$') &&
       (!('replicationCodeSha256' in d) || (d.replicationCodeSha256 is string && (d.replicationCodeSha256 == '' || isValidSha256Hex(d.replicationCodeSha256)))) &&
@@ -303,6 +387,22 @@ service cloud.firestore {
         allow update: if false;
         allow delete: if isOwner(userId) && isValidId(reviewId) && isValidId(chunkId) && resource.data.userId == request.auth.uid;
       }
+    }
+
+    match /users/{userId}/upload_sessions/{sessionId} {
+      allow get: if isOwner(userId) && isValidId(sessionId) && resource.data.userId == request.auth.uid;
+      allow list: if isOwner(userId);
+      allow create: if isOwner(userId) && isValidId(sessionId) && isValidUploadSessionCreate(userId, sessionId);
+      allow update: if false;
+      allow delete: if isOwner(userId) && isValidId(sessionId) && resource.data.userId == request.auth.uid;
+    }
+
+    match /users/{userId}/private_object_blobs/{blobId} {
+      allow get: if isOwner(userId) && isValidId(blobId) && resource.data.userId == request.auth.uid;
+      allow list: if isOwner(userId);
+      allow create: if isOwner(userId) && isValidId(blobId) && isValidPrivateObjectBlobCreate(userId, blobId);
+      allow update: if false;
+      allow delete: if isOwner(userId) && isValidId(blobId) && resource.data.userId == request.auth.uid;
     }
 
     match /users/{userId}/manuscript_uploads/{uploadId} {

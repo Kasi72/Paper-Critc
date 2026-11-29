@@ -1066,7 +1066,7 @@ class DeepReAuditHardeningTest {
 
   @Test
   fun canonicalConsentPayload_evidenceStates_andVisionVerificationState_enforceHardeningInvariants() {
-    // 1. Canonical consent payload matches backend `functions/src/consentVerifier.js` byte-for-byte
+    // 1. Canonical consent payload matches backend `functions/src/consentVerifier.js` byte-for-byte (including reviewMode)
     val payload = com.example.data.repository.ReviewRepository.buildCanonicalConsentPayload(
       userId = "uid-parity-1",
       uploadId = "up-parity-1",
@@ -1074,6 +1074,7 @@ class DeepReAuditHardeningTest {
       manuscriptSha256 = "A".repeat(64),
       replicationCodeSha256 = "",
       pdfVisionDigestSha256 = "",
+      reviewMode = ReviewMode.POST_PUBLICATION_APPRAISAL,
       purpose = "SERVER_REFEREE_ANALYSIS",
       providerRoute = "PaperCriticAutomatedScreeningV3",
       modelId = "automated-screening-engine-v3",
@@ -1089,6 +1090,7 @@ class DeepReAuditHardeningTest {
       "manuscriptSha256=${"a".repeat(64)}",
       "replicationCodeSha256=",
       "pdfVisionDigestSha256=",
+      "reviewMode=POST_PUBLICATION_APPRAISAL",
       "purpose=SERVER_REFEREE_ANALYSIS",
       "providerRoute=PaperCriticAutomatedScreeningV3",
       "modelId=automated-screening-engine-v3",
@@ -1097,6 +1099,56 @@ class DeepReAuditHardeningTest {
       "approvedAtMs=1750000000000"
     ).joinToString("\n")
     assertEquals(expected, payload)
+
+    // 1b. Streamed chunk hashing computes exact UTF-8 byte count and SHA-256 across chunk boundaries
+    val largeManuscript = "Methods: Randomized trial of 400 adults.\nResults: HR 0.72 (95% CI 0.56 to 0.92, p = 0.01).\n".repeat(900)
+    val streamed = com.example.data.repository.ReviewRepository.streamAndHashUtf8Chunks(
+      inputStream = java.io.ByteArrayInputStream(largeManuscript.toByteArray(Charsets.UTF_8)),
+      maxChunkChars = 16_384
+    )
+    assertEquals(largeManuscript.toByteArray(Charsets.UTF_8).size, streamed.byteSize)
+    assertEquals(TamperEvidentAuditLog.sha256Hex(largeManuscript), streamed.sha256Hex)
+    assertTrue("Expected multi-chunk stream for >64KB payload", streamed.chunks.size >= 4)
+    assertEquals(largeManuscript, streamed.chunks.joinToString("") { it.payloadUtf8 })
+
+    // 1c. Metadata-only PRIVATE_OBJECT_STORE without verified uploadSessionId/receipt MUST be rejected
+    val metadataOnlyReject = runCatching {
+      com.example.data.repository.ReviewRepository.buildManuscriptUploadPayload(
+        uid = "uid-1",
+        uploadId = "up-meta-only",
+        storageMode = com.example.data.repository.UploadStorageMode.PRIVATE_OBJECT_STORE,
+        declaredManuscriptSha256 = "a".repeat(64),
+        privateUploadReceipt = null
+      )
+    }
+    assertTrue("PRIVATE_OBJECT_STORE without real PrivateArtifactUploadReceipt must fail", metadataOnlyReject.isFailure)
+
+    // 1d. CLINICAL_EVIDENCE_APPRAISAL consent without CLINICAL_EVIDENCE_SCREENING + clinical-privacy-v1 MUST be rejected
+    val dummyUploadRef = com.example.data.repository.ManuscriptUploadRef(
+      userId = "uid-1",
+      uploadId = "up-1",
+      uploadPath = "users/uid-1/manuscript_uploads/up-1",
+      storageMode = com.example.data.repository.UploadStorageMode.INLINE_BOUNDED,
+      manuscriptSha256 = "a".repeat(64),
+      replicationCodeSha256 = "",
+      pdfVisionDigestSha256 = ""
+    )
+    val clinicalBypassReject = runCatching {
+      com.example.data.repository.ReviewRepository.buildConsentRecordPayload(
+        uid = "uid-1",
+        consentId = "c-1",
+        uploadRef = dummyUploadRef,
+        reviewMode = ReviewMode.CLINICAL_EVIDENCE_APPRAISAL,
+        purpose = "SERVER_REFEREE_ANALYSIS",
+        providerRoute = "PaperCriticAutomatedScreeningV3",
+        modelId = "automated-screening-engine-v3",
+        policyVersion = "privacy-v1",
+        termsVersion = "terms-v1",
+        approvedAtMs = 1750000000000L,
+        approvedAt = com.google.firebase.Timestamp(1750000000L, 0)
+      )
+    }
+    assertTrue("CLINICAL_EVIDENCE_APPRAISAL without clinical consent policy must fail", clinicalBypassReject.isFailure)
 
     // 2. FindingEvidenceState blocks EXPERT_VERIFIED for automated screening and round-trips cleanly
     assertFalse(com.example.data.model.FindingEvidenceState.EXPERT_VERIFIED.allowedForAutomatedScreening)

@@ -29,6 +29,8 @@ const ALLOWED_MODES = new Set([
 const MAX_CONSENT_AGE_MS = 24 * 60 * 60 * 1000;
 const MAX_ATTEMPTS = 3;
 const DEFAULT_LEASE_DURATION_MS = 5 * 60 * 1000;
+const DEFAULT_HEARTBEAT_INTERVAL_MS = 60 * 1000;
+const DEFAULT_MAX_EXECUTION_DEADLINE_MS = 4 * 60 * 1000;
 const DEFAULT_ATTESTATION_TTL_MS = 30 * 24 * 60 * 60 * 1000;
 const DEFAULT_RETRY_BASE_DELAY_MS = 15_000;
 const MAX_RETRY_BACKOFF_MS = 10 * 60 * 1000;
@@ -39,7 +41,16 @@ const RETRYABLE_ERROR_CODES = new Set([
   "SIGNER_TRANSIENT_ERROR",
 ]);
 
-const RETRYABLE_GRPC_CODES = new Set([4, 8, 10, 14, "ABORTED", "UNAVAILABLE", "DEADLINE_EXCEEDED", "RESOURCE_EXHAUSTED"]);
+const RETRYABLE_GRPC_CODES = new Set([
+  4,
+  8,
+  10,
+  14,
+  "ABORTED",
+  "UNAVAILABLE",
+  "DEADLINE_EXCEEDED",
+  "RESOURCE_EXHAUSTED",
+]);
 
 function toMillis(ts) {
   if (ts == null) return 0;
@@ -61,9 +72,10 @@ function classifyWorkerError(err) {
   const msg = err && typeof err.message === "string" ? err.message : "";
 
   if (RETRYABLE_GRPC_CODES.has(rawCode) || err?.retryable === true) {
-    const mapped = typeof rawCode === "string" && RETRYABLE_ERROR_CODES.has(rawCode)
-      ? rawCode
-      : "TRANSIENT_FIRESTORE_ERROR";
+    const mapped =
+      typeof rawCode === "string" && RETRYABLE_ERROR_CODES.has(rawCode)
+        ? rawCode
+        : "TRANSIENT_FIRESTORE_ERROR";
     return {
       errorCode: mapped,
       errorMessage: "Transient backend error encountered; job eligible for automatic retry with backoff.",
@@ -76,23 +88,59 @@ function classifyWorkerError(err) {
     INVALID_STATUS: { msg: "Job is no longer eligible for execution.", retryable: false },
     JOB_ALREADY_RUNNING: { msg: "Analysis job is actively leased by another worker.", retryable: false },
     LEASE_LOST: { msg: "Worker lease generation was superseded before finalization.", retryable: false },
+    EXECUTION_DEADLINE_EXCEEDED: {
+      msg: "Worker execution exceeded maximum deadline before finalization.",
+      retryable: true,
+    },
     INVALID_DIGEST: { msg: "Manuscript or consent SHA-256 binding is malformed.", retryable: false },
     INVALID_REVIEW_MODE: { msg: "Unsupported appraisal reviewMode requested.", retryable: false },
     INVALID_NONCE: { msg: "Job replay-protection nonce is missing or malformed.", retryable: false },
     NONCE_REPLAYED: { msg: "Job submission nonce was already consumed (replay blocked).", retryable: false },
     JOB_EXPIRED: { msg: "Analysis job expired before execution began.", retryable: false },
     CONSENT_STALE: { msg: "Remote inference consent approval is stale (>24h) or invalid.", retryable: false },
-    CONSENT_VERIFICATION_FAILED: { msg: "Server-side canonical consent record verification failed.", retryable: false },
+    CONSENT_VERIFICATION_FAILED: {
+      msg: "Server-side canonical consent record verification failed.",
+      retryable: false,
+    },
     MAX_ATTEMPTS_EXCEEDED: { msg: "Analysis job exceeded maximum retry attempts.", retryable: false },
     CONTENT_UNAVAILABLE: { msg: "Authenticated manuscript upload could not be retrieved.", retryable: false },
-    CONTENT_DIGEST_MISMATCH: { msg: "Server-recomputed manuscript, code, or PDF vision digest did not match job commitment.", retryable: false },
-    PAYLOAD_TOO_LARGE: { msg: "Manuscript or code payload exceeded inline or object-storage size cap.", retryable: false },
-    CANONICAL_VALIDATION_FAILED: { msg: "Server output failed canonical schema, anchor, evidence-state, or consistency validation.", retryable: false },
-    ATTESTATION_KEY_UNCONFIGURED: { msg: "Backend attestation signing key is not configured.", retryable: false },
+    INVALID_STORAGE_BUCKET: {
+      msg: "Storage bucket or profile resolution failed server-side isolation policy.",
+      retryable: false,
+    },
+    OBJECT_GENERATION_MISMATCH: {
+      msg: "Private storage object generation or ETag changed after upload/consent commitment.",
+      retryable: false,
+    },
+    CONTENT_DIGEST_MISMATCH: {
+      msg: "Server-recomputed manuscript, code, or PDF vision digest did not match job commitment.",
+      retryable: false,
+    },
+    PAYLOAD_TOO_LARGE: {
+      msg: "Manuscript or code payload exceeded inline or object-storage size cap.",
+      retryable: false,
+    },
+    CANONICAL_VALIDATION_FAILED: {
+      msg: "Server output failed canonical schema, anchor, evidence-state, or consistency validation.",
+      retryable: false,
+    },
+    ATTESTATION_KEY_UNCONFIGURED: {
+      msg: "Backend attestation signing key is not configured.",
+      retryable: false,
+    },
     ADJUDICATION_FAILED: { msg: "Server screening adjudication could not complete safely.", retryable: false },
-    TRANSIENT_FIRESTORE_ERROR: { msg: "Transient database contention; job requeued with exponential backoff.", retryable: true },
-    TRANSIENT_STORAGE_ERROR: { msg: "Transient object-storage error; job requeued with exponential backoff.", retryable: true },
-    SIGNER_TRANSIENT_ERROR: { msg: "Transient signing service error; job requeued with exponential backoff.", retryable: true },
+    TRANSIENT_FIRESTORE_ERROR: {
+      msg: "Transient database contention; job requeued with exponential backoff.",
+      retryable: true,
+    },
+    TRANSIENT_STORAGE_ERROR: {
+      msg: "Transient object-storage error; job requeued with exponential backoff.",
+      retryable: true,
+    },
+    SIGNER_TRANSIENT_ERROR: {
+      msg: "Transient signing service error; job requeued with exponential backoff.",
+      retryable: true,
+    },
   };
 
   const entry = (typeof rawCode === "string" && known[rawCode]) || known[msg];
@@ -213,6 +261,7 @@ async function extendJobLease({
     tx.update(jobPath, {
       leaseExpiresAt: nextLeaseExpiresAt,
       lastHeartbeatAt: new Date(nowMs),
+      heartbeatCount: Number(snap.heartbeatCount || 0) + 1,
       updatedAt: new Date(nowMs),
     });
     return { extended: true, leaseExpiresAt: nextLeaseExpiresAt, leaseGeneration };
@@ -220,181 +269,289 @@ async function extendJobLease({
 }
 
 /**
+ * Starts a cancellable periodic lease-renewal loop while active worker stages run.
+ * - Renews the lease on an interval (`heartbeatIntervalMs`).
+ * - Enforces a maximum execution deadline (`maxExecutionDeadlineMs`) shorter than retry limits.
+ * - Immediately stops and records the abort reason if `LEASE_LOST` or `EXECUTION_DEADLINE_EXCEEDED` occurs.
+ * - Must always be stopped in a `finally` block so no timer outlives the job.
+ */
+function startPeriodicLeaseHeartbeat({
+  store,
+  userId,
+  jobId,
+  workerId,
+  leaseGeneration,
+  leaseDurationMs = DEFAULT_LEASE_DURATION_MS,
+  heartbeatIntervalMs = DEFAULT_HEARTBEAT_INTERVAL_MS,
+  maxExecutionDeadlineMs = DEFAULT_MAX_EXECUTION_DEADLINE_MS,
+  baseNowMs = Date.now(),
+}) {
+  const wallStartMs = Date.now();
+  let stopped = false;
+  let inFlight = false;
+  let heartbeatCount = 0;
+  let abortError = null;
+
+  const currentLogicalNowMs = () => baseNowMs + Math.max(0, Date.now() - wallStartMs);
+
+  const checkDeadline = () => {
+    const elapsedMs = Date.now() - wallStartMs;
+    if (elapsedMs > maxExecutionDeadlineMs) {
+      abortError =
+        abortError ||
+        makeCodedError(
+          "EXECUTION_DEADLINE_EXCEEDED",
+          `Execution elapsed ${elapsedMs}ms exceeded maxExecutionDeadlineMs (${maxExecutionDeadlineMs}ms)`
+        );
+      stop();
+    }
+  };
+
+  const pulseOnce = async () => {
+    if (stopped || inFlight) return;
+    checkDeadline();
+    if (abortError) throw abortError;
+    inFlight = true;
+    try {
+      await extendJobLease({
+        store,
+        userId,
+        jobId,
+        workerId,
+        leaseGeneration,
+        leaseDurationMs,
+        nowMs: currentLogicalNowMs(),
+      });
+      heartbeatCount++;
+    } catch (err) {
+      abortError = err;
+      stop();
+      throw err;
+    } finally {
+      inFlight = false;
+    }
+  };
+
+  const safeIntervalMs = Math.max(10, Number(heartbeatIntervalMs || DEFAULT_HEARTBEAT_INTERVAL_MS));
+  const timer = setInterval(() => {
+    pulseOnce().catch(() => {
+      // Captured in abortError and surfaced by assertLeaseHealthy()
+    });
+  }, safeIntervalMs);
+  if (timer && typeof timer.unref === "function") {
+    timer.unref();
+  }
+
+  function stop() {
+    if (!stopped) {
+      stopped = true;
+      clearInterval(timer);
+    }
+  }
+
+  function assertLeaseHealthy() {
+    checkDeadline();
+    if (abortError) {
+      throw abortError;
+    }
+  }
+
+  return {
+    pulseOnce,
+    stop,
+    assertLeaseHealthy,
+    getHeartbeatCount: () => heartbeatCount,
+    getAbortError: () => abortError,
+  };
+}
+
+/**
  * Trusted server-side AnalysisJob processor with:
  * - Idempotent duplicate-trigger handling for already-COMPLETED jobs
  * - Exponential backoff retry scheduling (`nextRetryAt`) for transient errors
- * - Monotonic `leaseGeneration` tokens + heartbeat lease extension (`extendJobLease`)
+ * - Monotonic `leaseGeneration` tokens + cancellable periodic lease heartbeat (`startPeriodicLeaseHeartbeat`)
+ * - Execution deadline enforcement (`maxExecutionDeadlineMs`)
  * - Server-side canonical consent record verification (`retrieveAndVerifyConsentRecord`)
- * - Private object-store / bounded-inline manuscript retrieval & SHA-256 recomputation
+ * - Server-only bucket isolation + upload completion receipt & object-generation verification
  * - Strict canonical validation (`validateCanonicalReviewBeforeSigning`) before ECDSA signing
+ * - Immutable versioned revalidation lineage (`supersedesReviewId`, `revisionNumber`, `priorAttestationSha256`, `lineageCommitment`)
  */
 async function processAnalysisJob({
   store,
   objectStore = null,
   userId,
   jobId,
-  workerId = "paper-critic-worker-v3",
+  workerId = "paper-critic-gcf-worker-v3",
   signerConfig,
-  signAttestationFn = signAttestation,
   runRefereeAdjudication = runServerRefereeAdjudication,
+  signAttestationFn = signAttestation,
   leaseDurationMs = DEFAULT_LEASE_DURATION_MS,
+  heartbeatIntervalMs = DEFAULT_HEARTBEAT_INTERVAL_MS,
+  maxExecutionDeadlineMs = DEFAULT_MAX_EXECUTION_DEADLINE_MS,
   retryBaseDelayMs = DEFAULT_RETRY_BASE_DELAY_MS,
-  enableLeaseHeartbeat = true,
+  serverBucketName = process.env.PAPER_CRITIC_PRIVATE_BUCKET || "",
   nowMs = Date.now(),
 }) {
   const jobPath = `users/${userId}/analysis_jobs/${jobId}`;
   let leasedJob = null;
-  let reclaimedFromOwner = null;
+  let idempotentCompletedResult = null;
 
+  // Phase 1: Atomic lease acquisition, idempotent duplicate check, backoff gate, and nonce consumption
   try {
-    // Phase 1: Atomic idempotency check + backoff check + nonce verification + lease acquisition
-    const phase1Result = await store.runTransaction(async (tx) => {
-      const currentJob = await tx.get(jobPath);
-      if (currentJob && currentJob.userId === userId && currentJob.status === "COMPLETED") {
-        return {
-          alreadyCompleted: true,
-          reviewId: currentJob.reviewId || `rev_${jobId}`,
-          idempotencyKey: currentJob.idempotencyKey || "",
+    leasedJob = await store.runTransaction(async (tx) => {
+      const snap = await tx.get(jobPath);
+      if (snap && snap.userId === userId && snap.jobId === jobId && snap.status === "COMPLETED") {
+        idempotentCompletedResult = {
+          status: "ALREADY_COMPLETED",
+          idempotent: true,
+          reviewId: String(snap.reviewId || `rev_${jobId}`),
+          supersedesReviewId: snap.supersedesReviewId || null,
+          revisionNumber: Number(snap.revisionNumber || 1),
         };
-      }
-      if (currentJob && currentJob.userId === userId && currentJob.status === "PENDING") {
-        const nextRetryAtMs = toMillis(currentJob.nextRetryAt);
-        if (nextRetryAtMs > nowMs) {
-          return { deferredBackoff: true, nextRetryAtMs };
-        }
+        return null;
       }
 
-      const { isReclaimingStaleLease } = validateJobPreconditions(currentJob, userId, jobId, nowMs);
-      const priorAttempts = Number(currentJob.attemptCount || 0);
-      const isRetryAttempt = isReclaimingStaleLease || priorAttempts > 0;
+      const { isReclaimingStaleLease } = validateJobPreconditions(snap, userId, jobId, nowMs);
 
-      const noncePath = `users/${userId}/analysis_nonces/${currentJob.nonce}`;
+      const nextRetryAtMs = toMillis(snap.nextRetryAt);
+      if (snap.status === "PENDING" && nextRetryAtMs > nowMs) {
+        idempotentCompletedResult = {
+          status: "DEFERRED_BACKOFF",
+          retryable: true,
+          retryAfterMs: nextRetryAtMs - nowMs,
+          nextRetryAtMs,
+        };
+        return null;
+      }
+
+      const noncePath = `users/${userId}/analysis_nonces/${snap.nonce}`;
       const existingNonce = await tx.get(noncePath);
+
       if (existingNonce) {
-        if (!(isRetryAttempt && existingNonce.jobId === jobId && existingNonce.userId === userId)) {
+        if (existingNonce.jobId !== jobId) {
           throw makeCodedError("NONCE_REPLAYED");
         }
+      } else {
+        tx.set(noncePath, {
+          userId,
+          jobId,
+          nonce: snap.nonce,
+          manuscriptSha256: String(snap.manuscriptSha256).toLowerCase(),
+          consumedAt: new Date(nowMs),
+        });
       }
 
-      const nextAttempts = priorAttempts + 1;
-      const nextLeaseGeneration = Number(currentJob.leaseGeneration || 0) + 1;
-      const retentionDeleteAfter = new Date(nowMs + 30 * 24 * 60 * 60 * 1000);
+      const nextAttemptCount = Number(snap.attemptCount || 0) + 1;
+      const nextLeaseGeneration = Number(snap.leaseGeneration || 0) + 1;
       const leaseExpiresAt = new Date(nowMs + leaseDurationMs);
-      const existingRecoveryEvents = Array.isArray(currentJob.recoveryEvents) ? currentJob.recoveryEvents : [];
+      const existingRecoveryEvents = Array.isArray(snap.recoveryEvents) ? snap.recoveryEvents : [];
       const recoveryEvents = isReclaimingStaleLease
         ? [
             ...existingRecoveryEvents,
             {
               type: "STALE_LEASE_RECLAIMED",
-              previousLeaseOwner: currentJob.leaseOwner || "unknown",
-              newLeaseOwner: workerId,
-              leaseGeneration: nextLeaseGeneration,
-              attemptCount: nextAttempts,
-              reclaimedAtMs: nowMs,
+              previousLeaseOwner: snap.leaseOwner || "unknown",
+              previousLeaseGeneration: Number(snap.leaseGeneration || 0),
+              reclaimedBy: workerId,
+              newLeaseGeneration: nextLeaseGeneration,
+              attemptCount: nextAttemptCount,
+              atMs: nowMs,
             },
           ]
         : existingRecoveryEvents;
-      if (isReclaimingStaleLease) {
-        reclaimedFromOwner = currentJob.leaseOwner || "unknown";
-      }
 
-      if (!existingNonce) {
-        tx.set(noncePath, {
-          userId,
-          jobId,
-          consumedAt: new Date(nowMs),
-          retentionDeleteAfter,
-        });
-      }
       tx.update(jobPath, {
         status: "RUNNING",
+        attemptCount: nextAttemptCount,
         leaseOwner: workerId,
         leaseGeneration: nextLeaseGeneration,
-        leaseAcquiredAt: new Date(nowMs),
         leaseExpiresAt,
-        nextRetryAt: null,
-        attemptCount: nextAttempts,
-        recoveryEvents,
+        lastHeartbeatAt: new Date(nowMs),
+        heartbeatCount: Number(snap.heartbeatCount || 0),
+        startedAt: new Date(nowMs),
         updatedAt: new Date(nowMs),
+        recoveryEvents,
       });
 
       return {
-        leasedJob: {
-          ...currentJob,
-          status: "RUNNING",
-          attemptCount: nextAttempts,
-          leaseOwner: workerId,
-          leaseGeneration: nextLeaseGeneration,
-          leaseExpiresAt,
-          recoveryEvents,
-        },
+        ...snap,
+        status: "RUNNING",
+        attemptCount: nextAttemptCount,
+        leaseOwner: workerId,
+        leaseGeneration: nextLeaseGeneration,
+        leaseExpiresAt,
+        recoveryEvents,
       };
     });
-
-    if (phase1Result.alreadyCompleted) {
-      return {
-        status: "ALREADY_COMPLETED",
-        idempotent: true,
-        reviewId: phase1Result.reviewId,
-      };
-    }
-    if (phase1Result.deferredBackoff) {
-      return {
-        status: "DEFERRED_BACKOFF",
-        retryable: true,
-        nextRetryAtMs: phase1Result.nextRetryAtMs,
-      };
-    }
-    leasedJob = phase1Result.leasedJob;
-  } catch (err) {
-    const { errorCode, errorMessage, retryable } = classifyWorkerError(err);
-    if (retryable) {
-      return { status: "REQUEUED", retryable: true, errorCode, errorMessage };
-    }
-    if (errorCode !== "JOB_ALREADY_RUNNING") {
+  } catch (preconditionErr) {
+    const { errorCode, errorMessage } = sanitizeWorkerError(preconditionErr);
+    const isNonTerminalSkip =
+      errorCode === "JOB_ALREADY_RUNNING" || errorCode === "INVALID_STATUS" || errorCode === "INVALID_OWNER";
+    if (!isNonTerminalSkip) {
       try {
         await store.runTransaction(async (tx) => {
           const snap = await tx.get(jobPath);
-          if (!snap || snap.userId !== userId) return;
-          const staleRunning = snap.status === "RUNNING" && toMillis(snap.leaseExpiresAt) <= nowMs;
-          if (snap.status === "PENDING" || staleRunning) {
-            const existingRecovery = Array.isArray(snap.recoveryEvents) ? snap.recoveryEvents : [];
-            const nextRecovery = staleRunning
-              ? [
-                  ...existingRecovery,
-                  {
-                    type: "STALE_LEASE_FAILED",
-                    previousLeaseOwner: snap.leaseOwner || "unknown",
-                    errorCode,
-                    atMs: nowMs,
-                  },
-                ]
-              : existingRecovery;
+          if (snap && snap.userId === userId && snap.status === "PENDING") {
             tx.update(jobPath, {
               status: "FAILED",
               errorCode,
               errorMessage,
-              recoveryEvents: nextRecovery,
               failedAt: new Date(nowMs),
               updatedAt: new Date(nowMs),
             });
           }
         });
       } catch {
-        // Never swallow primary sanitized failure outcome
+        // Ignore secondary write conflict
       }
+      return { status: "FAILED", retryable: false, errorCode, errorMessage };
     }
-    return { status: "FAILED", errorCode, errorMessage };
+    return { status: "REJECTED", retryable: false, errorCode, errorMessage };
   }
 
-  // Phase 2: Retrieve upload, verify canonical consent record, heartbeat lease, adjudicate, validate, sign
+  if (idempotentCompletedResult) {
+    return idempotentCompletedResult;
+  }
+
+  // Start cancellable periodic lease heartbeat & execution deadline guard
+  const heartbeat = startPeriodicLeaseHeartbeat({
+    store,
+    userId,
+    jobId,
+    workerId,
+    leaseGeneration: leasedJob.leaseGeneration,
+    leaseDurationMs,
+    heartbeatIntervalMs,
+    maxExecutionDeadlineMs,
+    baseNowMs: nowMs,
+  });
+
+  // Phase 2: Retrieve & verify manuscript upload + canonical consent record + periodic heartbeat + adjudicate + validate + sign
   try {
+    if (
+      !signerConfig ||
+      typeof signerConfig.privateKeyPem !== "string" ||
+      !signerConfig.privateKeyPem.includes("PRIVATE KEY")
+    ) {
+      throw makeCodedError("ATTESTATION_KEY_UNCONFIGURED");
+    }
+
+    const executionContext = {
+      leaseGeneration: leasedJob.leaseGeneration,
+      idempotencyKey: leasedJob.idempotencyKey || `idem_${jobId}`,
+      workerId,
+      assertLeaseHealthy: () => heartbeat.assertLeaseHealthy(),
+    };
+
     const contentBundle = await retrieveAndVerifyManuscriptUpload({
       store,
       objectStore,
       userId,
       job: leasedJob,
+      nowMs,
+      serverBucketName,
     });
+    heartbeat.assertLeaseHealthy();
 
     const consentVerification = await retrieveAndVerifyConsentRecord({
       store,
@@ -404,43 +561,52 @@ async function processAnalysisJob({
       expectedManuscriptSha256: contentBundle.recomputedManuscriptSha256,
       expectedReplicationCodeSha256: contentBundle.recomputedReplicationCodeSha256,
       expectedPdfVisionDigestSha256: contentBundle.recomputedPdfVisionDigestSha256,
+      expectedManuscriptObjectGeneration: contentBundle.verifiedManuscriptObjectGeneration || 0,
       nowMs,
       maxConsentAgeMs: MAX_CONSENT_AGE_MS,
     });
 
-    if (enableLeaseHeartbeat) {
-      await extendJobLease({
-        store,
-        userId,
-        jobId,
-        workerId,
-        leaseGeneration: leasedJob.leaseGeneration,
-        leaseDurationMs,
-        nowMs: nowMs + 1,
-      });
-    }
+    // Immediate heartbeat pulse before long-running adjudication, while periodic interval continues in parallel
+    await heartbeat.pulseOnce();
 
     const adjudication = await runRefereeAdjudication({
       job: leasedJob,
-      ...contentBundle,
-      consentVerification,
+      uploadId: contentBundle.uploadId,
+      uploadPath: contentBundle.uploadPath,
+      uploadDoc: contentBundle.uploadDoc,
+      manuscriptText: contentBundle.manuscriptText,
+      replicationCodeText: contentBundle.replicationCodeText,
+      pdfVisionManifestJson: contentBundle.pdfVisionManifestJson,
+      pdfVisionState: contentBundle.pdfVisionState,
+      recomputedManuscriptSha256: contentBundle.recomputedManuscriptSha256,
+      recomputedReplicationCodeSha256: contentBundle.recomputedReplicationCodeSha256,
+      recomputedPdfVisionDigestSha256: contentBundle.recomputedPdfVisionDigestSha256,
+      consentRecord: consentVerification.consentRecord,
+      executionContext,
     });
+    heartbeat.assertLeaseHealthy();
     if (!adjudication || typeof adjudication !== "object") {
-      throw makeCodedError("CANONICAL_VALIDATION_FAILED", "Empty adjudication response");
+      throw makeCodedError("ADJUDICATION_FAILED");
     }
 
     const analysisId = String(adjudication.analysisId || `srv-${jobId}`);
-    const refereeDecision = String(adjudication.refereeDecision || "");
-    const verdict = String(adjudication.verdict || "");
-    const validationStatus = String(adjudication.validationStatus || "");
-    const schemaVersion = Number(adjudication.schemaVersion ?? 5);
-    const structuredFindingsJson = String(adjudication.structuredFindingsJson ?? "");
+    const refereeDecision = String(adjudication.refereeDecision ?? "");
+    const verdict = String(adjudication.verdict ?? "");
+    const validationStatus = String(adjudication.validationStatus ?? "");
+    const schemaVersion = Number(adjudication.schemaVersion || 5);
+
+    const structuredFindingsJson =
+      typeof adjudication.structuredFindingsJson === "string"
+        ? adjudication.structuredFindingsJson
+        : JSON.stringify(adjudication.findings || []);
     const findingsChecksum = sha256Hex(structuredFindingsJson.trim());
+
     const abstractSummary = String(adjudication.abstractSummary ?? "");
     const blueTeamVerification = String(adjudication.blueTeamVerification ?? "");
     const redTeamCritique = String(adjudication.redTeamCritique ?? "");
     const mathAuditReport = String(adjudication.mathAuditReport ?? "");
     const editorNote = String(adjudication.editorNote ?? "");
+
     const narrativeChecksum = computeNarrativeChecksum({
       abstractSummary,
       blueTeamVerification,
@@ -449,30 +615,56 @@ async function processAnalysisJob({
       editorNote,
     });
 
-    const stage1Summary = reclaimedFromOwner
-      ? `job=${jobId}|manuscript=${contentBundle.recomputedManuscriptSha256.slice(0, 12)}|reclaimedFrom=${reclaimedFromOwner}|attempt=${leasedJob.attemptCount}|gen=${leasedJob.leaseGeneration}`
-      : `job=${jobId}|manuscript=${contentBundle.recomputedManuscriptSha256.slice(0, 12)}|attempt=${leasedJob.attemptCount}|gen=${leasedJob.leaseGeneration}`;
-
     const { entries, auditCommitment } = buildServerAuditLog({
       analysisId,
+      jobId,
+      userId,
       manuscriptSha256: contentBundle.recomputedManuscriptSha256,
-      stageSummaries: [
-        { stageCode: "STAGE_1_INGESTION_AND_PARSING", eventType: reclaimedFromOwner ? "LEASE_RECOVERY_COMPLETED" : "STAGE_COMPLETED", payloadSummary: stage1Summary },
-        { stageCode: "STAGE_2_READINESS_AND_COMPLETENESS", eventType: "STAGE_COMPLETED", payloadSummary: `readiness=${String(adjudication.readinessSummaryJson || "").slice(0, 80)}` },
-        { stageCode: "STAGE_3_CLAIM_EXTRACTION", eventType: "STAGE_COMPLETED", payloadSummary: `findingsSha=${findingsChecksum.slice(0, 12)}` },
-        { stageCode: "STAGE_4_STATISTICAL_RECONSTRUCTION", eventType: "STAGE_COMPLETED", payloadSummary: `mathAudit=${sha256Hex(mathAuditReport).slice(0, 12)}` },
-        { stageCode: "STAGE_5_DOMAIN_METHODOLOGY_APPRAISAL", eventType: "STAGE_COMPLETED", payloadSummary: `mode=${leasedJob.reviewMode}` },
-        { stageCode: "STAGE_6_ADVERSARIAL_CRITIQUE", eventType: "STAGE_COMPLETED", payloadSummary: `redTeam=${sha256Hex(redTeamCritique).slice(0, 12)}` },
-        { stageCode: "STAGE_7_EVIDENCE_ENTAILMENT_VERIFICATION", eventType: "STAGE_COMPLETED", payloadSummary: `findings=${findingsChecksum.slice(0, 12)}` },
-        { stageCode: "STAGE_8_ADJUDICATION_AND_ABSTENTION", eventType: "STAGE_COMPLETED", payloadSummary: `decision=${refereeDecision}|verdict=${verdict}` },
-        { stageCode: "STAGE_9_REPORT_GENERATION_AND_PROVENANCE", eventType: "STAGE_COMPLETED", payloadSummary: `attested=${validationStatus}|consent=${consentVerification.recomputedConsentDigest.slice(0, 12)}` },
-      ],
+      refereeDecision,
+      verdict,
+      findingsChecksum,
+      narrativeChecksum,
       timestampMs: nowMs,
     });
+
+    // Resolve immutable versioned revalidation lineage if this job revalidates an existing review
+    let supersedesReviewId = "";
+    let priorAttestationSha256 = "";
+    let revisionNumber = 1;
+    let priorBookmarked = false;
+    let priorPersonalNotes = "";
+
+    if (leasedJob.revalidationOfReviewId) {
+      supersedesReviewId = String(leasedJob.revalidationOfReviewId).trim();
+      const priorReviewPath = `users/${userId}/reviews/${supersedesReviewId}`;
+      const priorReview = await store.runTransaction(async (tx) => tx.get(priorReviewPath));
+      if (priorReview && priorReview.userId === userId) {
+        revisionNumber = Number(priorReview.revisionNumber || 1) + 1;
+        priorAttestationSha256 = priorReview.serverAttestationJson
+          ? sha256Hex(String(priorReview.serverAttestationJson))
+          : "";
+        priorBookmarked = Boolean(priorReview.bookmarked);
+        priorPersonalNotes = String(priorReview.personalNotes || "");
+      } else {
+        revisionNumber = 2;
+      }
+    }
+
+    const reviewId = supersedesReviewId
+      ? `rev_${jobId}_v${revisionNumber}`
+      : String(adjudication.reviewId || `rev_${jobId}`);
+    const reviewPath = `users/${userId}/reviews/${reviewId}`;
+    const lineageCommitment = supersedesReviewId
+      ? sha256Hex(
+          `LINEAGE_V1|${userId}|${supersedesReviewId}|${reviewId}|${revisionNumber}|${priorAttestationSha256}|${contentBundle.recomputedManuscriptSha256}`
+        )
+      : "";
 
     const manifestJson = JSON.stringify({
       analysisId,
       manuscriptSha256: contentBundle.recomputedManuscriptSha256,
+      manuscriptObjectGeneration: contentBundle.verifiedManuscriptObjectGeneration || 0,
+      manuscriptObjectEtag: contentBundle.verifiedManuscriptObjectEtag || "",
       replicationCodeSha256: contentBundle.recomputedReplicationCodeSha256,
       pdfVisionDigest: contentBundle.recomputedPdfVisionDigestSha256,
       pdfVisionState: contentBundle.pdfVisionState?.state || "NOT_SUPPLIED",
@@ -482,29 +674,39 @@ async function processAnalysisJob({
         adjudication.engineRole ||
           "manuscript-bound automated screening and audit assistant with cryptographic provenance; human scientific adjudication required"
       ),
+      scoringStatus: String(adjudication.scoringStatus || "SCREENING_SIGNALS_ONLY"),
       humanAdjudicationRequired: true,
       externallyValidated: false,
       fallbackHistory: [],
-      promptVersion: "v7-automated-screening",
-      rulesetVersion: "referee-v7",
-      appVersion: "backend-3.0",
+      promptVersion: "v8-automated-screening",
+      rulesetVersion: "referee-v8",
+      appVersion: "backend-4.0",
       startedAtMs: nowMs,
       completedAtMs: nowMs,
       consentRecordPath: consentVerification.consentRecordPath,
       consentDigestAtApproval: consentVerification.recomputedConsentDigest,
+      consentReviewMode: consentVerification.consentRecord.reviewMode,
+      consentPurpose: consentVerification.consentRecord.purpose,
       consentPolicyVersion: consentVerification.consentRecord.policyVersion,
       consentTermsVersion: consentVerification.consentRecord.termsVersion,
       consentVerified: true,
+      revisionNumber,
+      supersedesReviewId,
+      priorAttestationSha256,
+      lineageCommitment,
     });
 
+    const expertGatePassed = Boolean(
+      adjudication.humanAdjudicationVerified === true && adjudication.externalBenchmarkValidated === true
+    );
     const scores = adjudication.scores && typeof adjudication.scores === "object" ? adjudication.scores : {};
-    const methodologyScore = scores.methodologyScore;
-    const significanceScore = scores.significanceScore;
-    const clarityScore = scores.clarityScore;
-    const originalityScore = scores.originalityScore;
-    const mathRigorScore = scores.mathRigorScore;
-    const reproducibilityScore = scores.reproducibilityScore;
-    const isUnassessed = verdict === "INSUFFICIENT_EVIDENCE_FOR_ASSESSMENT";
+    const isUnassessed = verdict === "INSUFFICIENT_EVIDENCE_FOR_ASSESSMENT" || !expertGatePassed;
+    const methodologyScore = scores.methodologyScore !== undefined ? scores.methodologyScore : 0;
+    const significanceScore = scores.significanceScore !== undefined ? scores.significanceScore : 0;
+    const clarityScore = scores.clarityScore !== undefined ? scores.clarityScore : 0;
+    const originalityScore = scores.originalityScore !== undefined ? scores.originalityScore : 0;
+    const mathRigorScore = scores.mathRigorScore !== undefined ? scores.mathRigorScore : 0;
+    const reproducibilityScore = scores.reproducibilityScore !== undefined ? scores.reproducibilityScore : 0;
     const credibilityScore =
       adjudication.credibilityScore !== undefined
         ? adjudication.credibilityScore
@@ -519,11 +721,6 @@ async function processAnalysisJob({
                 Number(reproducibilityScore) * 10 +
                 5) / 10
             );
-
-    const reviewId = String(
-      leasedJob.revalidationOfReviewId || adjudication.reviewId || `rev_${jobId}`
-    );
-    const reviewPath = `users/${userId}/reviews/${reviewId}`;
 
     const candidateReviewDoc = {
       userId,
@@ -577,8 +774,12 @@ async function processAnalysisJob({
       copyeditSuggestions: String(adjudication.copyeditSuggestions ?? ""),
       reviewerQuestions: String(adjudication.reviewerQuestions ?? ""),
       formattedDossier: String(adjudication.formattedDossier ?? ""),
-      bookmarked: false,
-      personalNotes: "",
+      bookmarked: priorBookmarked,
+      personalNotes: priorPersonalNotes,
+      revisionNumber,
+      supersedesReviewId,
+      priorAttestationSha256,
+      lineageCommitment,
       createdAt: new Date(nowMs),
       updatedAt: new Date(nowMs),
     };
@@ -600,6 +801,8 @@ async function processAnalysisJob({
       err.validationErrors = validation.errors;
       throw err;
     }
+
+    heartbeat.assertLeaseHealthy();
 
     const attestationTtlMs = Number(signerConfig.ttlMs || DEFAULT_ATTESTATION_TTL_MS);
     const attestation = signAttestationFn(
@@ -651,18 +854,13 @@ async function processAnalysisJob({
       ) {
         throw makeCodedError("LEASE_LOST", "Lease generation or owner mismatch during Phase 3 finalization");
       }
-      if (leasedJob.revalidationOfReviewId) {
-        const existingReview = await tx.get(reviewPath);
-        if (existingReview && existingReview.userId === userId) {
-          reviewDoc.bookmarked = Boolean(existingReview.bookmarked);
-          reviewDoc.personalNotes = String(existingReview.personalNotes || "");
-          reviewDoc.createdAt = existingReview.createdAt || reviewDoc.createdAt;
-        }
-      }
       tx.set(reviewPath, reviewDoc);
       tx.update(jobPath, {
         status: "COMPLETED",
         reviewId,
+        supersedesReviewId: supersedesReviewId || null,
+        revisionNumber,
+        lineageCommitment: lineageCommitment || null,
         attestedAt: new Date(nowMs),
         completedAt: new Date(nowMs),
         updatedAt: new Date(nowMs),
@@ -671,9 +869,25 @@ async function processAnalysisJob({
     });
 
     if (idempotentReplay) {
-      return { status: "ALREADY_COMPLETED", idempotent: true, reviewId };
+      return {
+        status: "ALREADY_COMPLETED",
+        idempotent: true,
+        reviewId,
+        supersedesReviewId: supersedesReviewId || null,
+        revisionNumber,
+      };
     }
-    return { status: "COMPLETED", reviewId, attestation, reviewDoc, leaseGeneration: leasedJob.leaseGeneration };
+    return {
+      status: "COMPLETED",
+      reviewId,
+      supersedesReviewId: supersedesReviewId || null,
+      revisionNumber,
+      lineageCommitment: lineageCommitment || null,
+      attestation,
+      reviewDoc,
+      leaseGeneration: leasedJob.leaseGeneration,
+      heartbeatCount: heartbeat.getHeartbeatCount(),
+    };
   } catch (err) {
     const { errorCode, errorMessage, retryable } = classifyWorkerError(err);
     const canRetry =
@@ -760,85 +974,132 @@ async function processAnalysisJob({
       errorMessage,
       validationErrors: Array.isArray(err.validationErrors) ? err.validationErrors : undefined,
     };
+  } finally {
+    heartbeat.stop();
   }
 }
 
 /**
  * Scheduled reaper that atomically recovers stranded RUNNING jobs whose `leaseExpiresAt <= nowMs`.
+ * Supports paginated scanning across multiple pages (`fetchPagePaths`) and returns backlog health metrics.
  */
 async function reapStaleRunningJobs({
   store,
-  candidateJobPaths,
-  reaperId = "paper-critic-reaper-v2",
+  candidateJobPaths = null,
+  fetchPagePaths = null,
+  pageSize = 100,
+  maxPages = 10,
+  slaMaxStaleLeaseAgeMs = 15 * 60 * 1000,
+  reaperId = "paper-critic-reaper-v3",
   retryBaseDelayMs = DEFAULT_RETRY_BASE_DELAY_MS,
   nowMs = Date.now(),
 }) {
-  const summary = { inspected: 0, requeued: 0, failed: 0, skippedActive: 0 };
-  for (const jobPath of candidateJobPaths) {
-    summary.inspected++;
-    await store.runTransaction(async (tx) => {
-      const job = await tx.get(jobPath);
-      if (!job || job.status !== "RUNNING") return;
-      const leaseExpiresAtMs = toMillis(job.leaseExpiresAt);
-      if (leaseExpiresAtMs > nowMs) {
-        summary.skippedActive++;
-        return;
-      }
-      const attempts = Number(job.attemptCount || 0);
-      const jobExpired = !(toMillis(job.expiresAt) > nowMs);
-      const existingEvents = Array.isArray(job.recoveryEvents) ? job.recoveryEvents : [];
-      if (attempts >= MAX_ATTEMPTS || jobExpired) {
-        const errorCode = jobExpired ? "JOB_EXPIRED" : "MAX_ATTEMPTS_EXCEEDED";
-        tx.update(jobPath, {
-          status: "FAILED",
-          errorCode,
-          errorMessage: sanitizeWorkerError({ code: errorCode }).errorMessage,
-          recoveryEvents: [
-            ...existingEvents,
-            {
-              type: "STALE_LEASE_EXHAUSTED",
-              previousLeaseOwner: job.leaseOwner || "unknown",
-              leaseGeneration: Number(job.leaseGeneration || 0),
-              reaperId,
-              attemptCount: attempts,
-              atMs: nowMs,
-            },
-          ],
-          failedAt: new Date(nowMs),
-          updatedAt: new Date(nowMs),
-        });
-        summary.failed++;
-      } else {
-        const backoffMs = computeExponentialBackoffMs(attempts, retryBaseDelayMs);
-        tx.update(jobPath, {
-          status: "PENDING",
-          leaseOwner: null,
-          leaseExpiresAt: null,
-          nextRetryAt: new Date(nowMs + backoffMs),
-          recoveryEvents: [
-            ...existingEvents,
-            {
-              type: "STALE_LEASE_REQUEUED",
-              previousLeaseOwner: job.leaseOwner || "unknown",
-              leaseGeneration: Number(job.leaseGeneration || 0),
-              reaperId,
-              attemptCount: attempts,
-              nextRetryAtMs: nowMs + backoffMs,
-              atMs: nowMs,
-            },
-          ],
-          updatedAt: new Date(nowMs),
-        });
-        summary.requeued++;
-      }
-    });
+  const summary = {
+    inspected: 0,
+    requeued: 0,
+    failed: 0,
+    skippedActive: 0,
+    pagesScanned: 0,
+    oldestOutstandingAgeMs: 0,
+    oldestStaleAgeMs: 0,
+    slaBreached: false,
+  };
+
+  const pages = [];
+  if (typeof fetchPagePaths === "function") {
+    let cursor = null;
+    for (let p = 0; p < maxPages; p++) {
+      const pageResult = await fetchPagePaths(pageSize, cursor);
+      const paths = Array.isArray(pageResult) ? pageResult : Array.isArray(pageResult?.paths) ? pageResult.paths : [];
+      if (paths.length === 0) break;
+      pages.push(paths);
+      summary.pagesScanned++;
+      cursor = pageResult?.nextCursor || null;
+      if (!cursor || paths.length < pageSize) break;
+    }
+  } else if (Array.isArray(candidateJobPaths)) {
+    for (let i = 0; i < candidateJobPaths.length; i += pageSize) {
+      pages.push(candidateJobPaths.slice(i, i + pageSize));
+      summary.pagesScanned++;
+      if (summary.pagesScanned >= maxPages) break;
+    }
   }
+
+  for (const pagePaths of pages) {
+    for (const jobPath of pagePaths) {
+      summary.inspected++;
+      await store.runTransaction(async (tx) => {
+        const job = await tx.get(jobPath);
+        if (!job || job.status !== "RUNNING") return;
+        const leaseExpiresAtMs = toMillis(job.leaseExpiresAt);
+        if (leaseExpiresAtMs > nowMs) {
+          summary.skippedActive++;
+          return;
+        }
+        const staleAgeMs = Math.max(0, nowMs - leaseExpiresAtMs);
+        if (staleAgeMs > summary.oldestOutstandingAgeMs) {
+          summary.oldestOutstandingAgeMs = staleAgeMs;
+          summary.oldestStaleAgeMs = staleAgeMs;
+        }
+        const attempts = Number(job.attemptCount || 0);
+        const jobExpired = !(toMillis(job.expiresAt) > nowMs);
+        const existingEvents = Array.isArray(job.recoveryEvents) ? job.recoveryEvents : [];
+        if (attempts >= MAX_ATTEMPTS || jobExpired) {
+          const errorCode = jobExpired ? "JOB_EXPIRED" : "MAX_ATTEMPTS_EXCEEDED";
+          tx.update(jobPath, {
+            status: "FAILED",
+            errorCode,
+            errorMessage: sanitizeWorkerError({ code: errorCode }).errorMessage,
+            recoveryEvents: [
+              ...existingEvents,
+              {
+                type: "STALE_LEASE_EXHAUSTED",
+                previousLeaseOwner: job.leaseOwner || "unknown",
+                leaseGeneration: Number(job.leaseGeneration || 0),
+                reaperId,
+                attemptCount: attempts,
+                atMs: nowMs,
+              },
+            ],
+            failedAt: new Date(nowMs),
+            updatedAt: new Date(nowMs),
+          });
+          summary.failed++;
+        } else {
+          const backoffMs = computeExponentialBackoffMs(attempts, retryBaseDelayMs);
+          tx.update(jobPath, {
+            status: "PENDING",
+            leaseOwner: null,
+            leaseExpiresAt: null,
+            nextRetryAt: new Date(nowMs + backoffMs),
+            recoveryEvents: [
+              ...existingEvents,
+              {
+                type: "STALE_LEASE_REQUEUED",
+                previousLeaseOwner: job.leaseOwner || "unknown",
+                leaseGeneration: Number(job.leaseGeneration || 0),
+                reaperId,
+                attemptCount: attempts,
+                nextRetryAtMs: nowMs + backoffMs,
+                atMs: nowMs,
+              },
+            ],
+            updatedAt: new Date(nowMs),
+          });
+          summary.requeued++;
+        }
+      });
+    }
+  }
+
+  summary.slaBreached = summary.oldestOutstandingAgeMs > slaMaxStaleLeaseAgeMs;
   return summary;
 }
 
 module.exports = {
   processAnalysisJob,
   extendJobLease,
+  startPeriodicLeaseHeartbeat,
   reapStaleRunningJobs,
   validateJobPreconditions,
   classifyWorkerError,
@@ -847,5 +1108,7 @@ module.exports = {
   MAX_CONSENT_AGE_MS,
   MAX_ATTEMPTS,
   DEFAULT_LEASE_DURATION_MS,
+  DEFAULT_HEARTBEAT_INTERVAL_MS,
+  DEFAULT_MAX_EXECUTION_DEADLINE_MS,
   DEFAULT_RETRY_BASE_DELAY_MS,
 };

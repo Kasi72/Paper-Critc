@@ -25,6 +25,10 @@ const DATABASE_ID =
   process.env.PAPER_CRITIC_DATABASE_ID ||
   "ai-studio-android-papercri-b7c56eb2-1b60-463f-b289-9f634f00fb9e";
 
+function getServerConfiguredBucketName(env = process.env) {
+  return String(env.PAPER_CRITIC_PRIVATE_BUCKET || "").trim();
+}
+
 function createAdminStore(db) {
   return {
     async runTransaction(fn) {
@@ -47,13 +51,38 @@ function createAdminStore(db) {
         return fn(wrapper);
       });
     },
+    async listDocuments(collectionPath) {
+      const snap = await db.collection(collectionPath).limit(500).get();
+      return snap.docs.map((d) => ({
+        path: `${collectionPath}/${d.id}`,
+        data: d.data(),
+      }));
+    },
   };
 }
 
-function createFirebaseStorageObjectStore(storage = admin.storage()) {
+/**
+ * Creates a Firebase Cloud Storage adapter strictly bound to the server-configured private bucket.
+ * Rejects any attempt to access a bucket name that disagrees with `PAPER_CRITIC_PRIVATE_BUCKET`.
+ */
+function createFirebaseStorageObjectStore(
+  storage = admin.storage(),
+  configuredBucketName = getServerConfiguredBucketName()
+) {
+  const resolveServerBucket = (requestedBucket = "") => {
+    const serverBucket = String(configuredBucketName || getServerConfiguredBucketName()).trim();
+    const reqTrimmed = String(requestedBucket || "").trim();
+    if (reqTrimmed && serverBucket && reqTrimmed !== serverBucket) {
+      const err = new Error(`Bucket '${reqTrimmed}' disagrees with server-configured bucket '${serverBucket}'`);
+      err.code = "INVALID_STORAGE_BUCKET";
+      throw err;
+    }
+    return serverBucket ? storage.bucket(serverBucket) : storage.bucket();
+  };
+
   return {
-    async readUtf8(objectPath, bucketName = "") {
-      const bucket = bucketName ? storage.bucket(bucketName) : storage.bucket();
+    async readObjectWithMetadata(objectPath, bucketName = "") {
+      const bucket = resolveServerBucket(bucketName);
       const file = bucket.file(objectPath);
       const [exists] = await file.exists();
       if (!exists) {
@@ -61,11 +90,24 @@ function createFirebaseStorageObjectStore(storage = admin.storage()) {
         err.code = "OBJECT_NOT_FOUND";
         throw err;
       }
+      const [metadata] = typeof file.getMetadata === "function" ? await file.getMetadata() : [{}];
       const [buf] = await file.download();
-      return buf.toString("utf8");
+      const content = buf.toString("utf8");
+      const sha = sha256Hex(content);
+      return {
+        content,
+        generation: Number(metadata?.generation || 1),
+        etag: String(metadata?.etag || `etag_1_${sha.slice(0, 32)}`),
+        byteSize: buf.byteLength,
+        sha256Hex: sha,
+      };
+    },
+    async readUtf8(objectPath, bucketName = "") {
+      const res = await this.readObjectWithMetadata(objectPath, bucketName);
+      return res.content;
     },
     async deleteObject(objectPath, bucketName = "") {
-      const bucket = bucketName ? storage.bucket(bucketName) : storage.bucket();
+      const bucket = resolveServerBucket(bucketName);
       const file = bucket.file(objectPath);
       await file.delete({ ignoreNotFound: true });
     },
@@ -116,20 +158,21 @@ function buildPublicKeyManifest(env = process.env, nowMs = Date.now()) {
     const isRevoked = Boolean(entry.revoked) || revokedSet.has(entry.keyId);
     if (isRevoked) revokedSet.add(entry.keyId);
     const status = isRevoked ? "REVOKED" : entry.keyId === activeKeyId ? "ACTIVE" : entry.status || "RETIRED";
+    const defaultNotBeforeMs = nowMs - 30 * 24 * 60 * 60 * 1000;
+    const defaultNotAfterMs = nowMs + 365 * 24 * 60 * 60 * 1000;
     keyMap.set(entry.keyId, {
       keyId: String(entry.keyId).trim(),
       issuer: String(entry.issuer || issuer).trim(),
       algorithm: "SHA256withECDSA",
       status,
       spkiPublicKeyBase64: String(entry.spkiPublicKeyBase64).replace(/\s+/g, ""),
-      notBeforeMs: Number(entry.notBeforeMs || 1700000000000),
-      notAfterMs: Number(entry.notAfterMs || 2208988800000),
+      notBeforeMs: Number(entry.notBeforeMs || defaultNotBeforeMs),
+      notAfterMs: Number(entry.notAfterMs || defaultNotAfterMs),
       rotatedAtMs: entry.rotatedAtMs ? Number(entry.rotatedAtMs) : null,
       revoked: isRevoked,
     });
   };
 
-  // Optional JSON array of active/retired/revoked public keys for zero-downtime key rotation
   for (const jsonEnvName of ["ATTESTATION_KEYRING_JSON", "ATTESTATION_SECONDARY_PUBLIC_KEYS_JSON"]) {
     const rawJson = String(env[jsonEnvName] || "").trim();
     if (rawJson) {
@@ -138,12 +181,11 @@ function buildPublicKeyManifest(env = process.env, nowMs = Date.now()) {
         const list = Array.isArray(parsed) ? parsed : Array.isArray(parsed.keys) ? parsed.keys : [];
         for (const item of list) registerKey(item);
       } catch {
-        // Fail-safe: ignore malformed optional secondary keyring JSON rather than crashing manifest generation
+        // Ignore malformed optional secondary keyring JSON rather than crashing manifest generation
       }
     }
   }
 
-  // Primary active key from explicit SPKI or derived from Secret Manager PEM
   if (env.ATTESTATION_PUBLIC_KEY_SPKI_B64) {
     registerKey({
       keyId: activeKeyId,
@@ -201,11 +243,73 @@ function buildPublicKeyManifest(env = process.env, nowMs = Date.now()) {
   };
 }
 
-function verifyPublicKeyManifestSignature(manifest, trustedSpkiBase64) {
-  if (!manifest || !manifest.manifestSignatureHex || !trustedSpkiBase64) return false;
+/**
+ * Verifies the ECDSA signature AND full key-identity/status/validity/revocation/ETag bindings of
+ * a public key manifest:
+ * - `manifest.manifestSigningKeyId` must be non-empty, equal `manifest.activeKeyId` (and optional
+ *   `options.expectedKeyId`), and resolve to a key entry in `manifest.keys`.
+ * - The signing key entry must have `status === "ACTIVE"`, `revoked === false`, not appear in
+ *   `manifest.revokedKeyIds`, match `manifest.issuer` (and optional `options.expectedIssuer`),
+ *   have `spkiPublicKeyBase64` matching `trustedSpkiBase64`, and be within `[notBeforeMs, notAfterMs]`.
+ * - `manifest.etag` must equal `sha256Hex(canonicalPayload).slice(0, 32)`.
+ */
+function verifyPublicKeyManifestSignature(manifest, trustedSpkiBase64, optionsOrNowMs = {}) {
+  const options =
+    typeof optionsOrNowMs === "number"
+      ? { nowMs: optionsOrNowMs }
+      : optionsOrNowMs && typeof optionsOrNowMs === "object"
+        ? optionsOrNowMs
+        : {};
+  if (
+    !manifest ||
+    typeof manifest !== "object" ||
+    !manifest.manifestSignatureHex ||
+    !manifest.manifestSigningKeyId ||
+    !trustedSpkiBase64 ||
+    !Array.isArray(manifest.keys)
+  ) {
+    return false;
+  }
   try {
+    const signingKeyId = String(manifest.manifestSigningKeyId || "").trim();
+    if (!signingKeyId || signingKeyId !== String(manifest.activeKeyId || "").trim()) {
+      return false;
+    }
+    if (options.expectedKeyId && signingKeyId !== String(options.expectedKeyId).trim()) {
+      return false;
+    }
+    if (options.expectedIssuer && String(manifest.issuer || "").trim() !== String(options.expectedIssuer).trim()) {
+      return false;
+    }
+    if (Array.isArray(manifest.revokedKeyIds) && manifest.revokedKeyIds.includes(signingKeyId)) {
+      return false;
+    }
+
+    const signingKey = manifest.keys.find((k) => k && k.keyId === signingKeyId);
+    if (!signingKey) return false;
+    if (signingKey.revoked === true || signingKey.status !== "ACTIVE") return false;
+    if (String(signingKey.issuer || "").trim() !== String(manifest.issuer || "").trim()) return false;
+
+    const checkTimeMs = Number(options.nowMs ?? manifest.publishedAtMs ?? Date.now());
+    const notBeforeMs = Number(signingKey.notBeforeMs || 0);
+    const notAfterMs = Number(signingKey.notAfterMs || Number.MAX_SAFE_INTEGER);
+    if (checkTimeMs < notBeforeMs || checkTimeMs > notAfterMs) {
+      return false;
+    }
+
+    const normalizedTrustedSpki = String(trustedSpkiBase64).replace(/\s+/g, "");
+    const normalizedManifestKeySpki = String(signingKey.spkiPublicKeyBase64 || "").replace(/\s+/g, "");
+    if (!normalizedTrustedSpki || normalizedTrustedSpki !== normalizedManifestKeySpki) {
+      return false;
+    }
+
     const canonicalPayload = buildCanonicalManifestSigningPayload(manifest);
-    const spkiDer = Buffer.from(String(trustedSpkiBase64).replace(/\s+/g, ""), "base64");
+    const expectedEtag = sha256Hex(canonicalPayload).slice(0, 32);
+    if (String(manifest.etag || "") !== expectedEtag) {
+      return false;
+    }
+
+    const spkiDer = Buffer.from(normalizedTrustedSpki, "base64");
     const pubKey = crypto.createPublicKey({ key: spkiDer, format: "der", type: "spki" });
     const verifier = crypto.createVerify("SHA256");
     verifier.update(Buffer.from(canonicalPayload, "utf8"));
@@ -244,7 +348,8 @@ exports.onAnalysisJobCreated = onDocumentCreated(
     const { userId, jobId } = event.params;
     const db = getFirestore(admin.app(), DATABASE_ID);
     const store = createAdminStore(db);
-    const objectStore = createFirebaseStorageObjectStore();
+    const serverBucketName = getServerConfiguredBucketName();
+    const objectStore = createFirebaseStorageObjectStore(admin.storage(), serverBucketName);
 
     const signerConfig = {
       privateKeyPem: process.env.ATTESTATION_PRIVATE_KEY_PEM || "",
@@ -262,13 +367,14 @@ exports.onAnalysisJobCreated = onDocumentCreated(
       jobId,
       workerId,
       signerConfig,
+      serverBucketName,
       runRefereeAdjudication: runServerRefereeAdjudication,
     });
   }
 );
 
 /**
- * Scheduled stale-lease reaper: scans `analysis_jobs` stuck in `RUNNING` past `leaseExpiresAt`
+ * Scheduled stale-lease reaper: paginates across `analysis_jobs` stuck in `RUNNING` past `leaseExpiresAt`
  * and atomically requeues with exponential backoff (if attempts remain) or marks FAILED.
  */
 exports.reapExpiredAnalysisJobs = onSchedule(
@@ -280,17 +386,25 @@ exports.reapExpiredAnalysisJobs = onSchedule(
     const db = getFirestore(admin.app(), DATABASE_ID);
     const store = createAdminStore(db);
     const nowMs = Date.now();
-    const staleSnap = await db
-      .collectionGroup("analysis_jobs")
-      .where("status", "==", "RUNNING")
-      .where("leaseExpiresAt", "<=", new Date(nowMs))
-      .limit(100)
-      .get();
-
-    const candidateJobPaths = staleSnap.docs.map((d) => d.ref.path);
     return reapStaleRunningJobs({
       store,
-      candidateJobPaths,
+      pageSize: 100,
+      maxPages: 10,
+      fetchPagePaths: async (pageSize, cursor) => {
+        let query = db
+          .collectionGroup("analysis_jobs")
+          .where("status", "==", "RUNNING")
+          .where("leaseExpiresAt", "<=", new Date(nowMs))
+          .limit(pageSize);
+        if (cursor) {
+          query = query.startAfter(cursor);
+        }
+        const snap = await query.get();
+        return {
+          paths: snap.docs.map((d) => d.ref.path),
+          nextCursor: snap.docs.length > 0 ? snap.docs[snap.docs.length - 1] : null,
+        };
+      },
       reaperId: `gcf-reaper-${process.env.K_REVISION || "local"}`,
       nowMs,
     });
@@ -298,8 +412,9 @@ exports.reapExpiredAnalysisJobs = onSchedule(
 );
 
 /**
- * Scheduled retention purge worker: deletes expired `manuscript_uploads` and backing private
- * storage objects past `retentionDeleteAfter` and records immutable `deletion_audit_logs`.
+ * Scheduled retention purge worker: paginates across expired `manuscript_uploads` past `retentionDeleteAfter`,
+ * cascade-deletes the entire manuscript-linked retention graph (storage objects, blobs, sessions,
+ * consent records, analysis jobs, nonces, reviews, and chunks), and records immutable `deletion_audit_logs`.
  */
 exports.purgeExpiredArtifacts = onSchedule(
   {
@@ -309,19 +424,29 @@ exports.purgeExpiredArtifacts = onSchedule(
   async () => {
     const db = getFirestore(admin.app(), DATABASE_ID);
     const store = createAdminStore(db);
-    const objectStore = createFirebaseStorageObjectStore();
+    const serverBucketName = getServerConfiguredBucketName();
+    const objectStore = createFirebaseStorageObjectStore(admin.storage(), serverBucketName);
     const nowMs = Date.now();
-    const expiredSnap = await db
-      .collectionGroup("manuscript_uploads")
-      .where("retentionDeleteAfter", "<=", new Date(nowMs))
-      .limit(100)
-      .get();
-
-    const candidateUploadPaths = expiredSnap.docs.map((d) => d.ref.path);
     return purgeExpiredManuscriptUploads({
       store,
       objectStore,
-      candidateUploadPaths,
+      serverBucketName,
+      pageSize: 100,
+      maxPages: 10,
+      fetchPagePaths: async (pageSize, cursor) => {
+        let query = db
+          .collectionGroup("manuscript_uploads")
+          .where("retentionDeleteAfter", "<=", new Date(nowMs))
+          .limit(pageSize);
+        if (cursor) {
+          query = query.startAfter(cursor);
+        }
+        const snap = await query.get();
+        return {
+          paths: snap.docs.map((d) => d.ref.path),
+          nextCursor: snap.docs.length > 0 ? snap.docs[snap.docs.length - 1] : null,
+        };
+      },
       purgerId: `gcf-purger-${process.env.K_REVISION || "local"}`,
       nowMs,
     });
@@ -349,6 +474,7 @@ exports.processAnalysisJob = exports.onAnalysisJobCreated;
 
 exports._internals = {
   DATABASE_ID,
+  getServerConfiguredBucketName,
   createAdminStore,
   createFirebaseStorageObjectStore,
   buildPublicKeyManifest,

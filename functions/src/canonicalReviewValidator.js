@@ -268,7 +268,7 @@ function validateCanonicalReviewBeforeSigning({
     errors.push(`Invalid reviewMode:refereeDecision:verdict pairing '${combo}'.`);
   }
 
-  // 4. Score ranges & exact composite recomputation
+  // 4. Score ranges & automated screening signal enforcement
   const scoreFields = [
     "methodologyScore",
     "significanceScore",
@@ -277,10 +277,16 @@ function validateCanonicalReviewBeforeSigning({
     "mathRigorScore",
     "reproducibilityScore",
   ];
+  const expertGatePassed = Boolean(humanAdjudicationVerified && externalBenchmarkValidated);
   const isUnassessed = reviewDoc.verdict === "INSUFFICIENT_EVIDENCE_FOR_ASSESSMENT";
-  if (isUnassessed) {
+
+  if (!expertGatePassed || isUnassessed) {
     if (reviewDoc.credibilityScore !== 0 || scoreFields.some((f) => reviewDoc[f] !== 0)) {
-      errors.push("Unassessed verdict requires all rubric and composite scores to equal 0.");
+      errors.push(
+        isUnassessed
+          ? "Unassessed verdict requires all rubric and composite scores to equal 0."
+          : "Automated screening outputs cannot emit calibrated 1..10 rubric scores or a composite credibilityScore (all must equal 0 / SCREENING_SIGNALS_ONLY) without external benchmark validation and human adjudication."
+      );
     }
   } else {
     let allIntsInRange = true;
@@ -326,7 +332,6 @@ function validateCanonicalReviewBeforeSigning({
   if (reviewDoc.validationStatus === "VERIFIED" && !verifiedDecisions.has(reviewDoc.refereeDecision)) {
     errors.push(`validationStatus=VERIFIED is incompatible with refereeDecision='${reviewDoc.refereeDecision}'.`);
   }
-  const expertGatePassed = Boolean(humanAdjudicationVerified && externalBenchmarkValidated);
   if (!expertGatePassed) {
     if (reviewDoc.validationStatus === "VERIFIED") {
       errors.push("Automated screening cannot emit validationStatus=VERIFIED without blinded external validation and human adjudication.");
@@ -344,7 +349,7 @@ function validateCanonicalReviewBeforeSigning({
   const coverage = parseJsonStrict(reviewDoc.refereeCoverageJson, "object", "refereeCoverageJson", errors);
   const auditEntries = parseJsonStrict(reviewDoc.auditLogJson, "array", "auditLogJson", errors);
 
-  // 7. Findings ledger: strict evidenceState enforcement + full-field anchor validation
+  // 7. Findings ledger: strict evidenceState enforcement + full-field anchor validation + statistical screen semantics
   if (findings) {
     if (findings.length === 0) {
       errors.push("Attested review cannot have an empty structuredFindingsJson ledger.");
@@ -366,6 +371,21 @@ function validateCanonicalReviewBeforeSigning({
       }
       if (!expertGatePassed && f.status === "VERIFIED") {
         errors.push(`Finding '${f.id}' cannot emit status='VERIFIED' from automated screening without human adjudication.`);
+      }
+
+      if (evidenceState === EVIDENCE_STATES.ARITHMETIC_RECONSTRUCTED && f.screenType !== undefined) {
+        if (f.screenType !== "ARITHMETIC_CONSISTENCY_SCREEN") {
+          errors.push(`Arithmetic finding '${f.id}' must use screenType='ARITHMETIC_CONSISTENCY_SCREEN'.`);
+        }
+        if (!Array.isArray(f.assumptions) || f.assumptions.length === 0) {
+          errors.push(`Arithmetic finding '${f.id}' must declare non-empty statistical assumptions.`);
+        }
+        if (
+          (f.severity === "CRITICAL" || f.severity === "MAJOR" || f.outcome === "INDETERMINATE") &&
+          f.humanReviewRequired !== true
+        ) {
+          errors.push(`Arithmetic finding '${f.id}' (${f.severity}/${f.outcome}) must set humanReviewRequired=true.`);
+        }
       }
 
       const anchors = Array.isArray(f.supportingEvidence) ? f.supportingEvidence : [];
@@ -477,6 +497,9 @@ function validateCanonicalReviewBeforeSigning({
     }
     if (String(manifest.consentRecordPath || "") !== String(job.consentRecordPath || "")) {
       errors.push("Manifest consentRecordPath does not match job.consentRecordPath.");
+    }
+    if (manifest.consentReviewMode && String(manifest.consentReviewMode) !== String(job.reviewMode || "")) {
+      errors.push("Manifest consentReviewMode does not match job.reviewMode.");
     }
     if (auditEntries) {
       const chainResult = verifyServerAuditChain(

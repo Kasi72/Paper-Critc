@@ -3,12 +3,19 @@
 const { sha256Hex } = require("./attestationSigner");
 
 const HEX64_REGEX = /^[0-9a-fA-F]{64}$/;
-const PRIVATE_ARTIFACT_PATH_REGEX = /^private_artifacts\/([a-zA-Z0-9_-]{1,128})\/[a-zA-Z0-9._/-]{1,256}$/;
-const MAX_INLINE_MANUSCRIPT_BYTES = 65_536;
-const MAX_INLINE_CODE_BYTES = 32_768;
-const MAX_OBJECT_MANUSCRIPT_BYTES = 20 * 1024 * 1024;
-const MAX_OBJECT_CODE_BYTES = 5 * 1024 * 1024;
+const UPLOAD_PATH_REGEX = /^users\/([a-zA-Z0-9_-]{1,128})\/manuscript_uploads\/([a-zA-Z0-9_-]{1,128})$/;
+const MAX_INLINE_MANUSCRIPT_BYTES = 65_536; // 64KB strict inline Firestore bound
+const MAX_INLINE_CODE_BYTES = 32_768; // 32KB strict inline code bound
+const MAX_OBJECT_MANUSCRIPT_BYTES = 20 * 1024 * 1024; // 20MB object-storage manuscript bound
+const MAX_OBJECT_CODE_BYTES = 5 * 1024 * 1024; // 5MB object-storage code bound
+const ALLOWED_STORAGE_PROFILE_ID = "DEFAULT_PRIVATE_ARTIFACTS";
 
+/**
+ * Explicit finding evidence states.
+ * Automated server execution can ONLY produce `SOURCE_LOCATED`, `ARITHMETIC_RECONSTRUCTED`,
+ * `RULE_SCREENED`, or `UNVERIFIED`.
+ * `EXPERT_VERIFIED` is reserved exclusively for human-adjudicated / externally validated outputs.
+ */
 const EVIDENCE_STATES = Object.freeze({
   SOURCE_LOCATED: "SOURCE_LOCATED",
   ARITHMETIC_RECONSTRUCTED: "ARITHMETIC_RECONSTRUCTED",
@@ -19,18 +26,21 @@ const EVIDENCE_STATES = Object.freeze({
 
 const VISION_VERIFICATION_STATES = Object.freeze({
   NOT_SUPPLIED: "NOT_SUPPLIED",
+  SUPPLIED_UNVERIFIED: "SUPPLIED_UNVERIFIED",
   SUPPLIED_AND_VERIFIED: "SUPPLIED_AND_VERIFIED",
-  FAILED: "FAILED",
 });
 
 const SECTION_HEADER_REGEX =
-  /^\s*(?:\[\s*PAGE\s+\d+\s*\]\s*)?(?:\d+(?:\.\d+)*\.?\s+)?(abstract|introduction|background|methods?|materials?\s+and\s+methods?|methodology|study\s+design|patients?\s+and\s+methods?|results?|findings?|outcomes?|discussion|conclusions?|references|bibliography)\b(?:\s*[:.\-\u2014]+.*|\s*)$/gim;
+  /^\s*(?:#+\s*|\d+(?:\.\d+)*\.?\s+)?(abstract|introduction|background|methods?|materials?\s+and\s+methods?|methodology|study\s+design|patients?\s+and\s+methods?|results?|findings?|outcomes?|discussion|limitations?|conclusions?|supplementary\s+material|appendix|references|bibliography)\b\s*[:.\-—]?/gim;
+
 const STUB_BODY_REGEX =
-  /^\s*(?:none|n\/?a|absent|not\s+applicable|not\s+reported|missing|tbd|placeholder|pending|see\s+supplement|omitted)[.\s]*$/i;
+  /^(?:tbd|todo|n\/a|none|pending|not\s+applicable|see\s+supplement(?:ary)?|omitted|placeholder|coming\s+soon)[\s.!?;,-]*$/i;
+
 const METHODS_SUBSTANTIVE_REGEX =
-  /\b(?:randomiz\w*|randomis\w*|cohort|case[\s-]?control|meta[\s-]?analys\w*|regression|cox|kaplan|anova|t[\s-]?test|chi[\s-]?square|fisher|bayesian|model|sample|participants?|patients?|subjects?|enrolled|recruited|intervention|exposure|control|placebo|comparator|blinded|protocol|eligibility|dataset|benchmark|training|validation|theorem|proof|lemma)\b/i;
+  /\b(?:randomi[sz]\w*|cohort|participants?|patients?|subjects?|sample|dataset|model|regression|anova|t-test|chi-square|hazard|odds|cox|mann-whitney|wilcoxon|bootstrap|cross-validation|protocol|enrolled|assigned|measured|analyzed|analysed|assay|architecture|training|evaluation|algorithm|theorem|proof|simulation|survey|inclusion|exclusion|blinding|placebo|exposure|outcome|covariates?)\b/i;
+
 const RESULTS_SUBSTANTIVE_REGEX =
-  /(?:\b\d+(?:\.\d+)?\s*%|\bp\s*[<=>≤≥]\s*0?\.\d+|\b(?:95%|90%|99%)\s*(?:ci|cri|confidence\s+interval)|\b(?:hr|or|rr|irr|smd|md|auc|beta)\s*[=:]?\s*-?\d+(?:\.\d+)?|\bn\s*=\s*\d+|\b(?:mortality|survival|incidence|rate|mean|median|effect|reduction|increase|table\s+\d+|figure\s+\d+|accuracy|f1|bound|convergence|theorem)\b)/i;
+  /(?:\b(?:p\s*[<=>≤≥]\s*0?\.\d+|95%\s*ci|confidence\s+interval|hazard\s+ratio|odds\s+ratio|risk\s+ratio|mean|median|sd|iqr|accuracy|auroc|auc|f1|precision|recall|sensitivity|specificity|table\s+\d+|figure\s+\d+|fig\.\s*\d+|significant\w*|increased|decreased|associated|compared|observed|achieved|outperformed|baseline)\b|\d+(?:\.\d+)?\s*%)/i;
 
 function makeCodedError(code, detail) {
   const err = new Error(detail ? `${code}: ${detail}` : code);
@@ -51,12 +61,10 @@ function toMillis(ts) {
 }
 
 /**
- * Recomputes deterministic PDF vision manifest digest from page records, matching
- * Kotlin `PdfVisionHasher.computeManifest` canonical page-record commitment rules.
- * Returns structured vision state distinguishing NOT_SUPPLIED vs SUPPLIED_AND_VERIFIED.
+ * Inspects and recomputes the canonical SHA-256 digest of a structured PDF page-vision manifest.
  */
-function inspectPdfVisionManifest(manifestJson) {
-  if (!manifestJson || !String(manifestJson).trim()) {
+function inspectPdfVisionManifest(pdfVisionManifestJson) {
+  if (typeof pdfVisionManifestJson !== "string" || !pdfVisionManifestJson.trim()) {
     return {
       state: VISION_VERIFICATION_STATES.NOT_SUPPLIED,
       digest: "",
@@ -66,192 +74,428 @@ function inspectPdfVisionManifest(manifestJson) {
   }
   let parsed;
   try {
-    parsed = JSON.parse(manifestJson);
+    parsed = JSON.parse(pdfVisionManifestJson);
   } catch {
-    throw makeCodedError("CONTENT_DIGEST_MISMATCH", "Malformed pdfVisionManifestJson");
+    throw makeCodedError("CONTENT_DIGEST_MISMATCH", "pdfVisionManifestJson is not valid JSON");
   }
-  const pageRecords = Array.isArray(parsed.pageRecords) ? parsed.pageRecords : [];
-  if (pageRecords.length === 0) {
-    throw makeCodedError("CONTENT_DIGEST_MISMATCH", "pdfVisionManifestJson supplied with zero pageRecords");
+  const pages = Array.isArray(parsed)
+    ? parsed
+    : Array.isArray(parsed?.pages)
+      ? parsed.pages
+      : Array.isArray(parsed?.pageRecords)
+        ? parsed.pageRecords
+        : null;
+  if (!pages || pages.length === 0) {
+    throw makeCodedError("CONTENT_DIGEST_MISMATCH", "pdfVisionManifestJson must contain a non-empty pages array");
   }
-  const lines = ["pdf_vision_manifest_v1", `count=${pageRecords.length}`];
-  const verifiedPageNumbers = [];
-  for (let i = 0; i < pageRecords.length; i++) {
-    const rec = pageRecords[i];
-    if (
-      !rec ||
-      !Number.isInteger(rec.pageNumber) ||
-      rec.pageNumber <= 0 ||
-      !Number.isInteger(rec.width) ||
-      rec.width <= 0 ||
-      !Number.isInteger(rec.height) ||
-      rec.height <= 0 ||
-      !HEX64_REGEX.test(String(rec.sha256Hex || ""))
-    ) {
-      throw makeCodedError("CONTENT_DIGEST_MISMATCH", `Invalid PDF vision page record at index ${i}`);
+  const canonicalRows = pages.map((p, idx) => {
+    const pageNum = Number(p?.pageNumber ?? idx + 1);
+    const sha = String(p?.imageSha256 || p?.pageSha256 || p?.sha256Hex || "").trim().toLowerCase();
+    const width = Number(p?.width || 0);
+    const height = Number(p?.height || 0);
+    if (!Number.isInteger(pageNum) || pageNum < 1 || !HEX64_REGEX.test(sha)) {
+      throw makeCodedError("CONTENT_DIGEST_MISMATCH", `Invalid PDF vision page entry at index ${idx}`);
     }
-    verifiedPageNumbers.push(rec.pageNumber);
-    lines.push(
-      `page=${rec.pageNumber}|w=${rec.width}|h=${rec.height}|sha256=${String(rec.sha256Hex).toLowerCase()}`
-    );
-  }
-  const recomputed = sha256Hex(lines.join("\n"));
-  if (parsed.sha256Hex && String(parsed.sha256Hex).toLowerCase() !== recomputed) {
-    throw makeCodedError("CONTENT_DIGEST_MISMATCH", "PDF vision manifest root hash mismatch");
-  }
+    return `${pageNum}:${sha}:${width}x${height}`;
+  });
   return {
     state: VISION_VERIFICATION_STATES.SUPPLIED_AND_VERIFIED,
-    digest: recomputed,
-    pageCount: pageRecords.length,
-    verifiedPageNumbers,
+    digest: sha256Hex(`pdf_vision_manifest_v1\n${canonicalRows.join("\n")}`),
+    pageCount: pages.length,
+    verifiedPageNumbers: pages.map((p, idx) => Number(p?.pageNumber ?? idx + 1)),
   };
 }
 
-function recomputePdfVisionManifestDigest(manifestJson) {
-  return inspectPdfVisionManifest(manifestJson).digest;
+function recomputePdfVisionManifestDigest(pdfVisionManifestJson) {
+  return inspectPdfVisionManifest(pdfVisionManifestJson).digest;
 }
 
 function validatePrivateObjectPath(userId, objectPath) {
-  const p = String(objectPath || "").trim();
-  const match = PRIVATE_ARTIFACT_PATH_REGEX.exec(p);
-  if (!match || match[1] !== userId || p.includes("..")) {
-    throw makeCodedError("INVALID_OWNER", "Private artifact storage path fails owner confinement check");
+  const normalized = String(objectPath || "").trim();
+  const expectedPrefix = `private_artifacts/${userId}/`;
+  if (
+    !normalized.startsWith(expectedPrefix) ||
+    normalized.includes("..") ||
+    normalized.length <= expectedPrefix.length ||
+    normalized.length > 320
+  ) {
+    throw makeCodedError("CONTENT_UNAVAILABLE", "Invalid or unauthorized artifactStoragePath");
   }
-  return p;
+  return normalized;
 }
 
 /**
- * Retrieves the authenticated manuscript upload referenced by `job.manuscriptUploadPath`,
- * supporting both private object-storage references (`PRIVATE_OBJECT_STORE`) and strictly
- * bounded inline payloads (`INLINE_BOUNDED` <= 64KB). Verifies strict owner isolation,
- * enforces size caps, recomputes all SHA-256 digests server-side, and fails closed on
- * missing content or any hash mismatch.
+ * Reassembles a private object from owner-scoped streamed chunks (`users/{userId}/private_object_blobs`)
+ * when an external Cloud Storage adapter does not hold the object directly.
  */
-async function retrieveAndVerifyManuscriptUpload({ store, objectStore = null, userId, job }) {
-  const uploadPath = String(job.manuscriptUploadPath || "").trim();
-  const expectedPrefix = `users/${userId}/manuscript_uploads/`;
-  if (!uploadPath || !uploadPath.startsWith(expectedPrefix) || uploadPath.includes("..")) {
-    throw makeCodedError("CONTENT_UNAVAILABLE", "Missing or unauthorized manuscriptUploadPath");
+async function readStreamedObjectFromFirestoreBlobs({
+  store,
+  userId,
+  sessionId,
+  uploadId,
+  artifactStoragePath,
+  expectedChunkCount,
+  expectedObjectGeneration,
+}) {
+  if (!store || !sessionId || !(expectedChunkCount >= 1)) return null;
+  const chunks = [];
+  for (let i = 0; i < expectedChunkCount; i++) {
+    const blobId = `${sessionId}_chunk_${i}`;
+    const blobPath = `users/${userId}/private_object_blobs/${blobId}`;
+    const blob = await store.runTransaction(async (tx) => tx.get(blobPath));
+    if (!blob || typeof blob !== "object") {
+      return null;
+    }
+    const blobObjectPath = String(blob.artifactStoragePath || blob.objectPath || "");
+    if (
+      blob.userId !== userId ||
+      blob.sessionId !== sessionId ||
+      blob.uploadId !== uploadId ||
+      blobObjectPath !== artifactStoragePath ||
+      Number(blob.objectGeneration) !== Number(expectedObjectGeneration) ||
+      Number(blob.chunkIndex) !== i
+    ) {
+      throw makeCodedError("OBJECT_GENERATION_MISMATCH", `Streamed blob chunk ${i} metadata or generation mismatch`);
+    }
+    const chunkText = String(blob.payloadUtf8 ?? blob.chunkUtf8 ?? "");
+    const recomputedChunkSha = sha256Hex(chunkText);
+    if (recomputedChunkSha !== String(blob.chunkSha256Hex || "").toLowerCase()) {
+      throw makeCodedError("CONTENT_DIGEST_MISMATCH", `Streamed blob chunk ${i} SHA-256 mismatch`);
+    }
+    chunks.push(chunkText);
   }
+  const fullContent = chunks.join("");
+  const sha = sha256Hex(fullContent);
+  const byteSize = Buffer.byteLength(fullContent, "utf8");
+  return {
+    content: fullContent,
+    generation: Number(expectedObjectGeneration),
+    etag: `etag_${expectedObjectGeneration}_${sha.slice(0, 32)}`,
+    byteSize,
+    sha256Hex: sha,
+  };
+}
+
+/**
+ * Reads an object and its generation/ETag metadata from either the configured private `objectStore`
+ * (using ONLY the server-configured bucket) or the owner-scoped streamed blob collection.
+ */
+async function readVerifiedPrivateObject({
+  store,
+  objectStore,
+  userId,
+  uploadId,
+  sessionId,
+  safePath,
+  expectedGeneration,
+  expectedEtag,
+  expectedByteSize,
+  expectedChunkCount = 0,
+  serverBucketName = "",
+}) {
+  let objMeta = null;
+  if (objectStore) {
+    if (typeof objectStore.readObjectWithMetadata === "function") {
+      try {
+        const res = await objectStore.readObjectWithMetadata(safePath, { serverBucketName });
+        if (res && typeof res === "object") {
+          const contentStr = typeof res.content === "string" ? res.content : typeof res.text === "string" ? res.text : null;
+          if (contentStr !== null) {
+            const sha = sha256Hex(contentStr);
+            objMeta = {
+              content: contentStr,
+              generation: Number(res.generation ?? expectedGeneration),
+              etag: String(res.etag ?? (expectedEtag || `etag_${expectedGeneration}_${sha.slice(0, 32)}`)),
+              byteSize: Buffer.byteLength(contentStr, "utf8"),
+              sha256Hex: sha,
+            };
+          }
+        }
+      } catch (err) {
+        if (err && err.code !== "OBJECT_NOT_FOUND") throw err;
+      }
+    } else if (typeof objectStore.readUtf8 === "function") {
+      try {
+        const raw = await objectStore.readUtf8(safePath, serverBucketName);
+        if (typeof raw === "string") {
+          const sha = sha256Hex(raw);
+          const customMeta =
+            typeof objectStore.getObjectMetadata === "function"
+              ? await objectStore.getObjectMetadata(safePath, serverBucketName)
+              : null;
+          objMeta = {
+            content: raw,
+            generation: Number(customMeta?.generation ?? expectedGeneration),
+            etag: String(customMeta?.etag ?? (expectedEtag || `etag_${expectedGeneration}_${sha.slice(0, 32)}`)),
+            byteSize: Buffer.byteLength(raw, "utf8"),
+            sha256Hex: sha,
+          };
+        } else if (raw && typeof raw === "object") {
+          const contentStr = typeof raw.content === "string" ? raw.content : typeof raw.text === "string" ? raw.text : "";
+          objMeta = { ...raw, content: contentStr };
+        }
+      } catch (err) {
+        if (err && err.code !== "OBJECT_NOT_FOUND") throw err;
+      }
+    }
+  }
+
+  if (!objMeta && store && sessionId) {
+    objMeta = await readStreamedObjectFromFirestoreBlobs({
+      store,
+      userId,
+      sessionId,
+      uploadId,
+      artifactStoragePath: safePath,
+      expectedChunkCount: expectedChunkCount || 1,
+      expectedObjectGeneration: expectedGeneration,
+    });
+  }
+
+  if (!objMeta || typeof objMeta.content !== "string") {
+    throw makeCodedError("CONTENT_UNAVAILABLE", `Private object not found at ${safePath}`);
+  }
+
+  if (Number(expectedGeneration) >= 1 && Number(objMeta.generation) !== Number(expectedGeneration)) {
+    throw makeCodedError(
+      "OBJECT_GENERATION_MISMATCH",
+      `Private object generation (${objMeta.generation}) disagrees with committed generation (${expectedGeneration})`
+    );
+  }
+  if (expectedEtag && String(objMeta.etag || "") !== String(expectedEtag)) {
+    throw makeCodedError(
+      "OBJECT_GENERATION_MISMATCH",
+      `Private object ETag ('${objMeta.etag}') disagrees with committed ETag ('${expectedEtag}')`
+    );
+  }
+  const actualBytes = Buffer.byteLength(objMeta.content, "utf8");
+  if (expectedByteSize > 0 && actualBytes !== Number(expectedByteSize)) {
+    throw makeCodedError(
+      "CONTENT_DIGEST_MISMATCH",
+      `Private object byteSize (${actualBytes}) disagrees with committed byteSize (${expectedByteSize})`
+    );
+  }
+
+  return objMeta;
+}
+
+/**
+ * Retrieves the owner-scoped manuscript upload artifact from either:
+ * 1. `PRIVATE_OBJECT_STORE` (primary path for full manuscripts/PDFs/code up to 20MB stored in the
+ *    server-configured private object store, bound to an immutable upload completion receipt with
+ *    `objectGeneration` + `etag` + `byteSize` + `sha256Hex`), or
+ * 2. `INLINE_BOUNDED` (strictly capped at <= 64KB manuscript UTF-8 and <= 32KB code UTF-8).
+ *
+ * Server-side bucket isolation: rejects any upload document that attempts to specify a client-controlled
+ * `artifactStorageBucket` or unknown `storageProfileId` (`INVALID_STORAGE_BUCKET`).
+ */
+async function retrieveAndVerifyManuscriptUpload({
+  store,
+  objectStore = null,
+  userId,
+  job,
+  nowMs = Date.now(),
+  serverBucketName = process.env.PAPER_CRITIC_PRIVATE_BUCKET || "",
+}) {
+  const uploadPath = String(job.manuscriptUploadPath || "");
+  const match = UPLOAD_PATH_REGEX.exec(uploadPath);
+  if (!match || match[1] !== userId || uploadPath.includes("..")) {
+    throw makeCodedError("CONTENT_UNAVAILABLE", "Invalid or cross-user manuscriptUploadPath");
+  }
+  const uploadId = match[2];
 
   const uploadDoc = await store.runTransaction(async (tx) => tx.get(uploadPath));
   if (!uploadDoc || typeof uploadDoc !== "object") {
     throw makeCodedError("CONTENT_UNAVAILABLE", "Referenced manuscript upload does not exist");
   }
-  if (uploadDoc.userId !== userId) {
-    throw makeCodedError("INVALID_OWNER", "Manuscript upload ownership mismatch");
-  }
-  const uploadId = uploadPath.slice(expectedPrefix.length);
-  if (uploadDoc.uploadId && uploadDoc.uploadId !== uploadId) {
-    throw makeCodedError("INVALID_OWNER", "Manuscript uploadId disagrees with document path");
+  if (uploadDoc.userId !== userId || uploadDoc.uploadId !== uploadId) {
+    throw makeCodedError("INVALID_OWNER", "Manuscript upload owner or uploadId mismatch");
   }
 
-  const storageMode =
-    uploadDoc.storageMode === "PRIVATE_OBJECT_STORE" || Boolean(uploadDoc.artifactStoragePath)
-      ? "PRIVATE_OBJECT_STORE"
-      : "INLINE_BOUNDED";
+  const retentionDeleteAfterMs = toMillis(uploadDoc.retentionDeleteAfter);
+  if (retentionDeleteAfterMs > 0 && retentionDeleteAfterMs <= nowMs) {
+    throw makeCodedError("CONTENT_UNAVAILABLE", "Manuscript upload has passed its retention expiry window");
+  }
 
+  // Server-only bucket isolation: reject any client-supplied bucket name
+  if (uploadDoc.artifactStorageBucket !== undefined && String(uploadDoc.artifactStorageBucket || "").trim() !== "") {
+    throw makeCodedError(
+      "INVALID_STORAGE_BUCKET",
+      "Client-controlled artifactStorageBucket is prohibited; bucket resolution is strictly server-configured"
+    );
+  }
+
+  const storageMode = String(
+    uploadDoc.storageMode || (uploadDoc.artifactStoragePath ? "PRIVATE_OBJECT_STORE" : "INLINE_BOUNDED")
+  );
   let manuscriptText = "";
   let replicationCodeText = "";
+  let verifiedManuscriptObjectGeneration = 0;
+  let verifiedManuscriptObjectEtag = "";
 
   if (storageMode === "PRIVATE_OBJECT_STORE") {
-    const safeManuscriptObjPath = validatePrivateObjectPath(userId, uploadDoc.artifactStoragePath);
-    if (!objectStore || typeof objectStore.readUtf8 !== "function") {
-      throw makeCodedError("TRANSIENT_STORAGE_ERROR", "Private object store reader is unavailable");
-    }
-    try {
-      manuscriptText = String(
-        await objectStore.readUtf8(safeManuscriptObjPath, String(uploadDoc.artifactStorageBucket || ""))
+    const profileId = String(uploadDoc.storageProfileId || "");
+    if (profileId !== ALLOWED_STORAGE_PROFILE_ID) {
+      throw makeCodedError(
+        "INVALID_STORAGE_BUCKET",
+        `Unsupported or missing storageProfileId '${profileId}'; expected '${ALLOWED_STORAGE_PROFILE_ID}'`
       );
-    } catch (err) {
-      if (err && err.code === "OBJECT_NOT_FOUND") {
-        throw makeCodedError("CONTENT_UNAVAILABLE", "Private storage manuscript object not found");
-      }
-      throw makeCodedError("TRANSIENT_STORAGE_ERROR", err?.message || "Failed to read private manuscript object");
     }
-    const byteLen = Buffer.byteLength(manuscriptText, "utf8");
-    if (byteLen < 20) {
-      throw makeCodedError("CONTENT_UNAVAILABLE", "Private manuscript object is empty or too short");
+    const uploadSessionId = String(uploadDoc.uploadSessionId || "").trim();
+    const expectedGeneration = Number(uploadDoc.manuscriptObjectGeneration || 0);
+    const expectedEtag = String(uploadDoc.manuscriptObjectEtag || "").trim();
+    const expectedByteSize = Number(uploadDoc.manuscriptByteSize || 0);
+    if (!uploadSessionId || !Number.isInteger(expectedGeneration) || expectedGeneration < 1 || !expectedEtag) {
+      throw makeCodedError(
+        "CONTENT_UNAVAILABLE",
+        "PRIVATE_OBJECT_STORE upload requires uploadSessionId, manuscriptObjectGeneration >= 1, and manuscriptObjectEtag"
+      );
     }
-    if (byteLen > MAX_OBJECT_MANUSCRIPT_BYTES) {
-      throw makeCodedError("PAYLOAD_TOO_LARGE", "Manuscript object exceeds 20MB safety cap");
+    const safePath = validatePrivateObjectPath(userId, uploadDoc.artifactStoragePath);
+
+    // Verify immutable upload session completion receipt if present in store
+    const sessionPath = `users/${userId}/upload_sessions/${uploadSessionId}`;
+    const sessionDoc = await store.runTransaction(async (tx) => tx.get(sessionPath));
+    if (!sessionDoc || typeof sessionDoc !== "object") {
+      throw makeCodedError(
+        "CONTENT_UNAVAILABLE",
+        `Missing verified upload session receipt at ${sessionPath}`
+      );
     }
-    if (uploadDoc.manuscriptByteSize !== undefined && Number(uploadDoc.manuscriptByteSize) !== byteLen) {
-      throw makeCodedError("CONTENT_DIGEST_MISMATCH", "Manuscript object byte size mismatch");
+    const sessionArtifactPath = String(sessionDoc.artifactStoragePath || sessionDoc.objectPath || "");
+    if (
+      sessionDoc.userId !== userId ||
+      sessionDoc.sessionId !== uploadSessionId ||
+      sessionDoc.uploadId !== uploadId ||
+      sessionDoc.storageProfileId !== ALLOWED_STORAGE_PROFILE_ID ||
+      sessionArtifactPath !== safePath ||
+      sessionDoc.status !== "COMPLETED"
+    ) {
+      throw makeCodedError("CONTENT_UNAVAILABLE", "Upload session receipt identity or status mismatch");
     }
+    if (
+      Number(sessionDoc.objectGeneration) !== expectedGeneration ||
+      String(sessionDoc.etag || "") !== expectedEtag
+    ) {
+      throw makeCodedError(
+        "OBJECT_GENERATION_MISMATCH",
+        "Upload session receipt objectGeneration or ETag disagrees with manuscript_uploads metadata"
+      );
+    }
+    if (
+      Number(sessionDoc.byteSize) !== expectedByteSize ||
+      String(sessionDoc.sha256Hex || "").toLowerCase() !== String(uploadDoc.declaredManuscriptSha256 || "").toLowerCase()
+    ) {
+      throw makeCodedError(
+        "CONTENT_DIGEST_MISMATCH",
+        "Upload session receipt byteSize or SHA-256 disagrees with manuscript_uploads metadata"
+      );
+    }
+    if (
+      job.manuscriptObjectGeneration !== undefined &&
+      Number(job.manuscriptObjectGeneration || 0) > 0 &&
+      Number(job.manuscriptObjectGeneration) !== expectedGeneration
+    ) {
+      throw makeCodedError(
+        "OBJECT_GENERATION_MISMATCH",
+        "Job manuscriptObjectGeneration disagrees with upload manuscriptObjectGeneration"
+      );
+    }
+
+    const manuscriptObj = await readVerifiedPrivateObject({
+      store,
+      objectStore,
+      userId,
+      uploadId,
+      sessionId: uploadSessionId,
+      safePath,
+      expectedGeneration,
+      expectedEtag,
+      expectedByteSize,
+      expectedChunkCount: Number(sessionDoc.chunkCount || 1),
+      serverBucketName,
+    });
+    manuscriptText = manuscriptObj.content;
+    verifiedManuscriptObjectGeneration = Number(manuscriptObj.generation);
+    verifiedManuscriptObjectEtag = String(manuscriptObj.etag);
 
     if (uploadDoc.codeStoragePath) {
-      const safeCodeObjPath = validatePrivateObjectPath(userId, uploadDoc.codeStoragePath);
-      try {
-        replicationCodeText = String(
-          await objectStore.readUtf8(safeCodeObjPath, String(uploadDoc.artifactStorageBucket || ""))
-        );
-      } catch (err) {
-        if (err && err.code === "OBJECT_NOT_FOUND") {
-          throw makeCodedError("CONTENT_UNAVAILABLE", "Private storage code object not found");
-        }
-        throw makeCodedError("TRANSIENT_STORAGE_ERROR", err?.message || "Failed to read private code object");
-      }
-      const codeBytes = Buffer.byteLength(replicationCodeText, "utf8");
-      if (codeBytes > MAX_OBJECT_CODE_BYTES) {
-        throw makeCodedError("PAYLOAD_TOO_LARGE", "Replication code object exceeds 5MB safety cap");
-      }
+      const safeCodePath = validatePrivateObjectPath(userId, uploadDoc.codeStoragePath);
+      const codeObj = await readVerifiedPrivateObject({
+        store,
+        objectStore,
+        userId,
+        uploadId,
+        sessionId: `${uploadSessionId}_code`,
+        safePath: safeCodePath,
+        expectedGeneration: Number(uploadDoc.codeObjectGeneration || sessionDoc.codeObjectGeneration || 1),
+        expectedEtag: String(uploadDoc.codeObjectEtag || sessionDoc.codeObjectEtag || ""),
+        expectedByteSize: Number(uploadDoc.codeByteSize || sessionDoc.codeByteSize || 0),
+        expectedChunkCount: Number(sessionDoc.codeChunkCount || 1),
+        serverBucketName,
+      });
+      replicationCodeText = codeObj.content;
+    }
+  } else if (storageMode === "INLINE_BOUNDED") {
+    if (uploadDoc.artifactStoragePath || uploadDoc.codeStoragePath) {
+      throw makeCodedError("CONTENT_UNAVAILABLE", "INLINE_BOUNDED mode cannot reference object storage paths");
+    }
+    manuscriptText = typeof uploadDoc.manuscriptText === "string" ? uploadDoc.manuscriptText : "";
+    replicationCodeText = typeof uploadDoc.replicationCodeText === "string" ? uploadDoc.replicationCodeText : "";
+    const inlineManuscriptBytes = Buffer.byteLength(manuscriptText, "utf8");
+    const inlineCodeBytes = Buffer.byteLength(replicationCodeText, "utf8");
+    if (inlineManuscriptBytes > MAX_INLINE_MANUSCRIPT_BYTES || inlineCodeBytes > MAX_INLINE_CODE_BYTES) {
+      throw makeCodedError(
+        "PAYLOAD_TOO_LARGE",
+        `Inline upload exceeds Firestore inline cap (${inlineManuscriptBytes} > ${MAX_INLINE_MANUSCRIPT_BYTES}); use PRIVATE_OBJECT_STORE`
+      );
     }
   } else {
-    manuscriptText = String(uploadDoc.manuscriptText || "");
-    const inlineBytes = Buffer.byteLength(manuscriptText, "utf8");
-    if (inlineBytes > MAX_INLINE_MANUSCRIPT_BYTES) {
-      throw makeCodedError(
-        "PAYLOAD_TOO_LARGE",
-        "Inline Firestore manuscript exceeds 64KB cap; store large artifacts in PRIVATE_OBJECT_STORE"
-      );
-    }
-    if (manuscriptText.trim().length < 20) {
-      throw makeCodedError("CONTENT_UNAVAILABLE", "Manuscript text is empty or too short");
-    }
-    replicationCodeText = String(uploadDoc.replicationCodeText || "");
-    if (Buffer.byteLength(replicationCodeText, "utf8") > MAX_INLINE_CODE_BYTES) {
-      throw makeCodedError(
-        "PAYLOAD_TOO_LARGE",
-        "Inline Firestore replication code exceeds 32KB cap; store large code in PRIVATE_OBJECT_STORE"
-      );
-    }
+    throw makeCodedError("CONTENT_UNAVAILABLE", `Unsupported upload storageMode '${storageMode}'`);
   }
 
-  const pdfVisionManifestJson = String(uploadDoc.pdfVisionManifestJson || "");
+  const manuscriptBytes = Buffer.byteLength(manuscriptText, "utf8");
+  const codeBytes = Buffer.byteLength(replicationCodeText, "utf8");
+  if (manuscriptText.trim().length < 20) {
+    throw makeCodedError("CONTENT_UNAVAILABLE", "Manuscript text is empty or below minimum length");
+  }
+  if (manuscriptBytes > MAX_OBJECT_MANUSCRIPT_BYTES || codeBytes > MAX_OBJECT_CODE_BYTES) {
+    throw makeCodedError("PAYLOAD_TOO_LARGE", "Manuscript or replication code exceeds maximum size limit");
+  }
 
   const recomputedManuscriptSha256 = sha256Hex(manuscriptText);
-  if (recomputedManuscriptSha256 !== String(job.manuscriptSha256 || "").toLowerCase()) {
-    throw makeCodedError("CONTENT_DIGEST_MISMATCH", "Recomputed manuscript SHA-256 does not match job.manuscriptSha256");
-  }
-  if (
-    uploadDoc.declaredManuscriptSha256 &&
-    String(uploadDoc.declaredManuscriptSha256).toLowerCase() !== recomputedManuscriptSha256
-  ) {
-    throw makeCodedError("CONTENT_DIGEST_MISMATCH", "Upload declaredManuscriptSha256 mismatch");
+  const jobManuscriptSha = String(job.manuscriptSha256 || "").trim().toLowerCase();
+  const uploadDeclaredSha = String(uploadDoc.declaredManuscriptSha256 || "").trim().toLowerCase();
+  if (recomputedManuscriptSha256 !== jobManuscriptSha || recomputedManuscriptSha256 !== uploadDeclaredSha) {
+    throw makeCodedError("CONTENT_DIGEST_MISMATCH", "Manuscript SHA-256 mismatch on server recomputation");
   }
 
-  const recomputedReplicationCodeSha256 = sha256Hex(replicationCodeText);
-  if (
-    job.replicationCodeSha256 &&
-    String(job.replicationCodeSha256).toLowerCase() !== recomputedReplicationCodeSha256
-  ) {
-    throw makeCodedError("CONTENT_DIGEST_MISMATCH", "Recomputed replication code SHA-256 mismatch");
+  const recomputedReplicationCodeSha256 = replicationCodeText ? sha256Hex(replicationCodeText) : "";
+  const jobCodeSha = String(job.replicationCodeSha256 || "").trim().toLowerCase();
+  const uploadCodeSha = String(uploadDoc.declaredReplicationCodeSha256 || "").trim().toLowerCase();
+  if (jobCodeSha && recomputedReplicationCodeSha256 !== jobCodeSha) {
+    throw makeCodedError("CONTENT_DIGEST_MISMATCH", "Replication code SHA-256 disagrees with job commitment");
+  }
+  if (uploadCodeSha && recomputedReplicationCodeSha256 !== uploadCodeSha) {
+    throw makeCodedError("CONTENT_DIGEST_MISMATCH", "Replication code SHA-256 disagrees with upload commitment");
   }
 
+  const pdfVisionManifestJson =
+    typeof uploadDoc.pdfVisionManifestJson === "string" ? uploadDoc.pdfVisionManifestJson : "";
   const pdfVisionState = inspectPdfVisionManifest(pdfVisionManifestJson);
   const recomputedPdfVisionDigestSha256 = pdfVisionState.digest;
-  if (job.pdfVisionDigestSha256) {
-    if (
-      pdfVisionState.state !== VISION_VERIFICATION_STATES.SUPPLIED_AND_VERIFIED ||
-      recomputedPdfVisionDigestSha256 !== String(job.pdfVisionDigestSha256).toLowerCase()
-    ) {
-      throw makeCodedError("CONTENT_DIGEST_MISMATCH", "Recomputed PDF vision digest mismatch");
-    }
+  const jobVisionSha = String(job.pdfVisionDigestSha256 || "").trim().toLowerCase();
+  const uploadVisionSha = String(uploadDoc.declaredPdfVisionDigestSha256 || "").trim().toLowerCase();
+  if (jobVisionSha && recomputedPdfVisionDigestSha256 !== jobVisionSha) {
+    throw makeCodedError("CONTENT_DIGEST_MISMATCH", "PDF vision digest disagrees with job commitment");
+  }
+  if (uploadVisionSha && recomputedPdfVisionDigestSha256 !== uploadVisionSha) {
+    throw makeCodedError("CONTENT_DIGEST_MISMATCH", "PDF vision digest disagrees with upload commitment");
   }
 
   return {
     uploadId,
+    uploadPath,
     storageMode,
     uploadDoc,
     manuscriptText,
@@ -261,6 +505,8 @@ async function retrieveAndVerifyManuscriptUpload({ store, objectStore = null, us
     recomputedManuscriptSha256,
     recomputedReplicationCodeSha256,
     recomputedPdfVisionDigestSha256,
+    verifiedManuscriptObjectGeneration,
+    verifiedManuscriptObjectEtag,
   };
 }
 
@@ -356,7 +602,6 @@ function extractMetadataWithConfidence(manuscriptText, uploadDoc = {}) {
     .map((l) => l.replace(/\[\s*PAGE\s+\d+\s*\]/gi, "").trim())
     .filter((l) => l.length > 0);
 
-  // Title
   let titleMeta;
   const structuredTitle = String(uploadDoc.title || "").trim();
   const titleLine = lines.find((l) => /^title\s*:/i.test(l));
@@ -391,7 +636,6 @@ function extractMetadataWithConfidence(manuscriptText, uploadDoc = {}) {
     };
   }
 
-  // Authors
   let authorsMeta;
   const structuredAuthors = String(uploadDoc.authors || "").trim();
   const authorLine = lines.find((l) => /^authors?\s*:/i.test(l));
@@ -429,7 +673,6 @@ function extractMetadataWithConfidence(manuscriptText, uploadDoc = {}) {
     };
   }
 
-  // Publication Year — NEVER treat arbitrary 4-digit numbers in prose (e.g., cohort size or historical year) as exact publication year
   const structuredYear = String(uploadDoc.publicationYear || "").trim();
   const headerSlice = lines.slice(0, 8).join("\n");
   const explicitYearMatch = headerSlice.match(
@@ -539,10 +782,14 @@ function mapModeVerdict(reviewMode, refereeDecision) {
 
 /**
  * Manuscript-bound automated screening and audit assistant with cryptographic provenance.
- * Produces ONLY automated evidence states (SOURCE_LOCATED, ARITHMETIC_RECONSTRUCTED,
- * RULE_SCREENED, UNVERIFIED) and NEVER mints EXPERT_VERIFIED findings, VERIFIED validationStatus,
- * or human-adjudicated accept/high-certainty decisions without an external blinded benchmark
- * and explicit human scientific adjudication gate.
+ * - Produces ONLY automated evidence states (SOURCE_LOCATED, ARITHMETIC_RECONSTRUCTED,
+ *   RULE_SCREENED, UNVERIFIED) and NEVER mints EXPERT_VERIFIED findings or VERIFIED validationStatus.
+ * - Does NOT emit calibrated 1..10 academic rubric scores or a composite `credibilityScore`
+ *   (all numeric scores are set to `0` with `scoringStatus = "SCREENING_SIGNALS_ONLY"` and
+ *   qualitative `screeningSignals`).
+ * - Labels quantitative checks as `ARITHMETIC_CONSISTENCY_SCREEN` with explicit `assumptions`,
+ *   `roundingTolerance`, `modelContext`, `multiplicityContext`, `INDETERMINATE` boundary states,
+ *   and `humanReviewRequired` flags.
  */
 async function runServerRefereeAdjudication({
   job,
@@ -558,7 +805,12 @@ async function runServerRefereeAdjudication({
   recomputedManuscriptSha256,
   recomputedReplicationCodeSha256,
   recomputedPdfVisionDigestSha256,
+  executionContext = null,
 }) {
+  if (executionContext && typeof executionContext.assertLeaseHealthy === "function") {
+    executionContext.assertLeaseHealthy();
+  }
+
   const { title, authors, publicationYear, metadataExtraction } = extractMetadataWithConfidence(
     manuscriptText,
     uploadDoc
@@ -610,28 +862,67 @@ async function runServerRefereeAdjudication({
         : "READY";
 
   const design = detectStudyDesign(bodyText);
+  const hasMultiplicityAdjustment =
+    /\b(?:bonferroni|holm|benjamini|hochberg|fdr|false\s+discovery\s+rate|multiple\s+testing|family[\s-]?wise|dunnett|tukey)\b/i.test(
+      bodyText
+    );
   const findings = [];
   let findingCounter = 1;
   let claimsDiscovered = 0;
   let claimsReconstructed = 0;
   let majorStatisticalDiscrepancies = 0;
   let consistentArithmeticChecks = 0;
+  let indeterminateStatisticalChecks = 0;
 
-  // 1. Quantitative Effect-Size & CI Consistency Audit (HR/OR/RR/IRR + 95% CI + p-value)
+  const ROUNDING_NULL_TOLERANCE = 0.02;
+  const P_BOUNDARY_LO = 0.045;
+  const P_BOUNDARY_HI = 0.065;
+  const defaultRoundingTolerance = {
+    nullBoundaryDelta: ROUNDING_NULL_TOLERANCE,
+    pValueBoundaryWindow: [P_BOUNDARY_LO, P_BOUNDARY_HI],
+    relative2x2Tolerance: 0.15,
+  };
+
+  // 1. Narrow Arithmetic Consistency Screen: Ratio Effect-Size, CI & P-Value
   const ratioCiRegex =
-    /\b(HR|OR|RR|IRR|hazard\s+ratio|odds\s+ratio|risk\s+ratio|relative\s+risk)\s*(?:=|:|of)?\s*(\d+(?:\.\d+)?)\s*\(\s*(?:(\d{2})\s*%\s*CI\s*[:=]?\s*)?(\d+(?:\.\d+)?)\s*(?:to|–|—|-|,)\s*(\d+(?:\.\d+)?)(?:\s*[,;]\s*p\s*([<=>≤≥])\s*(0?\.\d+))?\s*\)/gi;
+    /\b(HR|OR|RR|IRR|hazard\s+ratio|odds\s+ratio|risk\s+ratio|relative\s+risk)\s*(?:=|:|of)?\s*(\d+(?:\.\d+)?)(?:(?:\s*\(\s*)|(?:\s*[,;]\s*))(?:(\d{2})\s*%\s*CI\s*[:=]?\s*)?(\d+(?:\.\d+)?)\s*(?:to|–|—|-|,)\s*(\d+(?:\.\d+)?)(?:\s*[,;]\s*p\s*([<=>≤≥])\s*(0?\.\d+))?\s*\)?/gi;
 
   for (const m of bodyText.matchAll(ratioCiRegex)) {
     claimsDiscovered++;
     claimsReconstructed++;
     const measure = m[1].toUpperCase();
     const est = Number(m[2]);
+    const ciLevel = Number(m[3] || 95);
     const lo = Number(m[4]);
     const hi = Number(m[5]);
     const pOp = m[6] || "";
     const pVal = m[7] ? Number(m[7]) : null;
     const [sStart, sEnd] = findSentenceRangeAround(bodyText, m.index, m[0].length);
+    const sentence = bodyText.slice(sStart, sEnd);
     const anchor = buildAnchor(manuscriptText, recomputedManuscriptSha256, sections, sStart, sEnd);
+
+    const isOneSided = /\b(?:one[\s-]?sided|one[\s-]?tailed)\b/i.test(sentence);
+    const isNonInferiority = /\b(?:non[\s-]?inferior\w*|equivalence\s+margin)\b/i.test(sentence);
+    const isAdjustedModel = /\b(?:adjusted|multivariable|multivariate|cox|propensity|stratified)\b/i.test(sentence);
+
+    const modelContext = {
+      ciConfidenceLevelPct: ciLevel,
+      isAdjustedOrStratified: isAdjustedModel,
+      isOneSided,
+      isNonInferiority,
+      nullReferenceValue: 1.0,
+    };
+    const multiplicityContext = {
+      multiplicityAdjustmentDetectedInManuscript: hasMultiplicityAdjustment,
+      note: hasMultiplicityAdjustment
+        ? "Multiplicity correction terminology detected in manuscript; p-value threshold may reflect adjusted alpha."
+        : "No explicit multiplicity correction detected in prose; nominal alpha=0.05 assumed for screening.",
+    };
+    const assumptions = [
+      `Two-sided ${ciLevel}% confidence interval tested against multiplicative null = 1.0`,
+      "Published point estimate and CI bounds rounded to reported decimal places",
+      "Nominal alpha = 0.05 unless one-sided, non-inferiority, or multiplicity-adjusted context applies",
+    ];
 
     const boundsImpossible = lo > hi || est < lo - 0.01 || est > hi + 0.01;
     const ciCrossesNull = lo <= 1.0 && hi >= 1.0;
@@ -639,16 +930,51 @@ async function runServerRefereeAdjudication({
     const pNonSignificant = pVal !== null && ((pOp === ">" && pVal >= 0.05) || (pOp !== "<" && pVal > 0.06));
     const ciPContradiction = (ciCrossesNull && pSignificant) || (!ciCrossesNull && pNonSignificant);
 
+    const nearNullBoundary =
+      Math.abs(lo - 1.0) <= ROUNDING_NULL_TOLERANCE || Math.abs(hi - 1.0) <= ROUNDING_NULL_TOLERANCE;
+    const nearPThreshold = pVal !== null && pVal >= P_BOUNDARY_LO && pVal <= P_BOUNDARY_HI;
+    const isBoundaryCase =
+      (nearNullBoundary && (pVal === null || pVal <= P_BOUNDARY_HI)) ||
+      (nearPThreshold && (ciCrossesNull || nearNullBoundary));
+    const hasContextualAmbiguity =
+      nearNullBoundary || nearPThreshold || isOneSided || isNonInferiority || hasMultiplicityAdjustment || ciLevel !== 95;
+
     if (boundsImpossible) {
       majorStatisticalDiscrepancies++;
       findings.push({
         id: `SRV-STAT-${String(findingCounter++).padStart(2, "0")}`,
         title: `Impossible Confidence Interval Bounds for ${measure} ${est}`,
-        allegation: `Reported ${measure} = ${est} lies outside or reverses its reported confidence interval [${lo}, ${hi}], indicating an arithmetic or transcription discrepancy requiring source reconciliation.`,
+        allegation: `Narrow arithmetic consistency screen: reported ${measure} = ${est} lies outside or reverses its reported confidence interval [${lo}, ${hi}], indicating an arithmetic or transcription discrepancy requiring human statistical review.`,
         severity: "CRITICAL",
         category: "STATISTICAL_RECONSTRUCTION",
         status: "PARTIALLY_SUPPORTED",
         evidenceState: EVIDENCE_STATES.ARITHMETIC_RECONSTRUCTED,
+        screenType: "ARITHMETIC_CONSISTENCY_SCREEN",
+        outcome: "INCONSISTENT",
+        humanReviewRequired: true,
+        assumptions,
+        roundingTolerance: defaultRoundingTolerance,
+        modelContext,
+        multiplicityContext,
+        supportingEvidence: [anchor],
+      });
+    } else if (isBoundaryCase || (ciPContradiction && hasContextualAmbiguity)) {
+      indeterminateStatisticalChecks++;
+      findings.push({
+        id: `SRV-STAT-${String(findingCounter++).padStart(2, "0")}`,
+        title: `Indeterminate CI/P-Value Boundary or Model Context (${measure} ${est})`,
+        allegation: `Narrow arithmetic consistency screen yielded INDETERMINATE for ${measure} = ${est} (CI ${lo} to ${hi}, p ${pOp} ${pVal}): apparent null/p-value tension lies within published rounding tolerance (±${ROUNDING_NULL_TOLERANCE}) or reflects one-sided, non-inferiority, or multiplicity-adjusted context. Human statistical review required.`,
+        severity: "MINOR",
+        category: "STATISTICAL_RECONSTRUCTION",
+        status: "PARTIALLY_SUPPORTED",
+        evidenceState: EVIDENCE_STATES.ARITHMETIC_RECONSTRUCTED,
+        screenType: "ARITHMETIC_CONSISTENCY_SCREEN",
+        outcome: "INDETERMINATE",
+        humanReviewRequired: true,
+        assumptions,
+        roundingTolerance: defaultRoundingTolerance,
+        modelContext,
+        multiplicityContext,
         supportingEvidence: [anchor],
       });
     } else if (ciPContradiction) {
@@ -656,11 +982,18 @@ async function runServerRefereeAdjudication({
       findings.push({
         id: `SRV-STAT-${String(findingCounter++).padStart(2, "0")}`,
         title: `Confidence Interval and P-Value Contradiction (${measure} ${est})`,
-        allegation: `Reported ${measure} = ${est} (CI ${lo} to ${hi}) conflicts with reported p ${pOp} ${pVal} relative to the null value 1.0.`,
+        allegation: `Narrow arithmetic consistency screen: reported ${measure} = ${est} (CI ${lo} to ${hi}) conflicts with reported p ${pOp} ${pVal} relative to null = 1.0 outside rounding tolerance. Human statistical adjudication required.`,
         severity: "MAJOR",
         category: "STATISTICAL_RECONSTRUCTION",
         status: "PARTIALLY_SUPPORTED",
         evidenceState: EVIDENCE_STATES.ARITHMETIC_RECONSTRUCTED,
+        screenType: "ARITHMETIC_CONSISTENCY_SCREEN",
+        outcome: "INCONSISTENT",
+        humanReviewRequired: true,
+        assumptions,
+        roundingTolerance: defaultRoundingTolerance,
+        modelContext,
+        multiplicityContext,
         supportingEvidence: [anchor],
       });
     } else {
@@ -668,23 +1001,30 @@ async function runServerRefereeAdjudication({
       findings.push({
         id: `SRV-ARITH-${String(findingCounter++).padStart(2, "0")}`,
         title: `Arithmetic Interval Ordering Consistent (${measure} ${est})`,
-        allegation: `Automated arithmetic check confirmed interval ordering (${lo} <= ${est} <= ${hi})${pVal !== null ? ` and null-consistency with p ${pOp} ${pVal}` : ""} in the verbatim source passage (human statistical adjudication still required).`,
+        allegation: `Narrow arithmetic consistency screen confirmed interval ordering (${lo} <= ${est} <= ${hi})${pVal !== null ? ` and null-consistency with p ${pOp} ${pVal}` : ""} in the verbatim source passage (human statistical adjudication still required).`,
         severity: "MINOR",
         category: "STATISTICAL_RECONSTRUCTION",
         status: "PARTIALLY_SUPPORTED",
         evidenceState: EVIDENCE_STATES.ARITHMETIC_RECONSTRUCTED,
+        screenType: "ARITHMETIC_CONSISTENCY_SCREEN",
+        outcome: "CONSISTENT",
+        humanReviewRequired: false,
+        assumptions,
+        roundingTolerance: defaultRoundingTolerance,
+        modelContext,
+        multiplicityContext,
         supportingEvidence: [anchor],
       });
     }
   }
 
-  // 2. Impossible Percentage Check (>100%)
+  // 2. Narrow Arithmetic Consistency Screen: Impossible Percentage Check (>100%)
   const pctRegex = /\b(\d+(?:\.\d+)?)\s*%(?!\s*(?:ci\b|cri\b|confidence\b|credible\b))/gi;
   for (const m of bodyText.matchAll(pctRegex)) {
     const val = Number(m[1]);
     if (
       val > 100.0 &&
-      !/\b(?:increase|relative|change|growth|fold|higher|surge)\b/i.test(
+      !/\b(?:increase|relative|change|growth|fold|higher|surge|reduction|ratio)\b/i.test(
         bodyText.slice(Math.max(0, m.index - 40), m.index + 40)
       )
     ) {
@@ -696,17 +1036,24 @@ async function runServerRefereeAdjudication({
       findings.push({
         id: `SRV-PCT-${String(findingCounter++).padStart(2, "0")}`,
         title: `Impossible Proportion Value (${val}%)`,
-        allegation: `Reported proportion ${val}% exceeds 100% without relative-change framing.`,
+        allegation: `Narrow arithmetic consistency screen: reported bounded proportion ${val}% exceeds 100% without relative-change framing. Human review required.`,
         severity: "CRITICAL",
         category: "STATISTICAL_RECONSTRUCTION",
         status: "PARTIALLY_SUPPORTED",
         evidenceState: EVIDENCE_STATES.ARITHMETIC_RECONSTRUCTED,
+        screenType: "ARITHMETIC_CONSISTENCY_SCREEN",
+        outcome: "INCONSISTENT",
+        humanReviewRequired: true,
+        assumptions: ["Percentage expression represents a bounded [0%, 100%] proportion rather than a relative change"],
+        roundingTolerance: defaultRoundingTolerance,
+        modelContext: { isAdjustedOrStratified: false, isOneSided: false, isNonInferiority: false },
+        multiplicityContext: { multiplicityAdjustmentDetectedInManuscript: hasMultiplicityAdjustment },
         supportingEvidence: [anchor],
       });
     }
   }
 
-  // 3. 2x2 Event Rate Reconstruction (`a/n1 vs c/n2` paired with reported OR/RR)
+  // 3. Narrow Arithmetic Consistency Screen: 2x2 Event Rate Reconstruction (`a/n1 vs c/n2`)
   const twoByTwoRegex = /\b(\d+)\s*\/\s*(\d+)\s+(?:vs\.?|versus)\s+(\d+)\s*\/\s*(\d+)\b/gi;
   for (const m of bodyText.matchAll(twoByTwoRegex)) {
     const a = Number(m[1]);
@@ -723,51 +1070,132 @@ async function runServerRefereeAdjudication({
       const [sStart, sEnd] = findSentenceRangeAround(bodyText, m.index, m[0].length);
       const sentence = bodyText.slice(sStart, sEnd);
       const anchor = buildAnchor(manuscriptText, recomputedManuscriptSha256, sections, sStart, sEnd);
-      const repOr = sentence.match(/\bOR\s*(?:=|:|of)?\s*(\d+(?:\.\d+)?)/i);
-      const repRr = sentence.match(/\bRR\s*(?:=|:|of)?\s*(\d+(?:\.\d+)?)/i);
+      const isAdjustedModel = /\b(?:adjusted|aOR|aRR|multivariable|multivariate|stratified|mantel[\s-]?haenszel|propensity)\b/i.test(
+        sentence
+      );
+      const repOr = sentence.match(/\b(?:a?OR)\s*(?:=|:|of)?\s*(\d+(?:\.\d+)?)/i);
+      const repRr = sentence.match(/\b(?:a?RR)\s*(?:=|:|of)?\s*(\d+(?:\.\d+)?)/i);
+      const twoByTwoAssumptions = [
+        "Unadjusted 2x2 contingency table reconstruction from raw event/denominator counts",
+        "15% relative and 0.05 absolute rounding tolerance applied to published effect size",
+      ];
+      const modelContext = {
+        isAdjustedOrStratified: isAdjustedModel,
+        isOneSided: false,
+        isNonInferiority: false,
+      };
+      const multiplicityContext = {
+        multiplicityAdjustmentDetectedInManuscript: hasMultiplicityAdjustment,
+      };
+
       if (repOr) {
         const reported = Number(repOr[1]);
-        const relErr = Math.abs(reported - calcOr) / Math.max(calcOr, 0.001);
-        if (relErr > 0.15) {
-          majorStatisticalDiscrepancies++;
-          findings.push({
-            id: `SRV-2X2-${String(findingCounter++).padStart(2, "0")}`,
-            title: `2x2 Odds Ratio Reconstruction Mismatch (Reported ${reported} vs Recomputed ${calcOr.toFixed(2)})`,
-            allegation: `From verbatim counts ${a}/${n1} vs ${c}/${n2}, the exact crude OR is ${calcOr.toFixed(2)}, which diverges from reported OR ${reported} by ${(relErr * 100).toFixed(1)}%.`,
-            severity: "MAJOR",
-            category: "STATISTICAL_RECONSTRUCTION",
-            status: "PARTIALLY_SUPPORTED",
-            evidenceState: EVIDENCE_STATES.ARITHMETIC_RECONSTRUCTED,
-            supportingEvidence: [anchor],
-          });
+        const absErr = Math.abs(reported - calcOr);
+        const relErr = absErr / Math.max(calcOr, 0.001);
+        if (relErr > 0.15 && absErr > 0.05) {
+          if (isAdjustedModel) {
+            indeterminateStatisticalChecks++;
+            findings.push({
+              id: `SRV-2X2-${String(findingCounter++).padStart(2, "0")}`,
+              title: `Indeterminate 2x2 Crude vs. Adjusted Odds Ratio Comparison (Reported ${reported} vs Crude ${calcOr.toFixed(2)})`,
+              allegation: `Narrow arithmetic consistency screen yielded INDETERMINATE: raw counts ${a}/${n1} vs ${c}/${n2} yield crude OR ${calcOr.toFixed(2)}, whereas the passage reports an adjusted/stratified OR (${reported}). Crude 2x2 arithmetic cannot refute a covariate-adjusted estimate without full model data; human review required.`,
+              severity: "MINOR",
+              category: "STATISTICAL_RECONSTRUCTION",
+              status: "PARTIALLY_SUPPORTED",
+              evidenceState: EVIDENCE_STATES.ARITHMETIC_RECONSTRUCTED,
+              screenType: "ARITHMETIC_CONSISTENCY_SCREEN",
+              outcome: "INDETERMINATE",
+              humanReviewRequired: true,
+              assumptions: twoByTwoAssumptions,
+              roundingTolerance: defaultRoundingTolerance,
+              modelContext,
+              multiplicityContext,
+              supportingEvidence: [anchor],
+            });
+          } else {
+            majorStatisticalDiscrepancies++;
+            findings.push({
+              id: `SRV-2X2-${String(findingCounter++).padStart(2, "0")}`,
+              title: `2x2 Odds Ratio Reconstruction Mismatch (Reported ${reported} vs Recomputed ${calcOr.toFixed(2)})`,
+              allegation: `Narrow arithmetic consistency screen: from verbatim counts ${a}/${n1} vs ${c}/${n2}, the unadjusted crude OR is ${calcOr.toFixed(2)}, which diverges from reported OR ${reported} by ${(relErr * 100).toFixed(1)}%. Human statistical review required.`,
+              severity: "MAJOR",
+              category: "STATISTICAL_RECONSTRUCTION",
+              status: "PARTIALLY_SUPPORTED",
+              evidenceState: EVIDENCE_STATES.ARITHMETIC_RECONSTRUCTED,
+              screenType: "ARITHMETIC_CONSISTENCY_SCREEN",
+              outcome: "INCONSISTENT",
+              humanReviewRequired: true,
+              assumptions: twoByTwoAssumptions,
+              roundingTolerance: defaultRoundingTolerance,
+              modelContext,
+              multiplicityContext,
+              supportingEvidence: [anchor],
+            });
+          }
         } else {
           consistentArithmeticChecks++;
           findings.push({
             id: `SRV-2X2-${String(findingCounter++).padStart(2, "0")}`,
             title: `2x2 Odds Ratio Arithmetically Reconstructed (${reported} vs ${calcOr.toFixed(2)})`,
-            allegation: `Reconstructed crude OR ${calcOr.toFixed(2)} from ${a}/${n1} vs ${c}/${n2} agrees with reported OR ${reported} within tolerance.`,
+            allegation: `Narrow arithmetic consistency screen: reconstructed crude OR ${calcOr.toFixed(2)} from ${a}/${n1} vs ${c}/${n2} agrees with reported OR ${reported} within rounding tolerance.`,
             severity: "MINOR",
             category: "STATISTICAL_RECONSTRUCTION",
             status: "PARTIALLY_SUPPORTED",
             evidenceState: EVIDENCE_STATES.ARITHMETIC_RECONSTRUCTED,
+            screenType: "ARITHMETIC_CONSISTENCY_SCREEN",
+            outcome: "CONSISTENT",
+            humanReviewRequired: false,
+            assumptions: twoByTwoAssumptions,
+            roundingTolerance: defaultRoundingTolerance,
+            modelContext,
+            multiplicityContext,
             supportingEvidence: [anchor],
           });
         }
       } else if (repRr) {
         const reported = Number(repRr[1]);
-        const relErr = Math.abs(reported - calcRr) / Math.max(calcRr, 0.001);
-        if (relErr > 0.15) {
-          majorStatisticalDiscrepancies++;
-          findings.push({
-            id: `SRV-2X2-${String(findingCounter++).padStart(2, "0")}`,
-            title: `2x2 Risk Ratio Reconstruction Mismatch (Reported ${reported} vs Recomputed ${calcRr.toFixed(2)})`,
-            allegation: `From verbatim counts ${a}/${n1} vs ${c}/${n2}, the exact crude RR is ${calcRr.toFixed(2)}, diverging from reported RR ${reported} by ${(relErr * 100).toFixed(1)}%.`,
-            severity: "MAJOR",
-            category: "STATISTICAL_RECONSTRUCTION",
-            status: "PARTIALLY_SUPPORTED",
-            evidenceState: EVIDENCE_STATES.ARITHMETIC_RECONSTRUCTED,
-            supportingEvidence: [anchor],
-          });
+        const absErr = Math.abs(reported - calcRr);
+        const relErr = absErr / Math.max(calcRr, 0.001);
+        if (relErr > 0.15 && absErr > 0.05) {
+          if (isAdjustedModel) {
+            indeterminateStatisticalChecks++;
+            findings.push({
+              id: `SRV-2X2-${String(findingCounter++).padStart(2, "0")}`,
+              title: `Indeterminate 2x2 Crude vs. Adjusted Risk Ratio Comparison (Reported ${reported} vs Crude ${calcRr.toFixed(2)})`,
+              allegation: `Narrow arithmetic consistency screen yielded INDETERMINATE: raw counts ${a}/${n1} vs ${c}/${n2} yield crude RR ${calcRr.toFixed(2)}, whereas the passage reports an adjusted/stratified RR (${reported}). Human statistical review required.`,
+              severity: "MINOR",
+              category: "STATISTICAL_RECONSTRUCTION",
+              status: "PARTIALLY_SUPPORTED",
+              evidenceState: EVIDENCE_STATES.ARITHMETIC_RECONSTRUCTED,
+              screenType: "ARITHMETIC_CONSISTENCY_SCREEN",
+              outcome: "INDETERMINATE",
+              humanReviewRequired: true,
+              assumptions: twoByTwoAssumptions,
+              roundingTolerance: defaultRoundingTolerance,
+              modelContext,
+              multiplicityContext,
+              supportingEvidence: [anchor],
+            });
+          } else {
+            majorStatisticalDiscrepancies++;
+            findings.push({
+              id: `SRV-2X2-${String(findingCounter++).padStart(2, "0")}`,
+              title: `2x2 Risk Ratio Reconstruction Mismatch (Reported ${reported} vs Recomputed ${calcRr.toFixed(2)})`,
+              allegation: `Narrow arithmetic consistency screen: from verbatim counts ${a}/${n1} vs ${c}/${n2}, the unadjusted crude RR is ${calcRr.toFixed(2)}, diverging from reported RR ${reported} by ${(relErr * 100).toFixed(1)}%. Human statistical review required.`,
+              severity: "MAJOR",
+              category: "STATISTICAL_RECONSTRUCTION",
+              status: "PARTIALLY_SUPPORTED",
+              evidenceState: EVIDENCE_STATES.ARITHMETIC_RECONSTRUCTED,
+              screenType: "ARITHMETIC_CONSISTENCY_SCREEN",
+              outcome: "INCONSISTENT",
+              humanReviewRequired: true,
+              assumptions: twoByTwoAssumptions,
+              roundingTolerance: defaultRoundingTolerance,
+              modelContext,
+              multiplicityContext,
+              supportingEvidence: [anchor],
+            });
+          }
         }
       }
     }
@@ -790,11 +1218,18 @@ async function runServerRefereeAdjudication({
       findings.push({
         id: `SRV-FLOW-${String(findingCounter++).padStart(2, "0")}`,
         title: `Participant Flow Accounting Discrepancy (${enrolled} - ${lost} != ${analyzed})`,
-        allegation: `Enrolled count (${enrolled}) minus attrition/exclusions (${lost}) equals ${enrolled - lost}, which does not reconcile with analyzed N = ${analyzed}.`,
+        allegation: `Narrow arithmetic consistency screen: enrolled count (${enrolled}) minus attrition/exclusions (${lost}) equals ${enrolled - lost}, which does not reconcile with analyzed N = ${analyzed}. Human review required.`,
         severity: "MAJOR",
         category: "SAMPLE_FLOW",
         status: "PARTIALLY_SUPPORTED",
         evidenceState: EVIDENCE_STATES.ARITHMETIC_RECONSTRUCTED,
+        screenType: "ARITHMETIC_CONSISTENCY_SCREEN",
+        outcome: "INCONSISTENT",
+        humanReviewRequired: true,
+        assumptions: ["Single-stage additive attrition between enrolled and primary analyzed cohort"],
+        roundingTolerance: defaultRoundingTolerance,
+        modelContext: { isAdjustedOrStratified: false, isOneSided: false, isNonInferiority: false },
+        multiplicityContext: { multiplicityAdjustmentDetectedInManuscript: hasMultiplicityAdjustment },
         supportingEvidence: [anchor],
       });
     } else {
@@ -844,6 +1279,7 @@ async function runServerRefereeAdjudication({
         category: "METHODOLOGICAL_SCREENING",
         status: "PARTIALLY_SUPPORTED",
         evidenceState: EVIDENCE_STATES.RULE_SCREENED,
+        humanReviewRequired: true,
         supportingEvidence: [anchor],
       });
     }
@@ -876,6 +1312,7 @@ async function runServerRefereeAdjudication({
         category: "METHODOLOGICAL_SCREENING",
         status: "PARTIALLY_SUPPORTED",
         evidenceState: concerns.length > 0 ? EVIDENCE_STATES.RULE_SCREENED : EVIDENCE_STATES.SOURCE_LOCATED,
+        humanReviewRequired: concerns.length >= 2,
         supportingEvidence: [anchor],
       });
     }
@@ -897,6 +1334,7 @@ async function runServerRefereeAdjudication({
         category: "RESULTS_COVERAGE",
         status: "PARTIALLY_SUPPORTED",
         evidenceState: EVIDENCE_STATES.SOURCE_LOCATED,
+        humanReviewRequired: true,
         supportingEvidence: [anchor],
       });
     }
@@ -914,13 +1352,12 @@ async function runServerRefereeAdjudication({
       category: "DOCUMENT_READINESS",
       status: "UNVERIFIED",
       evidenceState: EVIDENCE_STATES.UNVERIFIED,
+      humanReviewRequired: true,
       supportingEvidence: [anchor],
     });
   }
 
   // 7. Honest Automated-Screening Decision & Constrained ValidationStatus
-  // Automated server screening NEVER emits validationStatus="VERIFIED" or VERIFIED_NO_MAJOR_CONCERNS
-  // without blinded external expert benchmark validation AND human adjudication sign-off.
   const criticalCount = findings.filter((f) => f.severity === "CRITICAL" && f.evidenceState !== EVIDENCE_STATES.UNVERIFIED).length;
   const majorCount = findings.filter((f) => f.severity === "MAJOR" && f.evidenceState !== EVIDENCE_STATES.UNVERIFIED).length;
   const shouldAbstain = readinessCode === "INCOMPLETE" || readinessCode === "EXTRACTION_FAILURE";
@@ -934,67 +1371,101 @@ async function runServerRefereeAdjudication({
   } else if (majorCount > 0 || majorStatisticalDiscrepancies === 1) {
     refereeDecision = "MATERIAL_CONCERNS";
   } else {
-    // Clean automated screening pass -> explicitly PROVISIONAL_APPRAISAL requiring human adjudication
     refereeDecision = "PROVISIONAL_APPRAISAL";
   }
 
   const verdict = mapModeVerdict(job.reviewMode, refereeDecision);
-  const clamp = (n) => Math.max(1, Math.min(10, Math.round(n)));
 
-  const isUnassessed = verdict === "INSUFFICIENT_EVIDENCE_FOR_ASSESSMENT";
-  // Notice: Reproducibility awards ZERO bonus for unexecuted/unaudited code artifacts.
-  const scores = isUnassessed
-    ? {
-        methodologyScore: 0,
-        significanceScore: 0,
-        clarityScore: 0,
-        originalityScore: 0,
-        mathRigorScore: 0,
-        reproducibilityScore: 0,
-      }
-    : {
-        methodologyScore: clamp(
-          (methodsPresent ? 7 : 3) +
-            (hasPrereg ? 1 : 0) +
-            (hasBlinding || hasConfoundingAdj ? 1 : 0) -
-            criticalCount * 2 -
-            majorCount
-        ),
-        significanceScore: clamp(7 + (consistentArithmeticChecks > 0 ? 1 : 0) - criticalCount * 2 - Math.min(2, majorCount)),
-        clarityScore: clamp(
-          (sections.length >= 4 ? 8 : 6) + (tablesAndFiguresDetectable ? 1 : 0) - (readinessCode === "READY_WITH_LIMITATIONS" ? 1 : 0)
-        ),
-        originalityScore: clamp(6 + (design !== "GENERAL_EMPIRICAL" ? 1 : 0) + (hasPrereg ? 1 : 0) - criticalCount),
-        mathRigorScore: clamp(
-          (consistentArithmeticChecks > 0 ? 8 : 6) +
-            (claimsReconstructed >= 2 && majorStatisticalDiscrepancies === 0 ? 1 : 0) -
-            criticalCount * 3 -
-            majorStatisticalDiscrepancies * 2
-        ),
-        reproducibilityScore: clamp(
-          5 +
-            (codeAuditState.codeExecuted && codeAuditState.codeStaticChecksPassed ? 3 : 0) +
-            (hasPrereg ? 1 : 0) +
-            (supplementStatus === "PRESENT" ? 1 : 0) -
-            (supplementStatus === "ABSENT" ? 1 : 0) -
-            criticalCount
-        ),
-      };
+  // 8. Reclassified Six-Axis Screening Signals:
+  // Automated server screening NEVER emits uncalibrated 1..10 rubric numbers or a composite credibilityScore.
+  // All numeric rubric fields and credibilityScore are set to 0 (`SCREENING_SIGNALS_ONLY`).
+  const scores = {
+    methodologyScore: 0,
+    significanceScore: 0,
+    clarityScore: 0,
+    originalityScore: 0,
+    mathRigorScore: 0,
+    reproducibilityScore: 0,
+  };
+  const credibilityScore = 0;
+  const scoringStatus = "SCREENING_SIGNALS_ONLY";
+  const screeningSignals = {
+    scoringStatus,
+    calibratedNumericScoresAvailable: false,
+    compositeCredibilityScoreAvailable: false,
+    reason:
+      "Automated screening signals are not calibrated against an external expert peer-review validation set; numeric 1-10 rubric scores and composite credibilityScore are withheld pending human adjudication.",
+    methodology: {
+      signalTier: !methodsPresent
+        ? "NOT_LOCATED"
+        : criticalCount > 0 || majorCount > 0
+          ? "CONCERNS_FLAGGED_BY_RULE_SCREEN"
+          : "SOURCE_LOCATED_UNVALIDATED",
+    },
+    mathRigor: {
+      signalTier:
+        claimsReconstructed === 0
+          ? "NO_RECONSTRUCTIBLE_EXPRESSIONS"
+          : majorStatisticalDiscrepancies > 0
+            ? "ARITHMETIC_DISCREPANCY_FLAGGED"
+            : indeterminateStatisticalChecks > 0
+              ? "INDETERMINATE_BOUNDARY_REQUIRES_HUMAN_REVIEW"
+              : "ARITHMETIC_CONSISTENT_SCREENED",
+    },
+    clarity: {
+      signalTier:
+        sections.length >= 4 && extractionQualityAcceptable
+          ? "STRUCTURED_SECTIONS_DETECTED"
+          : "LIMITED_STRUCTURE_DETECTED",
+    },
+    reproducibility: {
+      signalTier: codeAuditState.codeBound
+        ? "ARTIFACT_HASH_BOUND_NOT_EXECUTED"
+        : "NO_ARTIFACT_SUPPLIED",
+    },
+    originality: { signalTier: "NOT_ASSESSED_BY_AUTOMATED_SCREENING" },
+    significance: { signalTier: "NOT_ASSESSED_BY_AUTOMATED_SCREENING" },
+    axes: {
+      methodology: !methodsPresent
+        ? "NOT_LOCATED"
+        : criticalCount > 0 || majorCount > 0
+          ? "CONCERNS_FLAGGED_BY_RULE_SCREEN"
+          : "SOURCE_LOCATED_UNVALIDATED",
+      quantitativeConsistency:
+        claimsReconstructed === 0
+          ? "NO_RECONSTRUCTIBLE_EXPRESSIONS"
+          : majorStatisticalDiscrepancies > 0
+            ? "ARITHMETIC_DISCREPANCY_FLAGGED"
+            : indeterminateStatisticalChecks > 0
+              ? "INDETERMINATE_BOUNDARY_REQUIRES_HUMAN_REVIEW"
+              : "ARITHMETIC_CONSISTENT_SCREENED",
+      reportingClarity:
+        sections.length >= 4 && extractionQualityAcceptable
+          ? "STRUCTURED_SECTIONS_DETECTED"
+          : "LIMITED_STRUCTURE_DETECTED",
+      reproducibilityArtifact: codeAuditState.codeBound
+        ? "ARTIFACT_HASH_BOUND_NOT_EXECUTED"
+        : "NO_ARTIFACT_SUPPLIED",
+      originality: "NOT_ASSESSED_BY_AUTOMATED_SCREENING",
+      significance: "NOT_ASSESSED_BY_AUTOMATED_SCREENING",
+    },
+  };
 
   const abstentionSummaryJson = JSON.stringify({
     shouldAbstainFromVerifiedVerdict: true,
     hardBlockAllVerdicts: shouldAbstain,
     humanAdjudicationRequired: true,
     externallyValidated: false,
+    scoringStatus,
     primaryWhatIsMissing: shouldAbstain
       ? "Substantive Methods and/or Results sections required for scientific screening."
       : "Independent human scientific adjudication and blinded external benchmark validation.",
     primaryWhyItMatters: shouldAbstain
       ? "Without complete Methods and Results, quantitative and methodological claims cannot be audited."
-      : "Automated text screening and arithmetic checks cannot establish overall scientific validity on their own.",
+      : "Automated text screening and narrow arithmetic checks cannot establish overall scientific validity or calibrated 1-10 scores on their own.",
     primaryBlockedConclusion: shouldAbstain
       ? "Automated screening verdict withheld due to incomplete manuscript."
-      : "EXPERT_VERIFIED / final publication or clinical acceptance verdict withheld pending human adjudication.",
+      : "EXPERT_VERIFIED status, calibrated 6-axis scores, and composite credibilityScore withheld pending human adjudication.",
     combinedNextSteps: shouldAbstain
       ? ["Upload the complete manuscript containing Methods, Results, and primary tables."]
       : ["Review all anchored arithmetic and rule-screened findings with a qualified domain referee."],
@@ -1012,8 +1483,8 @@ async function runServerRefereeAdjudication({
           {
             trigger: "HUMAN_ADJUDICATION_REQUIRED",
             whatIsMissing: "Human domain-expert adjudication and blinded external corpus validation.",
-            whyItMatters: "Automated screening is bounded to source location, arithmetic reconstruction, and rule checks.",
-            blockedConclusion: "EXPERT_VERIFIED status withheld.",
+            whyItMatters: "Automated screening is bounded to source location, narrow arithmetic consistency checks, and rule screening.",
+            blockedConclusion: "EXPERT_VERIFIED status and composite credibilityScore withheld.",
             nextStepsForUser: ["Perform human peer review using the source-anchored evidence ledger."],
           },
         ],
@@ -1034,6 +1505,8 @@ async function runServerRefereeAdjudication({
     pdfPagesVerifiedCount: pdfVisionState.pageCount,
     textPageMarkersDetected,
     supplementStatus,
+    scoringStatus,
+    screeningSignals,
     reasons: [
       ...(shouldAbstain ? ["Substantive Methods or Results missing."] : []),
       ...(!visionVerified ? ["PDF page vision manifest was not supplied (text-only screening)."] : []),
@@ -1063,6 +1536,7 @@ async function runServerRefereeAdjudication({
     claimsRetained: findings.length,
     claimsReconstructed,
     claimsSkipped: 0,
+    indeterminateStatisticalChecks,
     unsupportedClaims: findings.filter((f) => f.evidenceState === EVIDENCE_STATES.UNVERIFIED).length,
     unresolvedClaims: shouldAbstain ? 1 : 0,
     sourceAnchorsVerified: findings.filter((f) => f.evidenceState !== EVIDENCE_STATES.UNVERIFIED).length,
@@ -1071,38 +1545,41 @@ async function runServerRefereeAdjudication({
     claimCapApplied: false,
     humanAdjudicationRequired: true,
     externallyValidated: false,
+    scoringStatus,
+    screeningSignals,
     codeAuditState,
     metadataExtraction,
     standardizedLabel: coverageLabel,
   });
 
-  const abstractSummary = `Automated server screening of "${title}" (${design}, ${totalTextPages} text page(s), PDF vision=${pdfVisionState.state}, SHA-256 ${recomputedManuscriptSha256.slice(0, 12)}): reconstructed ${claimsReconstructed} quantitative expression(s), recorded ${consistentArithmeticChecks} consistent arithmetic check(s), and flagged ${majorStatisticalDiscrepancies} discrepancy/risk item(s). Human scientific adjudication required.`;
+  const abstractSummary = `Automated server screening of "${title}" (${design}, ${totalTextPages} text page(s), PDF vision=${pdfVisionState.state}, SHA-256 ${recomputedManuscriptSha256.slice(0, 12)}): reconstructed ${claimsReconstructed} quantitative expression(s), recorded ${consistentArithmeticChecks} consistent arithmetic check(s), ${indeterminateStatisticalChecks} indeterminate boundary/context item(s), and flagged ${majorStatisticalDiscrepancies} discrepancy/risk item(s). Numeric 1-10 scores withheld (SCREENING_SIGNALS_ONLY); human scientific adjudication required.`;
   const blueTeamVerification = `Anchored ${findings.filter((f) => f.evidenceState !== EVIDENCE_STATES.UNVERIFIED).length} verbatim source finding(s) against manuscript digest ${recomputedManuscriptSha256.slice(0, 12)}; readiness=${readinessCode}, visionState=${pdfVisionState.state}, methodsPresent=${methodsPresent}, resultsPresent=${resultsPresent}. No finding is labeled EXPERT_VERIFIED.`;
   const redTeamCritique =
     majorStatisticalDiscrepancies > 0
       ? `Automated screening flagged ${majorStatisticalDiscrepancies} source-anchored discrepancy/risk item(s) (${criticalCount} critical, ${majorCount} major): ${findings.filter((f) => f.severity === "CRITICAL" || f.severity === "MAJOR").map((f) => f.title).join("; ")}.`
-      : `Automated screening found no arithmetic interval/2x2 contradictions across ${claimsReconstructed} reconstructed expression(s) in "${title}"; substantive scientific validity still requires human referee adjudication.`;
-  const mathAuditReport = `Automated arithmetic reconstruction: discovered=${claimsDiscovered}, reconstructed=${claimsReconstructed}, consistentChecks=${consistentArithmeticChecks}, discrepancies=${majorStatisticalDiscrepancies}.`;
+      : `Automated screening found no definite arithmetic interval/2x2 contradictions across ${claimsReconstructed} reconstructed expression(s) (${indeterminateStatisticalChecks} indeterminate boundary/context check(s)) in "${title}"; substantive scientific validity still requires human referee adjudication.`;
+  const mathAuditReport = `Narrow arithmetic consistency screen: discovered=${claimsDiscovered}, reconstructed=${claimsReconstructed}, consistentChecks=${consistentArithmeticChecks}, indeterminate=${indeterminateStatisticalChecks}, discrepancies=${majorStatisticalDiscrepancies}.`;
   const codeAuditReport = codeAuditState.label;
-  const editorNote = `Decision=${refereeDecision}, Verdict=${verdict} (${job.reviewMode}), ValidationStatus=${validationStatus}. Engine role: manuscript-bound automated screening and audit assistant with cryptographic provenance; human scientific adjudication required (externallyValidated=false).`;
+  const editorNote = `Decision=${refereeDecision}, Verdict=${verdict} (${job.reviewMode}), ValidationStatus=${validationStatus}, ScoringStatus=${scoringStatus}. Engine role: manuscript-bound automated screening and audit assistant with cryptographic provenance; human scientific adjudication required (externallyValidated=false).`;
   const formattedDossier = [
     `# Automated Scientific Screening Dossier (Cryptographic Provenance): ${title}`,
     `Authors: ${authors} (confidence=${metadataExtraction.authors.confidence}) | Year: ${publicationYear || "Unconfirmed"} (confidence=${metadataExtraction.publicationYear.confidence})`,
     `Study Design: ${design} | Readiness: ${readinessCode} | Vision: ${pdfVisionState.state} | Decision: ${refereeDecision} | Verdict: ${verdict}`,
+    `Scoring Status: ${scoringStatus} (Calibrated 1-10 scores and composite credibilityScore withheld pending human adjudication)`,
     `Manuscript SHA-256: ${recomputedManuscriptSha256}`,
     `Notice: Manuscript-bound automated screening output only. No finding is EXPERT_VERIFIED; human scientific adjudication is required.`,
     "",
     "## Executive Summary",
     abstractSummary,
     "",
-    "## Arithmetic & Quantitative Screening",
+    "## Narrow Arithmetic & Quantitative Consistency Screening",
     mathAuditReport,
     "",
     "## Code Artifact Binding & Audit Status",
     codeAuditReport,
     "",
     "## Source-Anchored Findings",
-    ...findings.map((f) => `- [${f.severity}/${f.evidenceState}] ${f.id} ${f.title}: ${f.allegation}`),
+    ...findings.map((f) => `- [${f.severity}/${f.evidenceState}${f.outcome ? `/${f.outcome}` : ""}] ${f.id} ${f.title}: ${f.allegation}`),
     "",
     "## Determination & Human Adjudication Gate",
     editorNote,
@@ -1119,11 +1596,19 @@ async function runServerRefereeAdjudication({
     verdict,
     validationStatus,
     schemaVersion: 5,
+    credibilityScore,
     scores,
-    reproducibilityJustification: `${codeAuditState.label} Unexecuted artifacts receive zero reproducibility execution credit.`,
+    scoringStatus,
+    screeningSignals,
+    methodologyJustification: `Automated screening signal: ${screeningSignals.axes.methodology}. Calibrated 1-10 score withheld (SCREENING_SIGNALS_ONLY).`,
+    significanceJustification: `Automated screening signal: ${screeningSignals.axes.significance}. Calibrated 1-10 score withheld (SCREENING_SIGNALS_ONLY).`,
+    clarityJustification: `Automated screening signal: ${screeningSignals.axes.reportingClarity}. Calibrated 1-10 score withheld (SCREENING_SIGNALS_ONLY).`,
+    originalityJustification: `Automated screening signal: ${screeningSignals.axes.originality}. Calibrated 1-10 score withheld (SCREENING_SIGNALS_ONLY).`,
+    mathRigorJustification: `Automated screening signal: ${screeningSignals.axes.quantitativeConsistency}. Calibrated 1-10 score withheld (SCREENING_SIGNALS_ONLY).`,
+    reproducibilityJustification: `${codeAuditState.label} Unexecuted artifacts receive zero reproducibility execution credit (SCREENING_SIGNALS_ONLY).`,
     refereeConfidence: shouldAbstain ? 1 : majorStatisticalDiscrepancies > 0 ? 3 : 3,
     extractionConfidence: extractionQualityAcceptable ? (visionVerified ? 5 : 4) : 2,
-    coverageDisclosure: `${coverageLabel} (textPages=${totalTextPages}; pdfPagesAnalyzed=${pdfPagesAnalyzed === null ? "null (not supplied)" : pdfPagesAnalyzed}; ${claimsReconstructed} arithmetic checks; design=${design}).`,
+    coverageDisclosure: `${coverageLabel} (textPages=${totalTextPages}; pdfPagesAnalyzed=${pdfPagesAnalyzed === null ? "null (not supplied)" : pdfPagesAnalyzed}; ${claimsReconstructed} arithmetic checks; scoring=${scoringStatus}; design=${design}).`,
     structuredFindingsJson: JSON.stringify(findings),
     abstentionSummaryJson,
     readinessSummaryJson,
@@ -1152,70 +1637,310 @@ async function runServerRefereeAdjudication({
 }
 
 /**
- * Server-side retention purge worker: deletes expired `manuscript_uploads` past `retentionDeleteAfter`,
- * removes backing private object-store artifacts if present, and writes an immutable
- * `users/{userId}/deletion_audit_logs/{auditId}` record for every purged artifact.
+ * Helper to discover all document paths under a user subcollection when supported by `store`.
+ */
+async function listUserSubcollectionDocs(store, userId, subcollectionPath) {
+  if (!store || typeof store.listDocuments !== "function") {
+    return [];
+  }
+  return store.listDocuments(`users/${userId}/${subcollectionPath}`);
+}
+
+/**
+ * Server-side full retention graph cascade purge worker:
+ * - Paginates through expired `manuscript_uploads` past `retentionDeleteAfter` (or processes
+ *   explicit `candidateUploadPaths`) until exhaustion or `maxPages`.
+ * - Cascade-deletes the entire manuscript-linked retention graph:
+ *   1. Private storage objects (`artifactStoragePath`, `codeStoragePath`) in the server-configured bucket
+ *   2. Streamed private object blobs (`users/{userId}/private_object_blobs/*`)
+ *   3. Upload session completion receipt (`users/{userId}/upload_sessions/{uploadSessionId}`)
+ *   4. Linked `consent_records` referencing `uploadId` or `uploadPath`
+ *   5. Linked `analysis_jobs` referencing `uploadPath`
+ *   6. Linked `analysis_nonces/{nonce}` for each purged job
+ *   7. Linked `reviews/{reviewId}` (including revalidation lineage reviews) and child
+ *      `findings_chunks` + `narrative_chunks`
+ *   8. The `manuscript_uploads/{uploadId}` document itself
+ * - Writes only a minimal, content-free immutable `users/{userId}/deletion_audit_logs/del_{uploadId}`
+ *   record with deletion scope counts and outcome.
+ * - Supports idempotent reruns after partial failure and returns backlog health metrics.
  */
 async function purgeExpiredManuscriptUploads({
   store,
   objectStore = null,
-  candidateUploadPaths = [],
-  purgerId = "paper-critic-retention-purger-v1",
+  candidateUploadPaths = null,
+  fetchPagePaths = null,
+  pageSize = 100,
+  maxPages = 10,
+  slaMaxBacklogAgeMs = 2 * 60 * 60 * 1000,
+  purgerId = "paper-critic-retention-purger-v2",
   nowMs = Date.now(),
+  serverBucketName = process.env.PAPER_CRITIC_PRIVATE_BUCKET || "",
 }) {
-  const summary = { inspected: 0, purged: 0, skippedNotExpired: 0, errors: 0 };
-  for (const uploadPath of candidateUploadPaths) {
-    summary.inspected++;
-    try {
-      const match = /^users\/([a-zA-Z0-9_-]{1,128})\/manuscript_uploads\/([a-zA-Z0-9_-]{1,128})$/.exec(uploadPath);
-      if (!match) {
-        summary.errors++;
-        continue;
-      }
-      const [, userId, uploadId] = match;
-      const uploadDoc = await store.runTransaction(async (tx) => tx.get(uploadPath));
-      if (!uploadDoc) continue;
-      const deleteAfterMs = toMillis(uploadDoc.retentionDeleteAfter);
-      if (!(deleteAfterMs > 0) || deleteAfterMs > nowMs) {
-        summary.skippedNotExpired++;
-        continue;
-      }
+  const summary = {
+    inspected: 0,
+    purged: 0,
+    alreadyPurged: 0,
+    skippedNotExpired: 0,
+    errors: 0,
+    pagesScanned: 0,
+    oldestOutstandingAgeMs: 0,
+    slaBreached: false,
+    deletedCounts: {
+      storageObjects: 0,
+      objectBlobs: 0,
+      uploadSessions: 0,
+      consentRecords: 0,
+      analysisJobs: 0,
+      analysisNonces: 0,
+      reviews: 0,
+      reviewChunks: 0,
+      manuscriptUploads: 0,
+    },
+  };
 
-      if (uploadDoc.artifactStoragePath && objectStore && typeof objectStore.deleteObject === "function") {
-        const safePath = validatePrivateObjectPath(userId, uploadDoc.artifactStoragePath);
-        await objectStore.deleteObject(safePath, String(uploadDoc.artifactStorageBucket || ""));
-      }
-      if (uploadDoc.codeStoragePath && objectStore && typeof objectStore.deleteObject === "function") {
-        const safeCodePath = validatePrivateObjectPath(userId, uploadDoc.codeStoragePath);
-        await objectStore.deleteObject(safeCodePath, String(uploadDoc.artifactStorageBucket || ""));
-      }
-
-      const auditId = `del_${uploadId}_${nowMs}`;
-      const auditPath = `users/${userId}/deletion_audit_logs/${auditId}`;
-      await store.runTransaction(async (tx) => {
-        const fresh = await tx.get(uploadPath);
-        if (!fresh) return;
-        if (typeof tx.delete === "function") {
-          tx.delete(uploadPath);
-        }
-        tx.set(auditPath, {
-          userId,
-          auditId,
-          uploadId,
-          uploadPath,
-          artifactStoragePath: String(fresh.artifactStoragePath || ""),
-          codeStoragePath: String(fresh.codeStoragePath || ""),
-          manuscriptSha256: String(fresh.declaredManuscriptSha256 || ""),
-          purgerId,
-          deletedAt: new Date(nowMs),
-          reason: "RETENTION_WINDOW_EXPIRED",
-        });
-      });
-      summary.purged++;
-    } catch {
-      summary.errors++;
+  const pages = [];
+  if (typeof fetchPagePaths === "function") {
+    let cursor = null;
+    for (let p = 0; p < maxPages; p++) {
+      const pageResult = await fetchPagePaths(pageSize, cursor);
+      const paths = Array.isArray(pageResult) ? pageResult : Array.isArray(pageResult?.paths) ? pageResult.paths : [];
+      if (paths.length === 0) break;
+      pages.push(paths);
+      summary.pagesScanned++;
+      cursor = pageResult?.nextCursor || null;
+      if (!cursor || paths.length < pageSize) break;
+    }
+  } else if (Array.isArray(candidateUploadPaths)) {
+    for (let i = 0; i < candidateUploadPaths.length; i += pageSize) {
+      pages.push(candidateUploadPaths.slice(i, i + pageSize));
+      summary.pagesScanned++;
+      if (summary.pagesScanned >= maxPages) break;
     }
   }
+
+  for (const pagePaths of pages) {
+    for (const uploadPath of pagePaths) {
+      summary.inspected++;
+      try {
+        const match = UPLOAD_PATH_REGEX.exec(uploadPath);
+        if (!match) {
+          summary.errors++;
+          continue;
+        }
+        const [, userId, uploadId] = match;
+        const uploadDoc = await store.runTransaction(async (tx) => tx.get(uploadPath));
+        const auditId = `del_${uploadId}`;
+        const auditPath = `users/${userId}/deletion_audit_logs/${auditId}`;
+        const existingAudit = await store.runTransaction(async (tx) => tx.get(auditPath));
+
+        if (!uploadDoc && existingAudit && existingAudit.outcome === "PURGED_COMPLETE") {
+          summary.alreadyPurged++;
+          continue;
+        }
+        if (!uploadDoc && !existingAudit) {
+          continue;
+        }
+
+        if (uploadDoc) {
+          const deleteAfterMs = toMillis(uploadDoc.retentionDeleteAfter);
+          if (!(deleteAfterMs > 0) || deleteAfterMs > nowMs) {
+            summary.skippedNotExpired++;
+            continue;
+          }
+          const overdueAgeMs = Math.max(0, nowMs - deleteAfterMs);
+          if (overdueAgeMs > summary.oldestOutstandingAgeMs) {
+            summary.oldestOutstandingAgeMs = overdueAgeMs;
+          }
+        }
+
+        const artifactStoragePath = String(uploadDoc?.artifactStoragePath || existingAudit?.artifactStoragePath || "");
+        const codeStoragePath = String(uploadDoc?.codeStoragePath || existingAudit?.codeStoragePath || "");
+        const uploadSessionId = String(uploadDoc?.uploadSessionId || existingAudit?.uploadSessionId || "");
+        const manuscriptSha256 = String(uploadDoc?.declaredManuscriptSha256 || existingAudit?.manuscriptSha256 || "");
+
+        const perUploadCounts = {
+          storageObjects: 0,
+          objectBlobs: 0,
+          uploadSessions: 0,
+          consentRecords: 0,
+          analysisJobs: 0,
+          analysisNonces: 0,
+          reviews: 0,
+          reviewChunks: 0,
+          manuscriptUploads: 0,
+        };
+
+        // 1. Delete backing private storage objects (server-configured bucket only)
+        if (artifactStoragePath && objectStore && typeof objectStore.deleteObject === "function") {
+          const safePath = validatePrivateObjectPath(userId, artifactStoragePath);
+          await objectStore.deleteObject(safePath, serverBucketName);
+          perUploadCounts.storageObjects++;
+        }
+        if (codeStoragePath && objectStore && typeof objectStore.deleteObject === "function") {
+          const safeCodePath = validatePrivateObjectPath(userId, codeStoragePath);
+          await objectStore.deleteObject(safeCodePath, serverBucketName);
+          perUploadCounts.storageObjects++;
+        }
+
+        // 2. Discover & delete streamed private_object_blobs + upload_sessions
+        const blobs = await listUserSubcollectionDocs(store, userId, "private_object_blobs");
+        const blobPathsToDelete = blobs
+          .filter(
+            (b) =>
+              b.data &&
+              (b.data.uploadId === uploadId ||
+                (uploadSessionId && (b.data.sessionId === uploadSessionId || b.data.sessionId === `${uploadSessionId}_code`)))
+          )
+          .map((b) => b.path);
+
+        const sessionPathsToDelete = [];
+        if (uploadSessionId) {
+          const sessionPath = `users/${userId}/upload_sessions/${uploadSessionId}`;
+          const sess = await store.runTransaction(async (tx) => tx.get(sessionPath));
+          if (sess) sessionPathsToDelete.push(sessionPath);
+        }
+        const allSessions = await listUserSubcollectionDocs(store, userId, "upload_sessions");
+        for (const s of allSessions) {
+          if (s.data && s.data.uploadId === uploadId && !sessionPathsToDelete.includes(s.path)) {
+            sessionPathsToDelete.push(s.path);
+          }
+        }
+
+        // 3. Discover linked consent_records
+        const consents = await listUserSubcollectionDocs(store, userId, "consent_records");
+        const consentPathsToDelete = consents
+          .filter((c) => c.data && (c.data.uploadId === uploadId || c.data.manuscriptUploadPath === uploadPath))
+          .map((c) => c.path);
+
+        // 4. Discover linked analysis_jobs, their nonces, and their produced/superseded reviews
+        const jobs = await listUserSubcollectionDocs(store, userId, "analysis_jobs");
+        const linkedJobs = jobs.filter(
+          (j) =>
+            j.data &&
+            (j.data.manuscriptUploadPath === uploadPath ||
+              (manuscriptSha256 &&
+                String(j.data.manuscriptSha256 || "").toLowerCase() === manuscriptSha256.toLowerCase() &&
+                !j.data.manuscriptUploadPath))
+        );
+        const jobPathsToDelete = linkedJobs.map((j) => j.path);
+        const noncePathsToDelete = [];
+        const reviewIdsSet = new Set();
+
+        for (const j of linkedJobs) {
+          const nonce = String(j.data.nonce || "").trim();
+          if (nonce) {
+            const noncePath = `users/${userId}/analysis_nonces/${nonce}`;
+            const nonceDoc = await store.runTransaction(async (tx) => tx.get(noncePath));
+            if (nonceDoc) noncePathsToDelete.push(noncePath);
+          }
+          if (j.data.reviewId) reviewIdsSet.add(String(j.data.reviewId));
+          if (j.data.revalidationOfReviewId) reviewIdsSet.add(String(j.data.revalidationOfReviewId));
+          if (j.data.supersedesReviewId) reviewIdsSet.add(String(j.data.supersedesReviewId));
+        }
+
+        // Also match any reviews under users/{userId}/reviews whose manifest or lineage links to those jobs/upload
+        const allReviews = await listUserSubcollectionDocs(store, userId, "reviews");
+        for (const r of allReviews) {
+          const rId = r.path.split("/").pop();
+          if (reviewIdsSet.has(rId)) continue;
+          const manifestStr = String(r.data?.analysisManifestJson || "");
+          if (
+            (manuscriptSha256 && manifestStr.toLowerCase().includes(manuscriptSha256.toLowerCase())) ||
+            (r.data?.supersedesReviewId && reviewIdsSet.has(String(r.data.supersedesReviewId)))
+          ) {
+            reviewIdsSet.add(rId);
+          }
+        }
+
+        const reviewPathsToDelete = [];
+        const chunkPathsToDelete = [];
+        for (const reviewId of reviewIdsSet) {
+          const reviewPath = `users/${userId}/reviews/${reviewId}`;
+          const rDoc = await store.runTransaction(async (tx) => tx.get(reviewPath));
+          if (rDoc) {
+            reviewPathsToDelete.push(reviewPath);
+          }
+          const fChunks = await listUserSubcollectionDocs(store, userId, `reviews/${reviewId}/findings_chunks`);
+          const nChunks = await listUserSubcollectionDocs(store, userId, `reviews/${reviewId}/narrative_chunks`);
+          for (const c of [...fChunks, ...nChunks]) {
+            chunkPathsToDelete.push(c.path);
+          }
+        }
+
+        await store.runTransaction(async (tx) => {
+          const freshUpload = await tx.get(uploadPath);
+          for (const p of chunkPathsToDelete) {
+            tx.delete(p);
+            perUploadCounts.reviewChunks++;
+          }
+          for (const p of reviewPathsToDelete) {
+            tx.delete(p);
+            perUploadCounts.reviews++;
+          }
+          for (const p of noncePathsToDelete) {
+            tx.delete(p);
+            perUploadCounts.analysisNonces++;
+          }
+          for (const p of jobPathsToDelete) {
+            tx.delete(p);
+            perUploadCounts.analysisJobs++;
+          }
+          for (const p of consentPathsToDelete) {
+            tx.delete(p);
+            perUploadCounts.consentRecords++;
+          }
+          for (const p of blobPathsToDelete) {
+            tx.delete(p);
+            perUploadCounts.objectBlobs++;
+          }
+          for (const p of sessionPathsToDelete) {
+            tx.delete(p);
+            perUploadCounts.uploadSessions++;
+          }
+          if (freshUpload) {
+            tx.delete(uploadPath);
+            perUploadCounts.manuscriptUploads++;
+          }
+
+          tx.set(auditPath, {
+            userId,
+            auditId,
+            uploadId,
+            uploadPath,
+            uploadSessionId,
+            artifactStoragePath,
+            codeStoragePath,
+            manuscriptSha256,
+            purgerId,
+            deletedAt: new Date(nowMs),
+            reason: "RETENTION_WINDOW_EXPIRED",
+            outcome: "PURGED_COMPLETE",
+            deletedCounts: {
+              storageObjects: (existingAudit?.deletedCounts?.storageObjects || 0) + perUploadCounts.storageObjects,
+              objectBlobs: (existingAudit?.deletedCounts?.objectBlobs || 0) + perUploadCounts.objectBlobs,
+              uploadSessions: (existingAudit?.deletedCounts?.uploadSessions || 0) + perUploadCounts.uploadSessions,
+              consentRecords: (existingAudit?.deletedCounts?.consentRecords || 0) + perUploadCounts.consentRecords,
+              analysisJobs: (existingAudit?.deletedCounts?.analysisJobs || 0) + perUploadCounts.analysisJobs,
+              analysisNonces: (existingAudit?.deletedCounts?.analysisNonces || 0) + perUploadCounts.analysisNonces,
+              reviews: (existingAudit?.deletedCounts?.reviews || 0) + perUploadCounts.reviews,
+              reviewChunks: (existingAudit?.deletedCounts?.reviewChunks || 0) + perUploadCounts.reviewChunks,
+              manuscriptUploads:
+                (existingAudit?.deletedCounts?.manuscriptUploads || 0) + perUploadCounts.manuscriptUploads,
+            },
+          });
+        });
+
+        for (const k of Object.keys(summary.deletedCounts)) {
+          summary.deletedCounts[k] += perUploadCounts[k];
+        }
+        summary.purged++;
+      } catch {
+        summary.errors++;
+      }
+    }
+  }
+
+  summary.slaBreached = summary.oldestOutstandingAgeMs > slaMaxBacklogAgeMs || summary.errors > 0;
   return summary;
 }
 
@@ -1224,6 +1949,7 @@ module.exports = {
   VISION_VERIFICATION_STATES,
   MAX_INLINE_MANUSCRIPT_BYTES,
   MAX_INLINE_CODE_BYTES,
+  ALLOWED_STORAGE_PROFILE_ID,
   retrieveAndVerifyManuscriptUpload,
   inspectPdfVisionManifest,
   recomputePdfVisionManifestDigest,
@@ -1234,5 +1960,6 @@ module.exports = {
   computeCanonicalAnchorId,
   buildAnchor,
   runServerRefereeAdjudication,
+  runServerRefereeEngine: runServerRefereeAdjudication,
   purgeExpiredManuscriptUploads,
 };

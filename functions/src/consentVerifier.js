@@ -7,6 +7,12 @@ const CONSENT_PATH_REGEX = /^users\/([a-zA-Z0-9_-]{1,128})\/consent_records\/([a
 const ALLOWED_CONSENT_PURPOSES = new Set([
   "SERVER_REFEREE_ANALYSIS",
   "SERVER_ATTESTATION_REVALIDATION",
+  "CLINICAL_EVIDENCE_SCREENING",
+]);
+const ALLOWED_REVIEW_MODES = new Set([
+  "POST_PUBLICATION_APPRAISAL",
+  "JOURNAL_REFEREE",
+  "CLINICAL_EVIDENCE_APPRAISAL",
 ]);
 
 function makeCodedError(code, detail) {
@@ -29,6 +35,8 @@ function toMillis(ts) {
 
 /**
  * Canonical consent serialization format (paper_critic_consent_v1).
+ * Mode-bound and operation-bound: includes `reviewMode` and `purpose` so a consent granted for
+ * POST_PUBLICATION_APPRAISAL can never be replayed for CLINICAL_EVIDENCE_APPRAISAL or JOURNAL_REFEREE.
  * Must match Android Kotlin `ReviewRepository.buildCanonicalConsentPayload` byte-for-byte.
  */
 function buildCanonicalConsentPayload({
@@ -38,6 +46,7 @@ function buildCanonicalConsentPayload({
   manuscriptSha256,
   replicationCodeSha256 = "",
   pdfVisionDigestSha256 = "",
+  reviewMode = "POST_PUBLICATION_APPRAISAL",
   purpose,
   providerRoute,
   modelId,
@@ -53,6 +62,7 @@ function buildCanonicalConsentPayload({
     `manuscriptSha256=${String(manuscriptSha256 || "").trim().toLowerCase()}`,
     `replicationCodeSha256=${String(replicationCodeSha256 || "").trim().toLowerCase()}`,
     `pdfVisionDigestSha256=${String(pdfVisionDigestSha256 || "").trim().toLowerCase()}`,
+    `reviewMode=${String(reviewMode || "POST_PUBLICATION_APPRAISAL").trim()}`,
     `purpose=${String(purpose || "").trim()}`,
     `providerRoute=${String(providerRoute || "").trim()}`,
     `modelId=${String(modelId || "").trim()}`,
@@ -67,10 +77,10 @@ function computeCanonicalConsentDigest(record) {
 }
 
 /**
- * Transactionally retrieves `job.consentRecordPath`, validates strict owner/upload/digest/policy
+ * Transactionally retrieves `job.consentRecordPath`, validates strict owner/upload/digest/mode/policy
  * bindings, recomputes the canonical consent SHA-256 digest server-side, and verifies exact
  * equality with both `record.canonicalConsentDigestSha256` and `job.consentDigestAtApproval`.
- * Fails closed (`CONSENT_VERIFICATION_FAILED`) on missing, cross-user, stale, or forged records.
+ * Fails closed (`CONSENT_VERIFICATION_FAILED`) on missing, cross-user, mode-mismatched, stale, or forged records.
  */
 async function retrieveAndVerifyConsentRecord({
   store,
@@ -80,6 +90,7 @@ async function retrieveAndVerifyConsentRecord({
   expectedManuscriptSha256,
   expectedReplicationCodeSha256 = "",
   expectedPdfVisionDigestSha256 = "",
+  expectedManuscriptObjectGeneration = 0,
   nowMs = Date.now(),
   maxConsentAgeMs = 24 * 60 * 60 * 1000,
 }) {
@@ -102,6 +113,17 @@ async function retrieveAndVerifyConsentRecord({
   }
   if (String(record.manuscriptSha256 || "").toLowerCase() !== String(expectedManuscriptSha256 || "").toLowerCase()) {
     throw makeCodedError("CONSENT_VERIFICATION_FAILED", "Consent record manuscriptSha256 disagrees with verified manuscript");
+  }
+  if (
+    expectedManuscriptObjectGeneration > 0 &&
+    record.manuscriptObjectGeneration !== undefined &&
+    Number(record.manuscriptObjectGeneration || 0) > 0 &&
+    Number(record.manuscriptObjectGeneration) !== Number(expectedManuscriptObjectGeneration)
+  ) {
+    throw makeCodedError(
+      "CONSENT_VERIFICATION_FAILED",
+      "Consent record manuscriptObjectGeneration disagrees with verified private object generation"
+    );
   }
   const normalizedJobCodeSha = String(job.replicationCodeSha256 || "").trim().toLowerCase();
   const normalizedRecCodeSha = String(record.replicationCodeSha256 || "").trim().toLowerCase();
@@ -128,12 +150,31 @@ async function retrieveAndVerifyConsentRecord({
     throw makeCodedError("CONSENT_VERIFICATION_FAILED", "Consent record pdfVisionDigestSha256 disagrees with verified PDF vision digest");
   }
 
-  if (!ALLOWED_CONSENT_PURPOSES.has(String(record.purpose || ""))) {
+  const recordMode = String(record.reviewMode || "").trim();
+  const jobMode = String(job.reviewMode || "").trim();
+  if (!ALLOWED_REVIEW_MODES.has(recordMode) || recordMode !== jobMode) {
+    throw makeCodedError(
+      "CONSENT_VERIFICATION_FAILED",
+      `Consent record reviewMode ('${recordMode}') does not match job.reviewMode ('${jobMode}')`
+    );
+  }
+
+  const purpose = String(record.purpose || "").trim();
+  if (!ALLOWED_CONSENT_PURPOSES.has(purpose)) {
     throw makeCodedError("CONSENT_VERIFICATION_FAILED", "Unsupported consent purpose");
   }
   for (const field of ["providerRoute", "modelId", "policyVersion", "termsVersion"]) {
     if (!String(record[field] || "").trim()) {
       throw makeCodedError("CONSENT_VERIFICATION_FAILED", `Consent record missing required field '${field}'`);
+    }
+  }
+
+  if (jobMode === "CLINICAL_EVIDENCE_APPRAISAL") {
+    if (purpose !== "CLINICAL_EVIDENCE_SCREENING" || String(record.policyVersion || "").trim() !== "clinical-privacy-v1") {
+      throw makeCodedError(
+        "CONSENT_VERIFICATION_FAILED",
+        "CLINICAL_EVIDENCE_APPRAISAL requires explicit CLINICAL_EVIDENCE_SCREENING purpose and clinical-privacy-v1 policyVersion"
+      );
     }
   }
 
@@ -177,4 +218,5 @@ module.exports = {
   retrieveAndVerifyConsentRecord,
   CONSENT_PATH_REGEX,
   ALLOWED_CONSENT_PURPOSES,
+  ALLOWED_REVIEW_MODES,
 };

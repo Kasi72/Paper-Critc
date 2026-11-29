@@ -6,17 +6,22 @@ const crypto = require("node:crypto");
 
 const { sha256Hex, verifyAttestation } = require("../src/attestationSigner");
 const { computeCanonicalConsentDigest } = require("../src/consentVerifier");
-const { EVIDENCE_STATES, VISION_VERIFICATION_STATES } = require("../src/refereeEngine");
+const {
+  EVIDENCE_STATES,
+  VISION_VERIFICATION_STATES,
+  purgeExpiredManuscriptUploads,
+} = require("../src/refereeEngine");
 const { processAnalysisJob } = require("../src/jobWorker");
 
 /**
  * Integration test exercising the REAL exported `functions/index.js` entrypoint:
  * - Verifies Secret Manager declarations on `onAnalysisJobCreated` & `getAttestationPublicKeys`
  * - Verifies `reapExpiredAnalysisJobs` and `purgeExpiredArtifacts` scheduled exports exist
- * - Verifies `buildPublicKeyManifest` signs the manifest and exposes ONLY SPKI public keys
+ * - Verifies `buildPublicKeyManifest` signs the manifest, binds `manifestSigningKeyId`, and exposes ONLY SPKI public keys
  * - When `FIRESTORE_EMULATOR_HOST` is active, executes end-to-end Admin SDK transactions
- *   against the live Firestore emulator using the exact Android `ReviewRepository` upload,
- *   canonical consent record, and analysis job schema!
+ *   against the live Firestore emulator for both `INLINE_BOUNDED` and streamed `PRIVATE_OBJECT_STORE`
+ *   uploads, mode-bound consent, uncalibrated score gating (`credibilityScore === 0`), and full
+ *   retention graph cascade purging!
  */
 test("Exported functions/index.js declares Secret Manager bindings, reaper, retention purger, and signed public-only keyring", () => {
   const fnModule = require("../index.js");
@@ -48,12 +53,28 @@ test("Exported functions/index.js declares Secret Manager bindings, reaper, rete
   });
   assert.equal(manifest.keys.length, 1);
   assert.equal(manifest.keys[0].keyId, "ci-rot-key-v2");
+  assert.equal(manifest.manifestSigningKeyId, "ci-rot-key-v2");
   assert.ok(manifest.keys[0].spkiPublicKeyBase64.length > 80);
   assert.ok(manifest.etag.length >= 16);
   assert.ok(manifest.manifestSignatureHex.length >= 64);
   assert.equal(
     fnModule._internals.verifyPublicKeyManifestSignature(manifest, manifest.keys[0].spkiPublicKeyBase64),
     true
+  );
+  // Tampering with manifestSigningKeyId or etag MUST invalidate manifest signature verification
+  assert.equal(
+    fnModule._internals.verifyPublicKeyManifestSignature(
+      { ...manifest, manifestSigningKeyId: "wrong-key" },
+      manifest.keys[0].spkiPublicKeyBase64
+    ),
+    false
+  );
+  assert.equal(
+    fnModule._internals.verifyPublicKeyManifestSignature(
+      { ...manifest, etag: "W/\"tampered\"" },
+      manifest.keys[0].spkiPublicKeyBase64
+    ),
+    false
   );
   assert.ok(!JSON.stringify(manifest).includes("PRIVATE KEY"), "Manifest must NEVER leak private key material");
   assert.deepEqual(manifest.revokedKeyIds, ["old-key-v0"]);
@@ -119,6 +140,7 @@ References
       manuscriptSha256,
       replicationCodeSha256,
       pdfVisionDigestSha256: "",
+      reviewMode: "JOURNAL_REFEREE",
       purpose: "SERVER_REFEREE_ANALYSIS",
       providerRoute: "PaperCriticAutomatedScreeningV3",
       modelId: "automated-screening-engine-v3",
@@ -187,19 +209,28 @@ References
     assert.equal(persistedReview.reviewMode, "JOURNAL_REFEREE");
     assert.equal(persistedReview.validationStatus, "ADJUDICATED_WITH_CAVEATS");
     assert.equal(persistedReview.refereeDecision, "PROVISIONAL_APPRAISAL");
+    assert.equal(persistedReview.credibilityScore, 0, "Automated screening must emit 0 numeric score without human calibration gate");
+    assert.equal(persistedReview.methodologyScore, 0);
 
     const findings = JSON.parse(persistedReview.structuredFindingsJson);
     assert.ok(findings.length >= 2);
     assert.ok(findings.every((f) => f.evidenceState !== EVIDENCE_STATES.EXPERT_VERIFIED && f.status !== "VERIFIED"));
+    // Boundary CI (0.28 to 1.01, p = 0.05) must be INDETERMINATE rather than a false contradiction
+    const boundaryFinding = findings.find((f) => f.outcome === "INDETERMINATE");
+    assert.ok(boundaryFinding, "Boundary CI/p-value finding must be emitted as INDETERMINATE");
+    assert.equal(boundaryFinding.outcome, "INDETERMINATE");
+    assert.equal(boundaryFinding.humanReviewRequired, true);
 
     const readiness = JSON.parse(persistedReview.readinessSummaryJson);
     assert.equal(readiness.visionVerificationState, VISION_VERIFICATION_STATES.NOT_SUPPLIED);
     assert.equal(readiness.visionDigestVerified, false);
+    assert.equal(readiness.scoringStatus, "SCREENING_SIGNALS_ONLY");
 
     const manifest = JSON.parse(persistedReview.analysisManifestJson);
     assert.equal(manifest.consentVerified, true);
     assert.equal(manifest.consentRecordPath, consentPath);
     assert.equal(manifest.consentDigestAtApproval, canonicalConsentDigestSha256);
+    assert.equal(manifest.consentReviewMode, "JOURNAL_REFEREE");
 
     assert.equal(
       verifyAttestation(
@@ -217,6 +248,160 @@ References
       ),
       true
     );
+
+    // Staging smoke test 2: Streamed PRIVATE_OBJECT_STORE upload via upload_sessions + private_object_blobs + full retention graph purge
+    const streamUploadId = `up-stream-${Date.now()}`;
+    const streamSessionId = `sess_${streamUploadId}_g1`;
+    const streamConsentId = `consent-stream-${Date.now()}`;
+    const streamJobId = `job-stream-${Date.now()}`;
+    const objectPath = `private_artifacts/${userId}/${streamUploadId}/manuscript.txt`;
+    const etag = `etag_1_${manuscriptSha256.slice(0, 32)}`;
+    const chunk0 = manuscriptText.slice(0, 180);
+    const chunk1 = manuscriptText.slice(180);
+
+    await db.doc(`users/${userId}/private_object_blobs/${streamSessionId}_chunk_0`).set({
+      userId,
+      blobId: `${streamSessionId}_chunk_0`,
+      sessionId: streamSessionId,
+      uploadId: streamUploadId,
+      artifactStoragePath: objectPath,
+      chunkIndex: 0,
+      totalChunks: 2,
+      payloadUtf8: chunk0,
+      byteSize: Buffer.byteLength(chunk0, "utf8"),
+      chunkSha256Hex: sha256Hex(chunk0),
+      objectGeneration: 1,
+      createdAt: new Date(nowMs - 5000),
+    });
+    await db.doc(`users/${userId}/private_object_blobs/${streamSessionId}_chunk_1`).set({
+      userId,
+      blobId: `${streamSessionId}_chunk_1`,
+      sessionId: streamSessionId,
+      uploadId: streamUploadId,
+      artifactStoragePath: objectPath,
+      chunkIndex: 1,
+      totalChunks: 2,
+      payloadUtf8: chunk1,
+      byteSize: Buffer.byteLength(chunk1, "utf8"),
+      chunkSha256Hex: sha256Hex(chunk1),
+      objectGeneration: 1,
+      createdAt: new Date(nowMs - 5000),
+    });
+    await db.doc(`users/${userId}/upload_sessions/${streamSessionId}`).set({
+      userId,
+      sessionId: streamSessionId,
+      uploadId: streamUploadId,
+      storageProfileId: "DEFAULT_PRIVATE_ARTIFACTS",
+      artifactStoragePath: objectPath,
+      objectGeneration: 1,
+      etag,
+      status: "COMPLETED",
+      byteSize: Buffer.byteLength(manuscriptText, "utf8"),
+      sha256Hex: manuscriptSha256,
+      chunkCount: 2,
+      createdAt: new Date(nowMs - 5000),
+      completedAt: new Date(nowMs - 4900),
+      retentionDeleteAfter: new Date(nowMs + 7 * 24 * 60 * 60 * 1000),
+    });
+
+    const streamUploadPath = `users/${userId}/manuscript_uploads/${streamUploadId}`;
+    const streamConsentPath = `users/${userId}/consent_records/${streamConsentId}`;
+    const streamJobPath = `users/${userId}/analysis_jobs/${streamJobId}`;
+
+    await db.doc(streamUploadPath).set({
+      userId,
+      uploadId: streamUploadId,
+      storageMode: "PRIVATE_OBJECT_STORE",
+      storageProfileId: "DEFAULT_PRIVATE_ARTIFACTS",
+      uploadSessionId: streamSessionId,
+      artifactStoragePath: objectPath,
+      manuscriptObjectGeneration: 1,
+      manuscriptObjectEtag: etag,
+      artifactEncryptionMode: "CMEK_OR_GOOGLE_MANAGED_AES256",
+      manuscriptByteSize: Buffer.byteLength(manuscriptText, "utf8"),
+      declaredManuscriptSha256: manuscriptSha256,
+      createdAt: new Date(nowMs - 4800),
+      retentionDeleteAfter: new Date(nowMs + 7 * 24 * 60 * 60 * 1000),
+    });
+
+    const streamConsent = {
+      userId,
+      consentId: streamConsentId,
+      uploadId: streamUploadId,
+      manuscriptUploadPath: streamUploadPath,
+      manuscriptSha256,
+      replicationCodeSha256: "",
+      pdfVisionDigestSha256: "",
+      reviewMode: "CLINICAL_EVIDENCE_APPRAISAL",
+      purpose: "CLINICAL_EVIDENCE_SCREENING",
+      providerRoute: "PaperCriticAutomatedScreeningV3",
+      modelId: "automated-screening-engine-v3",
+      policyVersion: "clinical-privacy-v1",
+      termsVersion: "terms-v1",
+      approvedAtMs,
+      approvedAt: new Date(approvedAtMs),
+      manuscriptObjectGeneration: 1,
+      manuscriptObjectEtag: etag,
+      createdAt: new Date(nowMs - 4500),
+      retentionDeleteAfter: new Date(nowMs + 30 * 24 * 60 * 60 * 1000),
+    };
+    const streamConsentDigest = computeCanonicalConsentDigest(streamConsent);
+    await db.doc(streamConsentPath).set({
+      ...streamConsent,
+      canonicalConsentDigestSha256: streamConsentDigest,
+    });
+    await db.doc(streamJobPath).set({
+      userId,
+      jobId: streamJobId,
+      status: "PENDING",
+      manuscriptSha256,
+      manuscriptUploadPath: streamUploadPath,
+      consentRecordPath: streamConsentPath,
+      consentDigestAtApproval: streamConsentDigest,
+      reviewMode: "CLINICAL_EVIDENCE_APPRAISAL",
+      manuscriptObjectGeneration: 1,
+      manuscriptObjectEtag: etag,
+      nonce: `emu_stream_nonce_${Date.now()}`,
+      idempotencyKey: `idem_stream_${Date.now()}`,
+      attemptCount: 0,
+      createdAt: new Date(nowMs - 3000),
+      consentApprovedAt: new Date(approvedAtMs),
+      expiresAt: new Date(nowMs + 3600_000),
+      retentionDeleteAfter: new Date(nowMs + 7 * 24 * 60 * 60 * 1000),
+    });
+
+    const streamResult = await processAnalysisJob({
+      store,
+      userId,
+      jobId: streamJobId,
+      workerId: "emu-worker-stream",
+      nowMs,
+      signerConfig: {
+        privateKeyPem: privateKey,
+        keyId: "emu-key-v1",
+        issuer: "paper-critic-backend",
+        ttlMs: 86_400_000,
+      },
+    });
+    assert.equal(streamResult.status, "COMPLETED");
+
+    // Full retention graph cascade purge on expiry deletes blobs, session, upload, consent, job, nonce, and review
+    const purgeResult = await purgeExpiredManuscriptUploads({
+      store,
+      candidateUploadPaths: [streamUploadPath],
+      purgerId: "emu-purger",
+      nowMs: nowMs + 8 * 24 * 60 * 60 * 1000,
+    });
+    assert.equal(purgeResult.purged, 1);
+    assert.equal((await db.doc(streamUploadPath).get()).exists, false);
+    assert.equal((await db.doc(`users/${userId}/upload_sessions/${streamSessionId}`).get()).exists, false);
+    assert.equal((await db.doc(`users/${userId}/private_object_blobs/${streamSessionId}_chunk_0`).get()).exists, false);
+    assert.equal((await db.doc(streamConsentPath).get()).exists, false);
+    assert.equal((await db.doc(streamJobPath).get()).exists, false);
+    assert.equal((await db.doc(`users/${userId}/reviews/${streamResult.reviewId}`).get()).exists, false);
+    const delAudit = (await db.doc(`users/${userId}/deletion_audit_logs/del_${streamUploadId}`).get()).data();
+    assert.ok(delAudit);
+    assert.equal(delAudit.outcome, "PURGED_COMPLETE");
   } finally {
     await app.delete();
   }

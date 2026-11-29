@@ -410,7 +410,7 @@
     },
     "ManuscriptUpload": {
       "title": "ManuscriptUpload",
-      "description": "Immutable owner-isolated manuscript metadata/digest record backed by private encrypted object storage (for full manuscripts) or bounded inline text (<=64KB) for server-side digest recomputation.",
+      "description": "Immutable owner-isolated manuscript metadata/digest record backed by server-configured private encrypted object storage (with verified uploadSessionId, manuscriptObjectGeneration, and manuscriptObjectEtag) or bounded inline text (<=64KB) for server-side digest recomputation.",
       "type": "object",
       "properties": {
         "userId": {
@@ -426,13 +426,26 @@
           "enum": ["PRIVATE_OBJECT_STORE", "INLINE_BOUNDED"],
           "description": "Storage backing mode for manuscript bytes"
         },
+        "storageProfileId": {
+          "type": "string",
+          "enum": ["DEFAULT_PRIVATE_ARTIFACTS"],
+          "description": "Fixed server-resolved storage profile identifier (client-supplied bucket names are forbidden)"
+        },
+        "uploadSessionId": {
+          "type": "string",
+          "description": "Verified completed upload session receipt identifier"
+        },
         "artifactStoragePath": {
           "type": "string",
           "description": "Owner-scoped private object storage path (private_artifacts/{userId}/...)"
         },
-        "artifactStorageBucket": {
+        "manuscriptObjectGeneration": {
+          "type": "integer",
+          "description": "Immutable object generation bound at upload and consent time"
+        },
+        "manuscriptObjectEtag": {
           "type": "string",
-          "description": "Private object storage bucket identifier"
+          "description": "Immutable object ETag bound at upload and consent time"
         },
         "artifactEncryptionMode": {
           "type": "string",
@@ -475,14 +488,39 @@
         "retentionDeleteAfter": {
           "type": "string",
           "format": "date-time",
-          "description": "Retention expiry timestamp enforced by server purge worker"
+          "description": "Retention expiry timestamp enforced by server cascade purge worker"
         }
       },
       "required": ["userId", "uploadId", "declaredManuscriptSha256", "createdAt"]
     },
+    "UploadSession": {
+      "title": "UploadSession",
+      "description": "Immutable completion receipt for a streamed private-artifact upload binding objectGeneration, etag, byteSize, and sha256Hex.",
+      "type": "object",
+      "properties": {
+        "userId": { "type": "string" },
+        "sessionId": { "type": "string" },
+        "uploadId": { "type": "string" },
+        "storageProfileId": { "type": "string", "enum": ["DEFAULT_PRIVATE_ARTIFACTS"] },
+        "artifactStoragePath": { "type": "string" },
+        "objectGeneration": { "type": "integer" },
+        "etag": { "type": "string" },
+        "byteSize": { "type": "integer" },
+        "sha256Hex": { "type": "string" },
+        "chunkCount": { "type": "integer" },
+        "status": { "type": "string", "enum": ["COMPLETED"] },
+        "createdAt": { "type": "string", "format": "date-time" },
+        "completedAt": { "type": "string", "format": "date-time" }
+      },
+      "required": [
+        "userId", "sessionId", "uploadId", "storageProfileId", "artifactStoragePath",
+        "objectGeneration", "etag", "byteSize", "sha256Hex", "chunkCount", "status",
+        "createdAt", "completedAt"
+      ]
+    },
     "ConsentRecord": {
       "title": "ConsentRecord",
-      "description": "Immutable owner-created cryptographic consent record bound to a specific upload, manuscript digest, provider route, model, policy/terms versions, and approval timestamp.",
+      "description": "Immutable owner-created cryptographic consent record bound to a specific upload, manuscript digest, reviewMode, purpose, provider route, model, policy/terms versions, and approval timestamp.",
       "type": "object",
       "properties": {
         "userId": { "type": "string" },
@@ -492,7 +530,14 @@
         "manuscriptSha256": { "type": "string" },
         "replicationCodeSha256": { "type": "string" },
         "pdfVisionDigestSha256": { "type": "string" },
-        "purpose": { "type": "string", "enum": ["SERVER_REFEREE_ANALYSIS", "SERVER_ATTESTATION_REVALIDATION"] },
+        "reviewMode": {
+          "type": "string",
+          "enum": ["POST_PUBLICATION_APPRAISAL", "JOURNAL_REFEREE", "CLINICAL_EVIDENCE_APPRAISAL"]
+        },
+        "purpose": {
+          "type": "string",
+          "enum": ["SERVER_REFEREE_ANALYSIS", "SERVER_ATTESTATION_REVALIDATION", "CLINICAL_EVIDENCE_SCREENING"]
+        },
         "providerRoute": { "type": "string" },
         "modelId": { "type": "string" },
         "policyVersion": { "type": "string" },
@@ -505,13 +550,13 @@
       },
       "required": [
         "userId", "consentId", "uploadId", "manuscriptUploadPath", "manuscriptSha256",
-        "purpose", "providerRoute", "modelId", "policyVersion", "termsVersion",
+        "reviewMode", "purpose", "providerRoute", "modelId", "policyVersion", "termsVersion",
         "approvedAtMs", "approvedAt", "canonicalConsentDigestSha256", "createdAt"
       ]
     },
     "DeletionAuditLog": {
       "title": "DeletionAuditLog",
-      "description": "Immutable server-written audit record emitted whenever the retention purge worker deletes expired manuscript uploads and backing private storage objects.",
+      "description": "Immutable server-written audit record emitted whenever the retention cascade purge worker deletes expired manuscript uploads and all linked artifacts.",
       "type": "object",
       "properties": {
         "userId": { "type": "string" },
@@ -522,7 +567,8 @@
         "manuscriptSha256": { "type": "string" },
         "purgerId": { "type": "string" },
         "deletedAt": { "type": "string", "format": "date-time" },
-        "reason": { "type": "string" }
+        "reason": { "type": "string" },
+        "outcome": { "type": "string" }
       },
       "required": ["userId", "auditId", "uploadId", "uploadPath", "purgerId", "deletedAt", "reason"]
     },
@@ -560,17 +606,23 @@
       },
       "description": "Per-user subcollection of critical journal paper reviews and source-anchored appraisal dossiers. Client creates are restricted to provisional/unattested states; attested reviews are written exclusively by the backend Admin SDK worker."
     },
+    "/users/{userId}/upload_sessions/{sessionId}": {
+      "schema": {
+        "$ref": "#/entities/UploadSession"
+      },
+      "description": "Immutable owner-isolated upload completion receipts binding objectGeneration, etag, byteSize, and sha256Hex."
+    },
     "/users/{userId}/manuscript_uploads/{uploadId}": {
       "schema": {
         "$ref": "#/entities/ManuscriptUpload"
       },
-      "description": "Immutable owner-isolated manuscript upload metadata/digests backed by private object storage (or bounded inline text <=64KB) referenced by AnalysisJobs."
+      "description": "Immutable owner-isolated manuscript upload metadata/digests backed by server-configured private object storage (or bounded inline text <=64KB) referenced by AnalysisJobs."
     },
     "/users/{userId}/consent_records/{consentId}": {
       "schema": {
         "$ref": "#/entities/ConsentRecord"
       },
-      "description": "Immutable owner-created canonical consent records recomputed and verified server-side before analysis execution."
+      "description": "Immutable owner-created mode-bound canonical consent records recomputed and verified server-side before analysis execution."
     },
     "/users/{userId}/analysis_jobs/{jobId}": {
       "schema": {
@@ -582,7 +634,7 @@
       "schema": {
         "$ref": "#/entities/DeletionAuditLog"
       },
-      "description": "Immutable server-only deletion audit logs recording retention purge events (owner read-only)."
+      "description": "Immutable server-only deletion audit logs recording retention cascade purge events (owner read-only)."
     },
     "/users/{userId}/analysis_nonces/{nonce}": {
       "schema": {

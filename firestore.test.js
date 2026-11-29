@@ -751,13 +751,57 @@ test("Referee provenance, manifest, abstention, auditCommitment immutability, an
       manuscriptText: "M".repeat(65537),
     })
   );
-  // Valid PRIVATE_OBJECT_STORE metadata-only upload succeeds
+  // Immutable upload_sessions/{sessionId} and private_object_blobs/{blobId} for real streamed PRIVATE_OBJECT_STORE uploads
+  const sessionsCol = aliceDb.collection("users").doc(ALICE_UID).collection("upload_sessions");
+  const blobsCol = aliceDb.collection("users").doc(ALICE_UID).collection("private_object_blobs");
+  const validSession = {
+    userId: ALICE_UID,
+    sessionId: "sess_upload_obj_001_g1",
+    uploadId: "upload_obj_001",
+    storageProfileId: "DEFAULT_PRIVATE_ARTIFACTS",
+    artifactStoragePath: `private_artifacts/${ALICE_UID}/upload_obj_001/manuscript.txt`,
+    objectGeneration: 1,
+    etag: "etag_1_" + "a".repeat(32),
+    status: "COMPLETED",
+    byteSize: 120000,
+    sha256Hex: "a".repeat(64),
+    chunkCount: 1,
+    createdAt: new Date(nowMs - 3000),
+    completedAt: new Date(nowMs - 2900),
+    retentionDeleteAfter: new Date(nowMs + 7 * 24 * 60 * 60 * 1000),
+  };
+  await assertSucceeds(sessionsCol.doc("sess_upload_obj_001_g1").set(validSession));
+  await assertFails(sessionsCol.doc("sess_upload_obj_001_g1").update({ objectGeneration: 2 }));
+  await assertFails(
+    bobDb.collection("users").doc(ALICE_UID).collection("upload_sessions").doc("sess_upload_obj_001_g1").get()
+  );
+  const validBlob = {
+    userId: ALICE_UID,
+    blobId: "sess_upload_obj_001_g1_chunk_0",
+    sessionId: "sess_upload_obj_001_g1",
+    uploadId: "upload_obj_001",
+    artifactStoragePath: `private_artifacts/${ALICE_UID}/upload_obj_001/manuscript.txt`,
+    chunkIndex: 0,
+    totalChunks: 1,
+    payloadUtf8: "Streamed private manuscript chunk body.",
+    byteSize: 39,
+    chunkSha256Hex: "c".repeat(64),
+    objectGeneration: 1,
+    createdAt: new Date(nowMs - 3000),
+  };
+  await assertSucceeds(blobsCol.doc("sess_upload_obj_001_g1_chunk_0").set(validBlob));
+  await assertFails(blobsCol.doc("sess_upload_obj_001_g1_chunk_0").update({ payloadUtf8: "Tampered" }));
+
+  // Valid PRIVATE_OBJECT_STORE upload bound to uploadSessionId, objectGeneration, and server storageProfileId succeeds
   const validObjectUpload = {
     userId: ALICE_UID,
     uploadId: "upload_obj_001",
     storageMode: "PRIVATE_OBJECT_STORE",
+    storageProfileId: "DEFAULT_PRIVATE_ARTIFACTS",
+    uploadSessionId: "sess_upload_obj_001_g1",
     artifactStoragePath: `private_artifacts/${ALICE_UID}/upload_obj_001/manuscript.txt`,
-    artifactStorageBucket: "paper-critic-private.appspot.com",
+    manuscriptObjectGeneration: 1,
+    manuscriptObjectEtag: "etag_1_" + "a".repeat(32),
     artifactEncryptionMode: "CMEK_OR_GOOGLE_MANAGED_AES256",
     manuscriptByteSize: 120000,
     declaredManuscriptSha256: "a".repeat(64),
@@ -765,6 +809,14 @@ test("Referee provenance, manifest, abstention, auditCommitment immutability, an
     retentionDeleteAfter: new Date(nowMs + 7 * 24 * 60 * 60 * 1000),
   };
   await assertSucceeds(uploadsCol.doc("upload_obj_001").set(validObjectUpload));
+  // Client-controlled artifactStorageBucket MUST be rejected by rules
+  await assertFails(
+    uploadsCol.doc("upload_obj_bad_bucket").set({
+      ...validObjectUpload,
+      uploadId: "upload_obj_bad_bucket",
+      artifactStorageBucket: "attacker-exfil-bucket.appspot.com",
+    })
+  );
   // PRIVATE_OBJECT_STORE with inline manuscriptText MUST fail
   await assertFails(
     uploadsCol.doc("upload_obj_inline_leak").set({
@@ -793,7 +845,7 @@ test("Referee provenance, manifest, abstention, auditCommitment immutability, an
     bobDb.collection("users").doc(ALICE_UID).collection("manuscript_uploads").doc("upload_001").get()
   );
 
-  // Immutable owner-isolated consent_records/{consentId} rules
+  // Immutable owner-isolated mode-bound consent_records/{consentId} rules
   const consentsCol = aliceDb.collection("users").doc(ALICE_UID).collection("consent_records");
   const validConsent = {
     userId: ALICE_UID,
@@ -801,6 +853,7 @@ test("Referee provenance, manifest, abstention, auditCommitment immutability, an
     uploadId: "upload_001",
     manuscriptUploadPath: `users/${ALICE_UID}/manuscript_uploads/upload_001`,
     manuscriptSha256: "a".repeat(64),
+    reviewMode: "POST_PUBLICATION_APPRAISAL",
     purpose: "SERVER_REFEREE_ANALYSIS",
     providerRoute: "PaperCriticAutomatedScreeningV3",
     modelId: "automated-screening-engine-v3",
@@ -813,6 +866,26 @@ test("Referee provenance, manifest, abstention, auditCommitment immutability, an
     retentionDeleteAfter: new Date(nowMs + 30 * 24 * 60 * 60 * 1000),
   };
   await assertSucceeds(consentsCol.doc("consent_001").set(validConsent));
+  // CLINICAL_EVIDENCE_APPRAISAL consent without clinical purpose + clinical-privacy-v1 MUST fail
+  await assertFails(
+    consentsCol.doc("consent_clinical_bad_policy").set({
+      ...validConsent,
+      consentId: "consent_clinical_bad_policy",
+      reviewMode: "CLINICAL_EVIDENCE_APPRAISAL",
+      purpose: "SERVER_REFEREE_ANALYSIS",
+      policyVersion: "privacy-v1",
+    })
+  );
+  // CLINICAL_EVIDENCE_APPRAISAL consent with CLINICAL_EVIDENCE_SCREENING + clinical-privacy-v1 succeeds
+  await assertSucceeds(
+    consentsCol.doc("consent_clinical_ok").set({
+      ...validConsent,
+      consentId: "consent_clinical_ok",
+      reviewMode: "CLINICAL_EVIDENCE_APPRAISAL",
+      purpose: "CLINICAL_EVIDENCE_SCREENING",
+      policyVersion: "clinical-privacy-v1",
+    })
+  );
   // Consent records are immutable after creation
   await assertFails(consentsCol.doc("consent_001").update({ policyVersion: "privacy-v2" }));
   // Cross-user or mismatched upload path on consent record MUST fail
@@ -948,6 +1021,9 @@ test("Referee provenance, manifest, abstention, auditCommitment immutability, an
   await assertFails(noncesCol.doc("nonce_secure_random_123456").get());
   await assertFails(noncesCol.get());
 
+  await assertSucceeds(sessionsCol.doc("sess_upload_obj_001_g1").delete());
+  await assertSucceeds(blobsCol.doc("sess_upload_obj_001_g1_chunk_0").delete());
+  await assertSucceeds(consentsCol.doc("consent_clinical_ok").delete());
   await assertSucceeds(uploadsCol.doc("upload_obj_001").delete());
   await assertSucceeds(uploadsCol.doc("upload_001").delete());
   await assertSucceeds(consentsCol.doc("consent_001").delete());

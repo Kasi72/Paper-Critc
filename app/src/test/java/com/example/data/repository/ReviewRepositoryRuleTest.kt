@@ -303,20 +303,52 @@ class ReviewRepositoryRuleTest : FirestoreEmulatorTestBase() {
     assertEquals(consentRef.canonicalConsentDigestSha256, persistedJob.getString("consentDigestAtApproval"))
     assertTrue((persistedJob.getString("idempotencyKey") ?: "").length >= 8)
 
-    // 4. Real Android repository PRIVATE_OBJECT_STORE metadata-only upload also passes live Firestore rules
+    // 4. Real Android repository PRIVATE_OBJECT_STORE streaming upload writes blobs, upload_sessions receipt, and upload metadata
     val objectUploadRef = withTimeout(DEFAULT_TIMEOUT_MS) {
       repository.createManuscriptUpload(
+        manuscriptText = manuscriptText,
+        replicationCodeText = codeText,
         storageMode = UploadStorageMode.PRIVATE_OBJECT_STORE,
-        declaredManuscriptSha256 = uploadRef.manuscriptSha256,
-        artifactStoragePath = "private_artifacts/$uid/large_trial/manuscript.txt",
-        artifactStorageBucket = "paper-critic-private.appspot.com",
-        manuscriptByteSize = 150_000,
         expectedUserId = uid
       )
     }
     assertEquals(UploadStorageMode.PRIVATE_OBJECT_STORE, objectUploadRef.storageMode)
+    assertTrue(objectUploadRef.uploadSessionId.isNotBlank())
+    assertEquals(1L, objectUploadRef.manuscriptObjectGeneration)
+    assertTrue(objectUploadRef.manuscriptObjectEtag.startsWith("etag_1_"))
 
-    // 5. Legacy/broken job payload missing manuscriptUploadPath or consentRecordPath MUST be rejected by Firestore rules
+    val persistedSession = withTimeout(DEFAULT_TIMEOUT_MS) {
+      firestore.collection("users").document(uid)
+        .collection("upload_sessions").document(objectUploadRef.uploadSessionId)
+        .get()
+        .await()
+    }
+    assertTrue("Streaming upload must write upload_sessions completion receipt", persistedSession.exists())
+    assertEquals("COMPLETED", persistedSession.getString("status"))
+    assertEquals(objectUploadRef.manuscriptSha256, persistedSession.getString("sha256Hex"))
+
+    // 5. Clinical mode consent + job requires CLINICAL_EVIDENCE_SCREENING purpose and clinical-privacy-v1 policy
+    val clinicalConsentRef = withTimeout(DEFAULT_TIMEOUT_MS) {
+      repository.createConsentRecord(
+        uploadRef = objectUploadRef,
+        reviewMode = com.example.data.model.ReviewMode.CLINICAL_EVIDENCE_APPRAISAL,
+        purpose = "CLINICAL_EVIDENCE_SCREENING",
+        policyVersion = "clinical-privacy-v1",
+        expectedUserId = uid
+      )
+    }
+    assertEquals(com.example.data.model.ReviewMode.CLINICAL_EVIDENCE_APPRAISAL, clinicalConsentRef.reviewMode)
+    val clinicalJobId = withTimeout(DEFAULT_TIMEOUT_MS) {
+      repository.enqueueAnalysisJob(
+        uploadRef = objectUploadRef,
+        consentRef = clinicalConsentRef,
+        reviewMode = com.example.data.model.ReviewMode.CLINICAL_EVIDENCE_APPRAISAL,
+        expectedUserId = uid
+      )
+    }
+    assertTrue(clinicalJobId.isNotBlank())
+
+    // 6. Legacy/broken job payload missing manuscriptUploadPath or consentRecordPath MUST be rejected by Firestore rules
     val missingPathsResult = runCatching {
       withTimeout(DEFAULT_TIMEOUT_MS) {
         val nowMs = System.currentTimeMillis()

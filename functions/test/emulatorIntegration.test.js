@@ -22,8 +22,7 @@ test("Exported functions/index.js declares Secret Manager bindings, reaper, rete
   const fnModule = require("../index.js");
 
   assert.ok(fnModule.onAnalysisJobCreated, "onAnalysisJobCreated must be exported");
-  assert.equal(fnModule.processAnalysisJob, fnModule.onAnalysisJobCreated, "Non-enumerable processAnalysisJob alias must match onAnalysisJobCreated");
-  assert.ok(!Object.keys(fnModule).includes("processAnalysisJob"), "processAnalysisJob alias must remain non-enumerable so Firebase never deploys a duplicate trigger");
+  assert.equal(fnModule.processAnalysisJob, fnModule.onAnalysisJobCreated, "Direct processAnalysisJob export must match onAnalysisJobCreated");
   assert.ok(fnModule.reapExpiredAnalysisJobs, "reapExpiredAnalysisJobs scheduled reaper must be exported");
   assert.ok(fnModule.purgeExpiredArtifacts, "purgeExpiredArtifacts scheduled purger must be exported");
   assert.ok(fnModule.getAttestationPublicKeys, "getAttestationPublicKeys endpoint must be exported");

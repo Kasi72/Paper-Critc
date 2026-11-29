@@ -21,6 +21,10 @@ android {
     versionName = "1.0"
 
     testInstrumentationRunner = "androidx.test.runner.AndroidJUnitRunner"
+    buildConfigField("String", "ATTESTATION_PUBLIC_KEY_SPKI_B64", "\"NONE\"")
+    buildConfigField("String", "ATTESTATION_KEY_ID", "\"pc-attest-2026-p256-v1\"")
+    buildConfigField("String", "ATTESTATION_ISSUER", "\"paper-critic-backend\"")
+    buildConfigField("String", "ATTESTATION_REVOKED_KEY_IDS", "\"NONE\"")
   }
 
   // Do not remove or modify these signingConfigs. They are necessary for building, installing,

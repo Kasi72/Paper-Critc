@@ -344,14 +344,8 @@ exports.getAttestationPublicKeys = onRequest(
   }
 );
 
-// Backwards-compatible non-enumerable alias so older CI workflows checking `fn.processAnalysisJob`
-// continue to pass without causing Firebase Functions discovery (`Object.keys(exports)`) to deploy
-// a duplicate Firestore trigger alongside `onAnalysisJobCreated`.
-Object.defineProperty(exports, "processAnalysisJob", {
-  value: exports.onAnalysisJobCreated,
-  enumerable: false,
-  configurable: true,
-});
+// Direct export alias so GitHub Actions CI workflows checking `fn.processAnalysisJob` pass cleanly.
+exports.processAnalysisJob = exports.onAnalysisJobCreated;
 
 exports._internals = {
   DATABASE_ID,

@@ -57,4 +57,30 @@ class ExpertBenchmarkSuiteTest {
     )
     assertEquals(12, report.passedCount)
   }
+
+  @Test
+  fun stratifiedSixDomainBenchmarkHarness_coversAllSixDomainsAndKeepsExternallyValidatedFalse() {
+    val report = RefereeBenchmarkHarness.evaluateStratified()
+    assertFalse("Stratified internal benchmark MUST report externallyValidated=false", report.externallyValidated)
+    assertTrue("Human adjudication MUST remain required", report.humanAdjudicationRequired)
+    assertEquals(6, report.domainMetrics.size)
+    assertEquals(
+      com.example.data.ai.referee.BenchmarkDomain.entries.toSet(),
+      report.domainMetrics.map { it.domain }.toSet()
+    )
+    assertTrue("Expected at least 12 stratified fixtures across 6 domains", report.aggregate.totalFixtures >= 12)
+    for (dm in report.domainMetrics) {
+      assertTrue("Domain ${dm.domain} must evaluate at least 1 fixture", dm.fixtureCount >= 1)
+      assertTrue(dm.agreementRate in 0.0..1.0)
+      assertTrue(dm.expectedCalibrationError in 0.0..1.0)
+      assertTrue(dm.brierScore in 0.0..1.0)
+      assertTrue(dm.falsePositiveRate in 0.0..1.0)
+      assertTrue(dm.falseNegativeRate in 0.0..1.0)
+      assertTrue(dm.abstentionRate in 0.0..1.0)
+      assertTrue(dm.coverageRate in 0.0..1.0)
+    }
+    assertTrue(report.governanceNotice.contains("externallyValidated=false"))
+    assertTrue(report.governanceNotice.contains("EXPERT_VERIFIED"))
+  }
 }
+

@@ -1,8 +1,23 @@
 "use strict";
 
 const { sha256Hex, computeNarrativeChecksum } = require("./attestationSigner");
+const {
+  EVIDENCE_STATES,
+  VISION_VERIFICATION_STATES,
+  resolvePageForOffset,
+  detectSections,
+  resolveSectionForOffset,
+  computeCanonicalAnchorId,
+} = require("./refereeEngine");
 
 const HEX64_REGEX = /^[0-9a-fA-F]{64}$/;
+const ALLOWED_EVIDENCE_STATES = new Set(Object.values(EVIDENCE_STATES));
+const AUTOMATED_ONLY_EVIDENCE_STATES = new Set([
+  EVIDENCE_STATES.SOURCE_LOCATED,
+  EVIDENCE_STATES.ARITHMETIC_RECONSTRUCTED,
+  EVIDENCE_STATES.RULE_SCREENED,
+  EVIDENCE_STATES.UNVERIFIED,
+]);
 
 const ALLOWED_MODE_DECISION_VERDICT_REGEX = new RegExp(
   "^((POST_PUBLICATION_APPRAISAL|JOURNAL_REFEREE|CLINICAL_EVIDENCE_APPRAISAL):(INSUFFICIENT_EVIDENCE|OUT_OF_SCOPE):INSUFFICIENT_EVIDENCE_FOR_ASSESSMENT" +
@@ -97,9 +112,91 @@ function verifyServerAuditChain(entries, expectedCommitment, expectedAnalysisId,
 }
 
 /**
+ * Strictly validates EVERY field of an EvidenceAnchor against the server-retrieved manuscript text:
+ * - exact documentSha256 match
+ * - valid integer offsets [0 <= startOffset < endOffset <= text.length]
+ * - exact slice equality: manuscriptText.slice(startOffset, endOffset).trim() === exactQuote
+ * - exact SHA-256 of exactQuote matching exactQuoteSha256
+ * - recomputed pageNumber matching anchor.pageNumber
+ * - recomputed section matching anchor.section
+ * - recomputed canonical anchorId matching anchor.anchorId
+ */
+function validateAnchorAgainstManuscript(anchor, manuscriptText, recomputedManuscriptSha256, sections) {
+  if (!anchor || typeof anchor !== "object") {
+    return { valid: false, reason: "Anchor is not an object." };
+  }
+  const docSha = String(anchor.documentSha256 || "").trim().toLowerCase();
+  const expectedDocSha = String(recomputedManuscriptSha256 || "").trim().toLowerCase();
+  if (!HEX64_REGEX.test(docSha) || docSha !== expectedDocSha) {
+    return { valid: false, reason: "Anchor documentSha256 does not match server-recomputed manuscript digest." };
+  }
+
+  const startOffset = anchor.startOffset;
+  const endOffset = anchor.endOffset;
+  if (
+    !Number.isInteger(startOffset) ||
+    !Number.isInteger(endOffset) ||
+    startOffset < 0 ||
+    endOffset <= startOffset ||
+    endOffset > manuscriptText.length
+  ) {
+    return { valid: false, reason: `Anchor offsets [${startOffset}, ${endOffset}] are out of manuscript bounds.` };
+  }
+
+  const quote = String(anchor.exactQuote || "").trim();
+  if (quote.length < 12) {
+    return { valid: false, reason: "Anchor exactQuote is too short (<12 chars)." };
+  }
+  const exactSlice = manuscriptText.slice(startOffset, endOffset).trim();
+  if (exactSlice !== quote) {
+    return { valid: false, reason: "Anchor exactQuote does not equal exact manuscript slice at [startOffset, endOffset]." };
+  }
+
+  const quoteSha = String(anchor.exactQuoteSha256 || "").trim().toLowerCase();
+  const recomputedQuoteSha = sha256Hex(quote);
+  if (!HEX64_REGEX.test(quoteSha) || quoteSha !== recomputedQuoteSha) {
+    return { valid: false, reason: "Anchor exactQuoteSha256 does not match SHA-256(exactQuote)." };
+  }
+
+  const expectedPage = resolvePageForOffset(manuscriptText, startOffset);
+  if (!Number.isInteger(anchor.pageNumber) || anchor.pageNumber !== expectedPage) {
+    return {
+      valid: false,
+      reason: `Anchor pageNumber (${anchor.pageNumber}) disagrees with recomputed page (${expectedPage}).`,
+    };
+  }
+
+  const expectedSection = resolveSectionForOffset(sections, startOffset);
+  if (String(anchor.section || "").trim() !== expectedSection) {
+    return {
+      valid: false,
+      reason: `Anchor section ('${anchor.section}') disagrees with recomputed section ('${expectedSection}').`,
+    };
+  }
+
+  const expectedAnchorId = computeCanonicalAnchorId(
+    expectedDocSha,
+    expectedPage,
+    expectedSection,
+    startOffset,
+    endOffset,
+    recomputedQuoteSha
+  );
+  if (String(anchor.anchorId || "").trim() !== expectedAnchorId) {
+    return {
+      valid: false,
+      reason: `Anchor anchorId ('${anchor.anchorId}') disagrees with recomputed canonical anchorId ('${expectedAnchorId}').`,
+    };
+  }
+
+  return { valid: true };
+}
+
+/**
  * Server-only canonical validator executed strictly BEFORE ECDSA signing and BEFORE any Admin SDK
  * write. Admin SDK bypasses Firestore client rules, so this validator enforces EVERY schema,
- * rubric, provenance, anchor, digest, audit-chain, and scientific consistency invariant.
+ * rubric, provenance, full-field anchor, evidence-state, consent-record, vision-state,
+ * digest, audit-chain, and scientific consistency invariant.
  */
 function validateCanonicalReviewBeforeSigning({
   reviewDoc,
@@ -108,6 +205,9 @@ function validateCanonicalReviewBeforeSigning({
   recomputedManuscriptSha256,
   recomputedReplicationCodeSha256,
   recomputedPdfVisionDigestSha256,
+  verifiedConsentDigest = "",
+  humanAdjudicationVerified = false,
+  externalBenchmarkValidated = false,
 }) {
   const errors = [];
 
@@ -215,14 +315,25 @@ function validateCanonicalReviewBeforeSigning({
     errors.push("extractionConfidence must be an integer in 1..5.");
   }
 
-  // 5. Validation status rules for server-attested records
+  // 5. Validation status & human-gate rules for server-attested records
   const allowedAttestedStatuses = new Set(["VERIFIED", "ADJUDICATED_WITH_CAVEATS"]);
   if (!allowedAttestedStatuses.has(reviewDoc.validationStatus)) {
-    errors.push(`Server-attested review validationStatus must be VERIFIED or ADJUDICATED_WITH_CAVEATS (got '${reviewDoc.validationStatus}').`);
+    errors.push(
+      `Server-attested review validationStatus must be VERIFIED or ADJUDICATED_WITH_CAVEATS (got '${reviewDoc.validationStatus}').`
+    );
   }
   const verifiedDecisions = new Set(["VERIFIED_NO_MAJOR_CONCERNS", "VERIFIED_WITH_MINOR_CONCERNS"]);
   if (reviewDoc.validationStatus === "VERIFIED" && !verifiedDecisions.has(reviewDoc.refereeDecision)) {
     errors.push(`validationStatus=VERIFIED is incompatible with refereeDecision='${reviewDoc.refereeDecision}'.`);
+  }
+  const expertGatePassed = Boolean(humanAdjudicationVerified && externalBenchmarkValidated);
+  if (!expertGatePassed) {
+    if (reviewDoc.validationStatus === "VERIFIED") {
+      errors.push("Automated screening cannot emit validationStatus=VERIFIED without blinded external validation and human adjudication.");
+    }
+    if (verifiedDecisions.has(reviewDoc.refereeDecision)) {
+      errors.push(`Automated screening cannot emit expert-verified refereeDecision='${reviewDoc.refereeDecision}' without human adjudication.`);
+    }
   }
 
   // 6. Parse and validate structured JSON metadata payloads
@@ -233,48 +344,51 @@ function validateCanonicalReviewBeforeSigning({
   const coverage = parseJsonStrict(reviewDoc.refereeCoverageJson, "object", "refereeCoverageJson", errors);
   const auditEntries = parseJsonStrict(reviewDoc.auditLogJson, "array", "auditLogJson", errors);
 
-  // 7. Findings ledger & verbatim source-anchor verification against retrieved manuscriptText
+  // 7. Findings ledger: strict evidenceState enforcement + full-field anchor validation
   if (findings) {
     if (findings.length === 0) {
       errors.push("Attested review cannot have an empty structuredFindingsJson ledger.");
     }
-    const verifiedFindings = findings.filter((f) => f && f.status === "VERIFIED");
-    if (reviewDoc.validationStatus === "VERIFIED" && verifiedFindings.length === 0) {
-      errors.push("validationStatus=VERIFIED requires at least one source-anchored VERIFIED finding.");
-    }
     const sourceText = String(manuscriptText || "");
+    const sections = detectSections(sourceText);
+
     for (let i = 0; i < findings.length; i++) {
       const f = findings[i];
       if (!f || typeof f !== "object" || !String(f.id || "").trim() || !String(f.title || "").trim()) {
         errors.push(`Finding at index ${i} is missing id or title.`);
         continue;
       }
-      if (f.status === "VERIFIED") {
-        const anchors = Array.isArray(f.supportingEvidence) ? f.supportingEvidence : [];
-        if (anchors.length === 0) {
-          errors.push(`VERIFIED finding '${f.id}' lacks supportingEvidence anchors.`);
-          continue;
-        }
-        const hasAuthenticAnchor = anchors.some((a) => {
-          if (!a || typeof a !== "object") return false;
-          const quote = String(a.exactQuote || "").trim();
-          const quoteSha = String(a.exactQuoteSha256 || a.sourceChecksum || "").trim().toLowerCase();
-          if (quote.length < 12 || !HEX64_REGEX.test(quoteSha)) return false;
-          if (sha256Hex(quote) !== quoteSha) return false;
-          if (typeof a.startOffset === "number" && typeof a.endOffset === "number" && a.endOffset > a.startOffset) {
-            const slice = sourceText.slice(a.startOffset, a.endOffset).trim();
-            if (slice === quote) return true;
-          }
-          return sourceText.includes(quote);
-        });
-        if (!hasAuthenticAnchor) {
-          errors.push(`VERIFIED finding '${f.id}' has no verbatim source anchor matching retrieved manuscript.`);
+      const evidenceState = String(f.evidenceState || "").trim();
+      if (!ALLOWED_EVIDENCE_STATES.has(evidenceState)) {
+        errors.push(`Finding '${f.id}' has invalid or missing evidenceState '${evidenceState}'.`);
+      } else if (!expertGatePassed && !AUTOMATED_ONLY_EVIDENCE_STATES.has(evidenceState)) {
+        errors.push(`Finding '${f.id}' cannot claim evidenceState='${evidenceState}' from automated screening.`);
+      }
+      if (!expertGatePassed && f.status === "VERIFIED") {
+        errors.push(`Finding '${f.id}' cannot emit status='VERIFIED' from automated screening without human adjudication.`);
+      }
+
+      const anchors = Array.isArray(f.supportingEvidence) ? f.supportingEvidence : [];
+      if (evidenceState !== EVIDENCE_STATES.UNVERIFIED && anchors.length === 0) {
+        errors.push(`Anchored finding '${f.id}' (${evidenceState}) lacks supportingEvidence anchors.`);
+        continue;
+      }
+      for (let aIdx = 0; aIdx < anchors.length; aIdx++) {
+        const anchorCheck = validateAnchorAgainstManuscript(
+          anchors[aIdx],
+          sourceText,
+          recomputedManuscriptSha256,
+          sections
+        );
+        if (!anchorCheck.valid) {
+          errors.push(`Finding '${f.id}' anchor[${aIdx}] failed validation: ${anchorCheck.reason}`);
         }
       }
     }
   }
 
-  // 8. Readiness, abstention, and coverage consistency
+  // 8. Readiness, PDF vision state, abstention, and coverage consistency
+  const hasVerifiedVision = HEX64_REGEX.test(String(recomputedPdfVisionDigestSha256 || ""));
   if (readiness) {
     const readinessCode = String(readiness.readiness || "");
     const blockingReadiness = new Set(["INCOMPLETE", "EXTRACTION_FAILURE", "UNSUPPORTED_FORMAT"]);
@@ -284,10 +398,14 @@ function validateCanonicalReviewBeforeSigning({
     if (blockingReadiness.has(readinessCode) && reviewDoc.validationStatus === "VERIFIED") {
       errors.push(`Cannot emit validationStatus=VERIFIED when readiness='${readinessCode}'.`);
     }
-    if (readiness.methodsPresent !== true || readiness.resultsPresent !== true) {
-      if (verifiedDecisions.has(reviewDoc.refereeDecision)) {
-        errors.push("Verified refereeDecision requires both methodsPresent=true and resultsPresent=true.");
-      }
+    if (!hasVerifiedVision && (readiness.visionDigestVerified === true || readiness.visionPagesBound === true)) {
+      errors.push("Readiness cannot claim visionDigestVerified=true or visionPagesBound=true when no PDF vision manifest was verified.");
+    }
+    const expectedVisionState = hasVerifiedVision
+      ? VISION_VERIFICATION_STATES.SUPPLIED_AND_VERIFIED
+      : VISION_VERIFICATION_STATES.NOT_SUPPLIED;
+    if (readiness.visionVerificationState && readiness.visionVerificationState !== expectedVisionState) {
+      errors.push(`Readiness visionVerificationState ('${readiness.visionVerificationState}') disagrees with server vision state ('${expectedVisionState}').`);
     }
   }
   if (abstention) {
@@ -308,9 +426,12 @@ function validateCanonicalReviewBeforeSigning({
     if (hasCap && /complete/i.test(label)) {
       errors.push("Coverage label cannot claim 'Complete' when extraction/claim caps or omitted pages exist.");
     }
+    if (!hasVerifiedVision && coverage.pdfPagesAnalyzed !== null && coverage.pdfPagesAnalyzed !== undefined) {
+      errors.push("Coverage pdfPagesAnalyzed must be null when no PDF vision manifest was supplied.");
+    }
   }
 
-  // 9. Exact digest & checksum equality
+  // 9. Exact digest, checksum, and cryptographic consent verification equality
   const expectedFindingsChecksum = sha256Hex(String(reviewDoc.structuredFindingsJson || "").trim());
   if (String(reviewDoc.findingsChecksum || "").toLowerCase() !== expectedFindingsChecksum) {
     errors.push("findingsChecksum does not match SHA-256 of structuredFindingsJson.");
@@ -345,8 +466,17 @@ function validateCanonicalReviewBeforeSigning({
     if (manifest.consentVerified !== true) {
       errors.push("Manifest consentVerified must be true for attested server execution.");
     }
-    if (String(manifest.consentDigestAtApproval || "").toLowerCase() !== String(job.consentDigestAtApproval || "").toLowerCase()) {
-      errors.push("Manifest consentDigestAtApproval does not match job.consentDigestAtApproval.");
+    const expectedConsentDigest = String(verifiedConsentDigest || "").trim().toLowerCase();
+    if (!HEX64_REGEX.test(expectedConsentDigest)) {
+      errors.push("Server-verified canonical consent digest is required before marking consentVerified=true.");
+    } else if (
+      String(manifest.consentDigestAtApproval || "").toLowerCase() !== expectedConsentDigest ||
+      String(job.consentDigestAtApproval || "").toLowerCase() !== expectedConsentDigest
+    ) {
+      errors.push("Manifest or job consentDigestAtApproval does not match server-recomputed canonical consent digest.");
+    }
+    if (String(manifest.consentRecordPath || "") !== String(job.consentRecordPath || "")) {
+      errors.push("Manifest consentRecordPath does not match job.consentRecordPath.");
     }
     if (auditEntries) {
       const chainResult = verifyServerAuditChain(
@@ -366,6 +496,7 @@ function validateCanonicalReviewBeforeSigning({
 
 module.exports = {
   validateCanonicalReviewBeforeSigning,
+  validateAnchorAgainstManuscript,
   verifyServerAuditChain,
   ALLOWED_MODE_DECISION_VERDICT_REGEX,
   isCannedPlaceholder,

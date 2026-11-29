@@ -148,25 +148,55 @@ service cloud.firestore {
              d.checksum is string && d.checksum.size() <= 128;
     }
 
+    function isValidSha256Hex(v) {
+      return v is string && v.matches('^[0-9a-fA-F]{64}$');
+    }
+
+    function isValidPrivateArtifactPath(userId, p) {
+      return p is string &&
+             p.matches('^private_artifacts/' + userId + '/[a-zA-Z0-9._/\\-]{1,256}$') &&
+             !p.matches('.*\\.\\..*');
+    }
+
     function isValidManuscriptUploadCreate(userId, uploadId) {
       let d = request.resource.data;
+      let isObjectStore = ('storageMode' in d) && d.storageMode == 'PRIVATE_OBJECT_STORE';
       return d.keys().hasOnly([
-        'userId', 'uploadId', 'manuscriptText', 'replicationCodeText',
+        'userId', 'uploadId', 'storageMode', 'manuscriptText', 'replicationCodeText',
+        'artifactStoragePath', 'artifactStorageBucket', 'artifactEncryptionMode',
+        'codeStoragePath', 'manuscriptByteSize', 'codeByteSize',
         'pdfVisionManifestJson', 'declaredManuscriptSha256', 'declaredReplicationCodeSha256',
         'declaredPdfVisionDigestSha256', 'title', 'authors', 'publicationYear',
         'venueOrCitation', 'createdAt', 'retentionDeleteAfter'
       ]) &&
       d.keys().hasAll([
-        'userId', 'uploadId', 'manuscriptText', 'declaredManuscriptSha256', 'createdAt'
+        'userId', 'uploadId', 'declaredManuscriptSha256', 'createdAt'
       ]) &&
       d.userId == userId &&
       d.uploadId == uploadId &&
-      d.manuscriptText is string && d.manuscriptText.size() >= 20 && d.manuscriptText.size() <= 250000 &&
-      d.declaredManuscriptSha256 is string && d.declaredManuscriptSha256.matches('^[0-9a-fA-F]{64}$') &&
-      (!('replicationCodeText' in d) || (d.replicationCodeText is string && d.replicationCodeText.size() <= 100000)) &&
+      (!('storageMode' in d) || d.storageMode in ['PRIVATE_OBJECT_STORE', 'INLINE_BOUNDED']) &&
+      isValidSha256Hex(d.declaredManuscriptSha256) &&
+      (
+        (isObjectStore &&
+          d.keys().hasAll(['artifactStoragePath', 'artifactStorageBucket', 'artifactEncryptionMode', 'manuscriptByteSize']) &&
+          isValidPrivateArtifactPath(userId, d.artifactStoragePath) &&
+          d.artifactStorageBucket is string && d.artifactStorageBucket.size() >= 3 && d.artifactStorageBucket.size() <= 128 &&
+          d.artifactEncryptionMode in ['CMEK_OR_GOOGLE_MANAGED_AES256', 'CLIENT_ENVELOPE_AES256_GCM'] &&
+          d.manuscriptByteSize is int && d.manuscriptByteSize >= 20 && d.manuscriptByteSize <= 20971520 &&
+          (!('manuscriptText' in d) || d.manuscriptText == '') &&
+          (!('replicationCodeText' in d) || d.replicationCodeText == '') &&
+          (!('codeStoragePath' in d) || d.codeStoragePath == '' || isValidPrivateArtifactPath(userId, d.codeStoragePath)) &&
+          (!('codeByteSize' in d) || (d.codeByteSize is int && d.codeByteSize >= 0 && d.codeByteSize <= 5242880))) ||
+        (!isObjectStore &&
+          d.keys().hasAll(['manuscriptText']) &&
+          d.manuscriptText is string && d.manuscriptText.size() >= 20 && d.manuscriptText.size() <= 65536 &&
+          (!('replicationCodeText' in d) || (d.replicationCodeText is string && d.replicationCodeText.size() <= 32768)) &&
+          (!('artifactStoragePath' in d) || d.artifactStoragePath == '') &&
+          (!('codeStoragePath' in d) || d.codeStoragePath == ''))
+      ) &&
       (!('pdfVisionManifestJson' in d) || (d.pdfVisionManifestJson is string && d.pdfVisionManifestJson.size() <= 40000)) &&
-      (!('declaredReplicationCodeSha256' in d) || (d.declaredReplicationCodeSha256 is string && (d.declaredReplicationCodeSha256 == '' || d.declaredReplicationCodeSha256.matches('^[0-9a-fA-F]{64}$')))) &&
-      (!('declaredPdfVisionDigestSha256' in d) || (d.declaredPdfVisionDigestSha256 is string && (d.declaredPdfVisionDigestSha256 == '' || d.declaredPdfVisionDigestSha256.matches('^[0-9a-fA-F]{64}$')))) &&
+      (!('declaredReplicationCodeSha256' in d) || (d.declaredReplicationCodeSha256 is string && (d.declaredReplicationCodeSha256 == '' || isValidSha256Hex(d.declaredReplicationCodeSha256)))) &&
+      (!('declaredPdfVisionDigestSha256' in d) || (d.declaredPdfVisionDigestSha256 is string && (d.declaredPdfVisionDigestSha256 == '' || isValidSha256Hex(d.declaredPdfVisionDigestSha256)))) &&
       (!('title' in d) || (d.title is string && d.title.size() <= 500)) &&
       (!('authors' in d) || (d.authors is string && d.authors.size() <= 500)) &&
       (!('publicationYear' in d) || (d.publicationYear is string && d.publicationYear.size() <= 32)) &&
@@ -175,29 +205,69 @@ service cloud.firestore {
       (!('retentionDeleteAfter' in d) || (d.retentionDeleteAfter is timestamp && d.retentionDeleteAfter > d.createdAt));
     }
 
+    function isValidConsentRecordCreate(userId, consentId) {
+      let d = request.resource.data;
+      return d.keys().hasOnly([
+        'userId', 'consentId', 'uploadId', 'manuscriptUploadPath',
+        'manuscriptSha256', 'replicationCodeSha256', 'pdfVisionDigestSha256',
+        'purpose', 'providerRoute', 'modelId', 'policyVersion', 'termsVersion',
+        'approvedAtMs', 'approvedAt', 'canonicalConsentDigestSha256',
+        'createdAt', 'retentionDeleteAfter'
+      ]) &&
+      d.keys().hasAll([
+        'userId', 'consentId', 'uploadId', 'manuscriptUploadPath',
+        'manuscriptSha256', 'purpose', 'providerRoute', 'modelId',
+        'policyVersion', 'termsVersion', 'approvedAtMs', 'approvedAt',
+        'canonicalConsentDigestSha256', 'createdAt'
+      ]) &&
+      d.userId == userId &&
+      d.consentId == consentId &&
+      isValidId(d.uploadId) &&
+      d.manuscriptUploadPath == ('users/' + userId + '/manuscript_uploads/' + d.uploadId) &&
+      isValidSha256Hex(d.manuscriptSha256) &&
+      (!('replicationCodeSha256' in d) || (d.replicationCodeSha256 is string && (d.replicationCodeSha256 == '' || isValidSha256Hex(d.replicationCodeSha256)))) &&
+      (!('pdfVisionDigestSha256' in d) || (d.pdfVisionDigestSha256 is string && (d.pdfVisionDigestSha256 == '' || isValidSha256Hex(d.pdfVisionDigestSha256)))) &&
+      d.purpose in ['SERVER_REFEREE_ANALYSIS', 'SERVER_ATTESTATION_REVALIDATION'] &&
+      d.providerRoute is string && d.providerRoute.size() >= 1 && d.providerRoute.size() <= 120 &&
+      d.modelId is string && d.modelId.size() >= 1 && d.modelId.size() <= 120 &&
+      d.policyVersion is string && d.policyVersion.size() >= 1 && d.policyVersion.size() <= 64 &&
+      d.termsVersion is string && d.termsVersion.size() >= 1 && d.termsVersion.size() <= 64 &&
+      d.approvedAtMs is int && d.approvedAtMs > 1700000000000 &&
+      d.approvedAt is timestamp &&
+      d.approvedAt <= request.time &&
+      d.approvedAt >= request.time - duration.value(24, 'h') &&
+      isValidSha256Hex(d.canonicalConsentDigestSha256) &&
+      d.createdAt is timestamp && d.createdAt <= request.time &&
+      (!('retentionDeleteAfter' in d) || (d.retentionDeleteAfter is timestamp && d.retentionDeleteAfter > d.createdAt));
+    }
+
     function isValidAnalysisJobCreate(userId, jobId) {
       let d = request.resource.data;
       return d.keys().hasOnly([
         'userId', 'jobId', 'status', 'manuscriptSha256', 'manuscriptUploadPath',
-        'replicationCodeSha256', 'pdfVisionDigestSha256', 'consentDigestAtApproval',
-        'reviewMode', 'nonce', 'attemptCount', 'createdAt', 'consentApprovedAt',
+        'consentRecordPath', 'replicationCodeSha256', 'pdfVisionDigestSha256',
+        'consentDigestAtApproval', 'reviewMode', 'nonce', 'idempotencyKey',
+        'attemptCount', 'createdAt', 'consentApprovedAt',
         'expiresAt', 'retentionDeleteAfter', 'revalidationOfReviewId'
       ]) &&
       d.keys().hasAll([
         'userId', 'jobId', 'status', 'manuscriptSha256', 'manuscriptUploadPath',
-        'consentDigestAtApproval', 'reviewMode', 'nonce', 'attemptCount',
-        'createdAt', 'consentApprovedAt', 'expiresAt'
+        'consentRecordPath', 'consentDigestAtApproval', 'reviewMode', 'nonce',
+        'attemptCount', 'createdAt', 'consentApprovedAt', 'expiresAt'
       ]) &&
       d.userId == userId &&
       d.jobId == jobId &&
       d.status == 'PENDING' &&
-      d.manuscriptSha256 is string && d.manuscriptSha256.matches('^[0-9a-fA-F]{64}$') &&
+      isValidSha256Hex(d.manuscriptSha256) &&
       d.manuscriptUploadPath is string &&
       d.manuscriptUploadPath.matches('^users/' + userId + '/manuscript_uploads/[a-zA-Z0-9_\\-]{1,128}$') &&
-      (!('replicationCodeSha256' in d) || (d.replicationCodeSha256 is string && (d.replicationCodeSha256 == '' || d.replicationCodeSha256.matches('^[0-9a-fA-F]{64}$')))) &&
-      (!('pdfVisionDigestSha256' in d) || (d.pdfVisionDigestSha256 is string && (d.pdfVisionDigestSha256 == '' || d.pdfVisionDigestSha256.matches('^[0-9a-fA-F]{64}$')))) &&
+      d.consentRecordPath is string &&
+      d.consentRecordPath.matches('^users/' + userId + '/consent_records/[a-zA-Z0-9_\\-]{1,128}$') &&
+      (!('replicationCodeSha256' in d) || (d.replicationCodeSha256 is string && (d.replicationCodeSha256 == '' || isValidSha256Hex(d.replicationCodeSha256)))) &&
+      (!('pdfVisionDigestSha256' in d) || (d.pdfVisionDigestSha256 is string && (d.pdfVisionDigestSha256 == '' || isValidSha256Hex(d.pdfVisionDigestSha256)))) &&
       (!('revalidationOfReviewId' in d) || isValidId(d.revalidationOfReviewId)) &&
-      d.consentDigestAtApproval is string && d.consentDigestAtApproval.matches('^[0-9a-fA-F]{64}$') &&
+      (!('idempotencyKey' in d) || (d.idempotencyKey is string && d.idempotencyKey.matches('^[a-zA-Z0-9_\\-]{8,128}$'))) &&
+      isValidSha256Hex(d.consentDigestAtApproval) &&
       d.reviewMode in ['POST_PUBLICATION_APPRAISAL', 'JOURNAL_REFEREE', 'CLINICAL_EVIDENCE_APPRAISAL'] &&
       d.nonce is string && d.nonce.matches('^[a-zA-Z0-9_\\-]{16,128}$') &&
       d.attemptCount is int && d.attemptCount == 0 &&
@@ -243,12 +313,27 @@ service cloud.firestore {
       allow delete: if isOwner(userId) && isValidId(uploadId) && resource.data.userId == request.auth.uid;
     }
 
+    match /users/{userId}/consent_records/{consentId} {
+      allow get: if isOwner(userId) && isValidId(consentId) && resource.data.userId == request.auth.uid;
+      allow list: if isOwner(userId);
+      allow create: if isOwner(userId) && isValidId(consentId) && isValidConsentRecordCreate(userId, consentId);
+      allow update: if false;
+      allow delete: if isOwner(userId) && isValidId(consentId) && resource.data.userId == request.auth.uid;
+    }
+
     match /users/{userId}/analysis_jobs/{jobId} {
       allow get: if isOwner(userId) && isValidId(jobId) && resource.data.userId == request.auth.uid;
       allow list: if isOwner(userId);
       allow create: if isOwner(userId) && isValidId(jobId) && isValidAnalysisJobCreate(userId, jobId);
       allow update: if false;
       allow delete: if isOwner(userId) && isValidId(jobId) && resource.data.userId == request.auth.uid;
+    }
+
+    // Server-only immutable deletion audit logs recording retention purges.
+    match /users/{userId}/deletion_audit_logs/{auditId} {
+      allow get: if isOwner(userId) && isValidId(auditId) && resource.data.userId == request.auth.uid;
+      allow list: if isOwner(userId);
+      allow write: if false;
     }
 
     // Server-only replay-protection nonce ledger; clients can never read, mint, or erase nonces.

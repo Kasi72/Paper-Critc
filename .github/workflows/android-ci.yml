@@ -236,7 +236,7 @@ jobs:
             if (!Array.isArray(keyring.keys) || keyring.keys.length === 0) throw new Error("Empty attestation keyring");
             if (JSON.stringify(keyring).includes("PRIVATE KEY")) throw new Error("Private key leaked in Android keyring");
             const fn = require("./functions/index.js");
-            for (const name of ["onAnalysisJobCreated", "reapExpiredAnalysisJobs", "getAttestationPublicKeys"]) {
+            for (const name of ["onAnalysisJobCreated", "reapExpiredAnalysisJobs", "purgeExpiredArtifacts", "getAttestationPublicKeys"]) {
               if (!fn[name]) throw new Error("Missing Cloud Function export: " + name);
             }
             const ep = fn.onAnalysisJobCreated.__endpoint;

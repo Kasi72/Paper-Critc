@@ -79,10 +79,28 @@ enum class FindingStatus(val displayBadge: String) {
   }
 }
 
+enum class FindingEvidenceState(
+  val displayBadge: String,
+  val allowedForAutomatedScreening: Boolean
+) {
+  SOURCE_LOCATED("SOURCE LOCATED", true),
+  ARITHMETIC_RECONSTRUCTED("ARITHMETIC RECONSTRUCTED", true),
+  RULE_SCREENED("RULE SCREENED", true),
+  EXPERT_VERIFIED("EXPERT VERIFIED", false),
+  UNVERIFIED("UNVERIFIED", true);
+
+  companion object {
+    fun fromNameOrDefault(raw: String?): FindingEvidenceState =
+      entries.firstOrNull { it.name.equals(raw?.trim()?.replace(' ', '_'), ignoreCase = true) }
+        ?: UNVERIFIED
+  }
+}
+
 /**
  * Structured, evidence-anchored critical appraisal finding (e.g., M-01, Q-01, R-01).
- * A finding cannot remain [FindingStatus.VERIFIED] unless its supporting evidence passes
- * source-document grounding verification.
+ * Automated screening may only emit [FindingEvidenceState.SOURCE_LOCATED],
+ * [FindingEvidenceState.ARITHMETIC_RECONSTRUCTED], [FindingEvidenceState.RULE_SCREENED], or
+ * [FindingEvidenceState.UNVERIFIED] — never [FindingEvidenceState.EXPERT_VERIFIED].
  */
 data class ReviewFinding(
   val id: String,
@@ -99,7 +117,8 @@ data class ReviewFinding(
   val flawTier: String = "", // FATAL_TO_PRIMARY_CONCLUSION, MATERIALLY_WEAKENS_CONFIDENCE, REQUIRES_REPORTING_CORRECTION, WORTHWHILE_ENHANCEMENT, COSMETIC_OR_EDITORIAL
   val overturnEvidence: String = "", // Minimum concrete evidence that would overturn this critique
   val provenanceSummary: String = "", // Page, deterministic/model source, parserVersion, ruleVersion, promptCoverage
-  val propositionId: String = "" // Canonical ScientificProposition identifier when extracted
+  val propositionId: String = "", // Canonical ScientificProposition identifier when extracted
+  val evidenceState: String = "" // SOURCE_LOCATED, ARITHMETIC_RECONSTRUCTED, RULE_SCREENED, EXPERT_VERIFIED, UNVERIFIED
 )
 
 object ReviewFindingCodec {
@@ -123,6 +142,7 @@ object ReviewFindingCodec {
       if (f.overturnEvidence.isNotBlank()) obj.put("overturnEvidence", f.overturnEvidence)
       if (f.provenanceSummary.isNotBlank()) obj.put("provenanceSummary", f.provenanceSummary)
       if (f.propositionId.isNotBlank()) obj.put("propositionId", f.propositionId)
+      if (f.evidenceState.isNotBlank()) obj.put("evidenceState", f.evidenceState)
       arr.put(obj)
     }
     return arr.toString()
@@ -152,7 +172,8 @@ object ReviewFindingCodec {
               flawTier = obj.optString("flawTier", ""),
               overturnEvidence = obj.optString("overturnEvidence", ""),
               provenanceSummary = obj.optString("provenanceSummary", ""),
-              propositionId = obj.optString("propositionId", "")
+              propositionId = obj.optString("propositionId", ""),
+              evidenceState = obj.optString("evidenceState", "")
             )
           )
         }

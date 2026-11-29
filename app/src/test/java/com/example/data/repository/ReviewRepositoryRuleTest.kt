@@ -232,6 +232,121 @@ class ReviewRepositoryRuleTest : FirestoreEmulatorTestBase() {
     )
   }
 
+  @Test
+  fun androidRepository_createUploadConsentAndEnqueueAnalysisJob_passesLiveFirestoreRulesAndBindsDigests() = runBlocking {
+    val uid = signInTestUser(ALICE_EMAIL)
+    val repository = ReviewRepository(firestore)
+
+    val manuscriptText = """
+      [PAGE 1]
+      Title: Randomized Trial of Drug A in Hospitalized Adults
+      Methods
+      Double-blind randomized controlled trial (NCT05512345) enrolling 200 adult patients.
+      [PAGE 2]
+      Results
+      Table 1 reports 90-day mortality HR 0.72 (95% CI 0.56 to 0.92, p = 0.01).
+      References
+      1. CONSORT 2025.
+    """.trimIndent()
+    val codeText = "# R script: coxph(Surv(time, status) ~ arm)"
+
+    // 1. Real Android repository creates immutable manuscript upload
+    val uploadRef = withTimeout(DEFAULT_TIMEOUT_MS) {
+      repository.createManuscriptUpload(
+        manuscriptText = manuscriptText,
+        replicationCodeText = codeText,
+        storageMode = UploadStorageMode.INLINE_BOUNDED,
+        title = "Randomized Trial of Drug A in Hospitalized Adults",
+        publicationYear = "2025",
+        expectedUserId = uid
+      )
+    }
+    assertEquals("users/$uid/manuscript_uploads/${uploadRef.uploadId}", uploadRef.uploadPath)
+    assertEquals(64, uploadRef.manuscriptSha256.length)
+    assertEquals(64, uploadRef.replicationCodeSha256.length)
+
+    // 2. Real Android repository creates immutable canonical consent record bound to uploadRef
+    val consentRef = withTimeout(DEFAULT_TIMEOUT_MS) {
+      repository.createConsentRecord(
+        uploadRef = uploadRef,
+        purpose = "SERVER_REFEREE_ANALYSIS",
+        expectedUserId = uid
+      )
+    }
+    assertEquals("users/$uid/consent_records/${consentRef.consentId}", consentRef.consentRecordPath)
+    assertEquals(uploadRef.uploadPath, consentRef.manuscriptUploadPath)
+    assertEquals(64, consentRef.canonicalConsentDigestSha256.length)
+
+    // 3. Real Android repository enqueues rule-compliant analysis_jobs document referencing BOTH uploadRef & consentRef
+    val jobId = withTimeout(DEFAULT_TIMEOUT_MS) {
+      repository.enqueueAnalysisJob(
+        uploadRef = uploadRef,
+        consentRef = consentRef,
+        reviewMode = com.example.data.model.ReviewMode.POST_PUBLICATION_APPRAISAL,
+        expectedUserId = uid
+      )
+    }
+    assertTrue(jobId.isNotBlank())
+
+    val persistedJob = withTimeout(DEFAULT_TIMEOUT_MS) {
+      firestore.collection("users").document(uid)
+        .collection("analysis_jobs").document(jobId)
+        .get()
+        .await()
+    }
+    assertTrue("Persisted analysis job must exist", persistedJob.exists())
+    assertEquals("PENDING", persistedJob.getString("status"))
+    assertEquals(uploadRef.uploadPath, persistedJob.getString("manuscriptUploadPath"))
+    assertEquals(consentRef.consentRecordPath, persistedJob.getString("consentRecordPath"))
+    assertEquals(uploadRef.manuscriptSha256, persistedJob.getString("manuscriptSha256"))
+    assertEquals(uploadRef.replicationCodeSha256, persistedJob.getString("replicationCodeSha256"))
+    assertEquals(consentRef.canonicalConsentDigestSha256, persistedJob.getString("consentDigestAtApproval"))
+    assertTrue((persistedJob.getString("idempotencyKey") ?: "").length >= 8)
+
+    // 4. Real Android repository PRIVATE_OBJECT_STORE metadata-only upload also passes live Firestore rules
+    val objectUploadRef = withTimeout(DEFAULT_TIMEOUT_MS) {
+      repository.createManuscriptUpload(
+        storageMode = UploadStorageMode.PRIVATE_OBJECT_STORE,
+        declaredManuscriptSha256 = uploadRef.manuscriptSha256,
+        artifactStoragePath = "private_artifacts/$uid/large_trial/manuscript.txt",
+        artifactStorageBucket = "paper-critic-private.appspot.com",
+        manuscriptByteSize = 150_000,
+        expectedUserId = uid
+      )
+    }
+    assertEquals(UploadStorageMode.PRIVATE_OBJECT_STORE, objectUploadRef.storageMode)
+
+    // 5. Legacy/broken job payload missing manuscriptUploadPath or consentRecordPath MUST be rejected by Firestore rules
+    val missingPathsResult = runCatching {
+      withTimeout(DEFAULT_TIMEOUT_MS) {
+        val nowMs = System.currentTimeMillis()
+        firestore.collection("users").document(uid)
+          .collection("analysis_jobs").document("job_broken_legacy")
+          .set(
+            mapOf(
+              "userId" to uid,
+              "jobId" to "job_broken_legacy",
+              "status" to "PENDING",
+              "manuscriptSha256" to uploadRef.manuscriptSha256,
+              "consentDigestAtApproval" to consentRef.canonicalConsentDigestSha256,
+              "reviewMode" to "POST_PUBLICATION_APPRAISAL",
+              "nonce" to ReviewRepository.generateSecureNonce(),
+              "attemptCount" to 0,
+              "createdAt" to com.google.firebase.Timestamp(java.util.Date(nowMs - 2000L)),
+              "consentApprovedAt" to com.google.firebase.Timestamp(java.util.Date(nowMs - 3000L)),
+              "expiresAt" to com.google.firebase.Timestamp(java.util.Date(nowMs + 30 * 60_000L))
+            )
+          )
+          .await()
+      }
+    }
+    assertTrue("Job missing manuscriptUploadPath & consentRecordPath must fail rules", missingPathsResult.isFailure)
+    assertEquals(
+      FirebaseFirestoreException.Code.PERMISSION_DENIED,
+      missingPathsResult.exceptionOrNull()?.unwrapFirestoreException()?.code
+    )
+  }
+
   private companion object {
     const val ALICE_EMAIL = "alice@papercritic.org"
     const val BOB_EMAIL = "bob@papercritic.org"
@@ -239,3 +354,4 @@ class ReviewRepositoryRuleTest : FirestoreEmulatorTestBase() {
     const val FLOW_TIMEOUT_MS = 4000L
   }
 }
+

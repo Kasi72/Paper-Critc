@@ -304,6 +304,10 @@
           "type": "string",
           "description": "Owner-bound Firestore document path to immutable ManuscriptUpload payload (users/{userId}/manuscript_uploads/{uploadId})"
         },
+        "consentRecordPath": {
+          "type": "string",
+          "description": "Owner-bound Firestore document path to immutable ConsentRecord (users/{userId}/consent_records/{consentId})"
+        },
         "replicationCodeSha256": {
           "type": "string",
           "description": "Optional 64-hex SHA-256 digest of attached replication code"
@@ -316,9 +320,13 @@
           "type": "string",
           "description": "Optional existing review ID requesting fresh server attestation revalidation"
         },
+        "idempotencyKey": {
+          "type": "string",
+          "description": "Optional caller idempotency key for duplicate trigger suppression"
+        },
         "consentDigestAtApproval": {
           "type": "string",
-          "description": "64-hex SHA-256 digest of remote inference consent snapshot"
+          "description": "64-hex SHA-256 digest of canonical ConsentRecord recomputed server-side before execution"
         },
         "reviewMode": {
           "type": "string",
@@ -333,6 +341,10 @@
           "type": "integer",
           "description": "Server-managed execution attempt counter (must be 0 on client create)"
         },
+        "leaseGeneration": {
+          "type": "integer",
+          "description": "Monotonic server lease generation token protecting Phase 3 finalization"
+        },
         "leaseOwner": {
           "type": "string",
           "description": "Server-assigned Cloud Function worker lease identifier"
@@ -340,7 +352,12 @@
         "leaseExpiresAt": {
           "type": "string",
           "format": "date-time",
-          "description": "Server-managed lease expiration timestamp enabling atomic stale-RUNNING reclamation"
+          "description": "Server-managed lease expiration timestamp enabling heartbeat renewal and stale-RUNNING reclamation"
+        },
+        "nextRetryAt": {
+          "type": "string",
+          "format": "date-time",
+          "description": "Server-managed exponential backoff eligibility timestamp for transient retryable errors"
         },
         "createdAt": {
           "type": "string",
@@ -381,6 +398,7 @@
         "status",
         "manuscriptSha256",
         "manuscriptUploadPath",
+        "consentRecordPath",
         "consentDigestAtApproval",
         "reviewMode",
         "nonce",
@@ -392,7 +410,7 @@
     },
     "ManuscriptUpload": {
       "title": "ManuscriptUpload",
-      "description": "Immutable owner-isolated manuscript content and optional PDF vision manifest uploaded for server-side referee execution and digest recomputation.",
+      "description": "Immutable owner-isolated manuscript metadata/digest record backed by private encrypted object storage (for full manuscripts) or bounded inline text (<=64KB) for server-side digest recomputation.",
       "type": "object",
       "properties": {
         "userId": {
@@ -403,13 +421,43 @@
           "type": "string",
           "description": "Unique upload identifier"
         },
+        "storageMode": {
+          "type": "string",
+          "enum": ["PRIVATE_OBJECT_STORE", "INLINE_BOUNDED"],
+          "description": "Storage backing mode for manuscript bytes"
+        },
+        "artifactStoragePath": {
+          "type": "string",
+          "description": "Owner-scoped private object storage path (private_artifacts/{userId}/...)"
+        },
+        "artifactStorageBucket": {
+          "type": "string",
+          "description": "Private object storage bucket identifier"
+        },
+        "artifactEncryptionMode": {
+          "type": "string",
+          "enum": ["CMEK_OR_GOOGLE_MANAGED_AES256", "CLIENT_ENVELOPE_AES256_GCM"],
+          "description": "Encryption mode applied to private object-store manuscript bytes"
+        },
+        "codeStoragePath": {
+          "type": "string",
+          "description": "Optional owner-scoped private object storage path for replication code"
+        },
+        "manuscriptByteSize": {
+          "type": "integer",
+          "description": "UTF-8 byte size of manuscript artifact"
+        },
+        "codeByteSize": {
+          "type": "integer",
+          "description": "UTF-8 byte size of optional replication code artifact"
+        },
         "manuscriptText": {
           "type": "string",
-          "description": "Full manuscript text verified server-side against declaredManuscriptSha256"
+          "description": "Bounded inline manuscript text (<=64KB, INLINE_BOUNDED mode only)"
         },
         "replicationCodeText": {
           "type": "string",
-          "description": "Optional replication script text"
+          "description": "Optional bounded inline replication script text (<=32KB, INLINE_BOUNDED mode only)"
         },
         "pdfVisionManifestJson": {
           "type": "string",
@@ -417,15 +465,66 @@
         },
         "declaredManuscriptSha256": {
           "type": "string",
-          "description": "64-hex SHA-256 digest of manuscriptText"
+          "description": "64-hex SHA-256 digest of manuscript bytes"
         },
         "createdAt": {
           "type": "string",
           "format": "date-time",
           "description": "Upload creation timestamp"
+        },
+        "retentionDeleteAfter": {
+          "type": "string",
+          "format": "date-time",
+          "description": "Retention expiry timestamp enforced by server purge worker"
         }
       },
-      "required": ["userId", "uploadId", "manuscriptText", "declaredManuscriptSha256", "createdAt"]
+      "required": ["userId", "uploadId", "declaredManuscriptSha256", "createdAt"]
+    },
+    "ConsentRecord": {
+      "title": "ConsentRecord",
+      "description": "Immutable owner-created cryptographic consent record bound to a specific upload, manuscript digest, provider route, model, policy/terms versions, and approval timestamp.",
+      "type": "object",
+      "properties": {
+        "userId": { "type": "string" },
+        "consentId": { "type": "string" },
+        "uploadId": { "type": "string" },
+        "manuscriptUploadPath": { "type": "string" },
+        "manuscriptSha256": { "type": "string" },
+        "replicationCodeSha256": { "type": "string" },
+        "pdfVisionDigestSha256": { "type": "string" },
+        "purpose": { "type": "string", "enum": ["SERVER_REFEREE_ANALYSIS", "SERVER_ATTESTATION_REVALIDATION"] },
+        "providerRoute": { "type": "string" },
+        "modelId": { "type": "string" },
+        "policyVersion": { "type": "string" },
+        "termsVersion": { "type": "string" },
+        "approvedAtMs": { "type": "integer" },
+        "approvedAt": { "type": "string", "format": "date-time" },
+        "canonicalConsentDigestSha256": { "type": "string" },
+        "createdAt": { "type": "string", "format": "date-time" },
+        "retentionDeleteAfter": { "type": "string", "format": "date-time" }
+      },
+      "required": [
+        "userId", "consentId", "uploadId", "manuscriptUploadPath", "manuscriptSha256",
+        "purpose", "providerRoute", "modelId", "policyVersion", "termsVersion",
+        "approvedAtMs", "approvedAt", "canonicalConsentDigestSha256", "createdAt"
+      ]
+    },
+    "DeletionAuditLog": {
+      "title": "DeletionAuditLog",
+      "description": "Immutable server-written audit record emitted whenever the retention purge worker deletes expired manuscript uploads and backing private storage objects.",
+      "type": "object",
+      "properties": {
+        "userId": { "type": "string" },
+        "auditId": { "type": "string" },
+        "uploadId": { "type": "string" },
+        "uploadPath": { "type": "string" },
+        "artifactStoragePath": { "type": "string" },
+        "manuscriptSha256": { "type": "string" },
+        "purgerId": { "type": "string" },
+        "deletedAt": { "type": "string", "format": "date-time" },
+        "reason": { "type": "string" }
+      },
+      "required": ["userId", "auditId", "uploadId", "uploadPath", "purgerId", "deletedAt", "reason"]
     },
     "AnalysisNonce": {
       "title": "AnalysisNonce",
@@ -459,19 +558,31 @@
       "schema": {
         "$ref": "#/entities/PaperReview"
       },
-      "description": "Per-user subcollection of critical journal paper reviews and source-anchored appraisal dossiers. Client creates are restricted to provisional/unattested states; VERIFIED reviews are written exclusively by the backend Admin SDK worker."
+      "description": "Per-user subcollection of critical journal paper reviews and source-anchored appraisal dossiers. Client creates are restricted to provisional/unattested states; attested reviews are written exclusively by the backend Admin SDK worker."
     },
     "/users/{userId}/manuscript_uploads/{uploadId}": {
       "schema": {
         "$ref": "#/entities/ManuscriptUpload"
       },
-      "description": "Immutable owner-isolated manuscript upload objects referenced by AnalysisJobs for server-side SHA-256 recomputation and referee execution."
+      "description": "Immutable owner-isolated manuscript upload metadata/digests backed by private object storage (or bounded inline text <=64KB) referenced by AnalysisJobs."
+    },
+    "/users/{userId}/consent_records/{consentId}": {
+      "schema": {
+        "$ref": "#/entities/ConsentRecord"
+      },
+      "description": "Immutable owner-created canonical consent records recomputed and verified server-side before analysis execution."
     },
     "/users/{userId}/analysis_jobs/{jobId}": {
       "schema": {
         "$ref": "#/entities/AnalysisJob"
       },
-      "description": "Per-user subcollection of server-orchestrated referee analysis jobs with expiry, nonce replay protection, owner-bound upload reference, and consent freshness bounds."
+      "description": "Per-user subcollection of server-orchestrated referee analysis jobs with expiry, nonce replay protection, owner-bound upload & consent record references, and lease-generation tokens."
+    },
+    "/users/{userId}/deletion_audit_logs/{auditId}": {
+      "schema": {
+        "$ref": "#/entities/DeletionAuditLog"
+      },
+      "description": "Immutable server-only deletion audit logs recording retention purge events (owner read-only)."
     },
     "/users/{userId}/analysis_nonces/{nonce}": {
       "schema": {

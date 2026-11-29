@@ -3,14 +3,34 @@
 const { sha256Hex } = require("./attestationSigner");
 
 const HEX64_REGEX = /^[0-9a-fA-F]{64}$/;
+const PRIVATE_ARTIFACT_PATH_REGEX = /^private_artifacts\/([a-zA-Z0-9_-]{1,128})\/[a-zA-Z0-9._/-]{1,256}$/;
+const MAX_INLINE_MANUSCRIPT_BYTES = 65_536;
+const MAX_INLINE_CODE_BYTES = 32_768;
+const MAX_OBJECT_MANUSCRIPT_BYTES = 20 * 1024 * 1024;
+const MAX_OBJECT_CODE_BYTES = 5 * 1024 * 1024;
+
+const EVIDENCE_STATES = Object.freeze({
+  SOURCE_LOCATED: "SOURCE_LOCATED",
+  ARITHMETIC_RECONSTRUCTED: "ARITHMETIC_RECONSTRUCTED",
+  RULE_SCREENED: "RULE_SCREENED",
+  EXPERT_VERIFIED: "EXPERT_VERIFIED",
+  UNVERIFIED: "UNVERIFIED",
+});
+
+const VISION_VERIFICATION_STATES = Object.freeze({
+  NOT_SUPPLIED: "NOT_SUPPLIED",
+  SUPPLIED_AND_VERIFIED: "SUPPLIED_AND_VERIFIED",
+  FAILED: "FAILED",
+});
+
 const SECTION_HEADER_REGEX =
   /^\s*(?:\[\s*PAGE\s+\d+\s*\]\s*)?(?:\d+(?:\.\d+)*\.?\s+)?(abstract|introduction|background|methods?|materials?\s+and\s+methods?|methodology|study\s+design|patients?\s+and\s+methods?|results?|findings?|outcomes?|discussion|conclusions?|references|bibliography)\b(?:\s*[:.\-\u2014]+.*|\s*)$/gim;
 const STUB_BODY_REGEX =
   /^\s*(?:none|n\/?a|absent|not\s+applicable|not\s+reported|missing|tbd|placeholder|pending|see\s+supplement|omitted)[.\s]*$/i;
 const METHODS_SUBSTANTIVE_REGEX =
-  /\b(?:randomiz\w*|randomis\w*|cohort|case[\s-]?control|meta[\s-]?analys\w*|regression|cox|kaplan|anova|t[\s-]?test|chi[\s-]?square|fisher|bayesian|model|sample|participants?|patients?|subjects?|enrolled|recruited|intervention|exposure|control|placebo|comparator|blinded|protocol|eligibility|dataset|benchmark|training|validation)\b/i;
+  /\b(?:randomiz\w*|randomis\w*|cohort|case[\s-]?control|meta[\s-]?analys\w*|regression|cox|kaplan|anova|t[\s-]?test|chi[\s-]?square|fisher|bayesian|model|sample|participants?|patients?|subjects?|enrolled|recruited|intervention|exposure|control|placebo|comparator|blinded|protocol|eligibility|dataset|benchmark|training|validation|theorem|proof|lemma)\b/i;
 const RESULTS_SUBSTANTIVE_REGEX =
-  /(?:\b\d+(?:\.\d+)?\s*%|\bp\s*[<=>≤≥]\s*0?\.\d+|\b(?:95%|90%|99%)\s*(?:ci|cri|confidence\s+interval)|\b(?:hr|or|rr|irr|smd|md|auc|beta)\s*[=:]?\s*-?\d+(?:\.\d+)?|\bn\s*=\s*\d+|\b(?:mortality|survival|incidence|rate|mean|median|effect|reduction|increase|table\s+\d+|figure\s+\d+|accuracy|f1)\b)/i;
+  /(?:\b\d+(?:\.\d+)?\s*%|\bp\s*[<=>≤≥]\s*0?\.\d+|\b(?:95%|90%|99%)\s*(?:ci|cri|confidence\s+interval)|\b(?:hr|or|rr|irr|smd|md|auc|beta)\s*[=:]?\s*-?\d+(?:\.\d+)?|\bn\s*=\s*\d+|\b(?:mortality|survival|incidence|rate|mean|median|effect|reduction|increase|table\s+\d+|figure\s+\d+|accuracy|f1|bound|convergence|theorem)\b)/i;
 
 function makeCodedError(code, detail) {
   const err = new Error(detail ? `${code}: ${detail}` : code);
@@ -18,12 +38,32 @@ function makeCodedError(code, detail) {
   return err;
 }
 
+function toMillis(ts) {
+  if (ts == null) return 0;
+  if (typeof ts === "number") return ts;
+  if (typeof ts.toMillis === "function") return ts.toMillis();
+  if (ts instanceof Date) return ts.getTime();
+  if (typeof ts === "string") {
+    const parsed = Date.parse(ts);
+    return Number.isNaN(parsed) ? 0 : parsed;
+  }
+  return 0;
+}
+
 /**
  * Recomputes deterministic PDF vision manifest digest from page records, matching
  * Kotlin `PdfVisionHasher.computeManifest` canonical page-record commitment rules.
+ * Returns structured vision state distinguishing NOT_SUPPLIED vs SUPPLIED_AND_VERIFIED.
  */
-function recomputePdfVisionManifestDigest(manifestJson) {
-  if (!manifestJson || !String(manifestJson).trim()) return "";
+function inspectPdfVisionManifest(manifestJson) {
+  if (!manifestJson || !String(manifestJson).trim()) {
+    return {
+      state: VISION_VERIFICATION_STATES.NOT_SUPPLIED,
+      digest: "",
+      pageCount: 0,
+      verifiedPageNumbers: [],
+    };
+  }
   let parsed;
   try {
     parsed = JSON.parse(manifestJson);
@@ -31,8 +71,11 @@ function recomputePdfVisionManifestDigest(manifestJson) {
     throw makeCodedError("CONTENT_DIGEST_MISMATCH", "Malformed pdfVisionManifestJson");
   }
   const pageRecords = Array.isArray(parsed.pageRecords) ? parsed.pageRecords : [];
-  if (pageRecords.length === 0) return "";
+  if (pageRecords.length === 0) {
+    throw makeCodedError("CONTENT_DIGEST_MISMATCH", "pdfVisionManifestJson supplied with zero pageRecords");
+  }
   const lines = ["pdf_vision_manifest_v1", `count=${pageRecords.length}`];
+  const verifiedPageNumbers = [];
   for (let i = 0; i < pageRecords.length; i++) {
     const rec = pageRecords[i];
     if (
@@ -47,6 +90,7 @@ function recomputePdfVisionManifestDigest(manifestJson) {
     ) {
       throw makeCodedError("CONTENT_DIGEST_MISMATCH", `Invalid PDF vision page record at index ${i}`);
     }
+    verifiedPageNumbers.push(rec.pageNumber);
     lines.push(
       `page=${rec.pageNumber}|w=${rec.width}|h=${rec.height}|sha256=${String(rec.sha256Hex).toLowerCase()}`
     );
@@ -55,15 +99,35 @@ function recomputePdfVisionManifestDigest(manifestJson) {
   if (parsed.sha256Hex && String(parsed.sha256Hex).toLowerCase() !== recomputed) {
     throw makeCodedError("CONTENT_DIGEST_MISMATCH", "PDF vision manifest root hash mismatch");
   }
-  return recomputed;
+  return {
+    state: VISION_VERIFICATION_STATES.SUPPLIED_AND_VERIFIED,
+    digest: recomputed,
+    pageCount: pageRecords.length,
+    verifiedPageNumbers,
+  };
+}
+
+function recomputePdfVisionManifestDigest(manifestJson) {
+  return inspectPdfVisionManifest(manifestJson).digest;
+}
+
+function validatePrivateObjectPath(userId, objectPath) {
+  const p = String(objectPath || "").trim();
+  const match = PRIVATE_ARTIFACT_PATH_REGEX.exec(p);
+  if (!match || match[1] !== userId || p.includes("..")) {
+    throw makeCodedError("INVALID_OWNER", "Private artifact storage path fails owner confinement check");
+  }
+  return p;
 }
 
 /**
  * Retrieves the authenticated manuscript upload referenced by `job.manuscriptUploadPath`,
- * verifies strict owner isolation, recomputes SHA-256 digests server-side, and fails closed
- * on missing content or any hash mismatch.
+ * supporting both private object-storage references (`PRIVATE_OBJECT_STORE`) and strictly
+ * bounded inline payloads (`INLINE_BOUNDED` <= 64KB). Verifies strict owner isolation,
+ * enforces size caps, recomputes all SHA-256 digests server-side, and fails closed on
+ * missing content or any hash mismatch.
  */
-async function retrieveAndVerifyManuscriptUpload({ store, userId, job }) {
+async function retrieveAndVerifyManuscriptUpload({ store, objectStore = null, userId, job }) {
   const uploadPath = String(job.manuscriptUploadPath || "").trim();
   const expectedPrefix = `users/${userId}/manuscript_uploads/`;
   if (!uploadPath || !uploadPath.startsWith(expectedPrefix) || uploadPath.includes("..")) {
@@ -77,13 +141,83 @@ async function retrieveAndVerifyManuscriptUpload({ store, userId, job }) {
   if (uploadDoc.userId !== userId) {
     throw makeCodedError("INVALID_OWNER", "Manuscript upload ownership mismatch");
   }
-
-  const manuscriptText = String(uploadDoc.manuscriptText || "");
-  if (manuscriptText.trim().length < 20) {
-    throw makeCodedError("CONTENT_UNAVAILABLE", "Manuscript text is empty or too short");
+  const uploadId = uploadPath.slice(expectedPrefix.length);
+  if (uploadDoc.uploadId && uploadDoc.uploadId !== uploadId) {
+    throw makeCodedError("INVALID_OWNER", "Manuscript uploadId disagrees with document path");
   }
 
-  const replicationCodeText = String(uploadDoc.replicationCodeText || "");
+  const storageMode =
+    uploadDoc.storageMode === "PRIVATE_OBJECT_STORE" || Boolean(uploadDoc.artifactStoragePath)
+      ? "PRIVATE_OBJECT_STORE"
+      : "INLINE_BOUNDED";
+
+  let manuscriptText = "";
+  let replicationCodeText = "";
+
+  if (storageMode === "PRIVATE_OBJECT_STORE") {
+    const safeManuscriptObjPath = validatePrivateObjectPath(userId, uploadDoc.artifactStoragePath);
+    if (!objectStore || typeof objectStore.readUtf8 !== "function") {
+      throw makeCodedError("TRANSIENT_STORAGE_ERROR", "Private object store reader is unavailable");
+    }
+    try {
+      manuscriptText = String(
+        await objectStore.readUtf8(safeManuscriptObjPath, String(uploadDoc.artifactStorageBucket || ""))
+      );
+    } catch (err) {
+      if (err && err.code === "OBJECT_NOT_FOUND") {
+        throw makeCodedError("CONTENT_UNAVAILABLE", "Private storage manuscript object not found");
+      }
+      throw makeCodedError("TRANSIENT_STORAGE_ERROR", err?.message || "Failed to read private manuscript object");
+    }
+    const byteLen = Buffer.byteLength(manuscriptText, "utf8");
+    if (byteLen < 20) {
+      throw makeCodedError("CONTENT_UNAVAILABLE", "Private manuscript object is empty or too short");
+    }
+    if (byteLen > MAX_OBJECT_MANUSCRIPT_BYTES) {
+      throw makeCodedError("PAYLOAD_TOO_LARGE", "Manuscript object exceeds 20MB safety cap");
+    }
+    if (uploadDoc.manuscriptByteSize !== undefined && Number(uploadDoc.manuscriptByteSize) !== byteLen) {
+      throw makeCodedError("CONTENT_DIGEST_MISMATCH", "Manuscript object byte size mismatch");
+    }
+
+    if (uploadDoc.codeStoragePath) {
+      const safeCodeObjPath = validatePrivateObjectPath(userId, uploadDoc.codeStoragePath);
+      try {
+        replicationCodeText = String(
+          await objectStore.readUtf8(safeCodeObjPath, String(uploadDoc.artifactStorageBucket || ""))
+        );
+      } catch (err) {
+        if (err && err.code === "OBJECT_NOT_FOUND") {
+          throw makeCodedError("CONTENT_UNAVAILABLE", "Private storage code object not found");
+        }
+        throw makeCodedError("TRANSIENT_STORAGE_ERROR", err?.message || "Failed to read private code object");
+      }
+      const codeBytes = Buffer.byteLength(replicationCodeText, "utf8");
+      if (codeBytes > MAX_OBJECT_CODE_BYTES) {
+        throw makeCodedError("PAYLOAD_TOO_LARGE", "Replication code object exceeds 5MB safety cap");
+      }
+    }
+  } else {
+    manuscriptText = String(uploadDoc.manuscriptText || "");
+    const inlineBytes = Buffer.byteLength(manuscriptText, "utf8");
+    if (inlineBytes > MAX_INLINE_MANUSCRIPT_BYTES) {
+      throw makeCodedError(
+        "PAYLOAD_TOO_LARGE",
+        "Inline Firestore manuscript exceeds 64KB cap; store large artifacts in PRIVATE_OBJECT_STORE"
+      );
+    }
+    if (manuscriptText.trim().length < 20) {
+      throw makeCodedError("CONTENT_UNAVAILABLE", "Manuscript text is empty or too short");
+    }
+    replicationCodeText = String(uploadDoc.replicationCodeText || "");
+    if (Buffer.byteLength(replicationCodeText, "utf8") > MAX_INLINE_CODE_BYTES) {
+      throw makeCodedError(
+        "PAYLOAD_TOO_LARGE",
+        "Inline Firestore replication code exceeds 32KB cap; store large code in PRIVATE_OBJECT_STORE"
+      );
+    }
+  }
+
   const pdfVisionManifestJson = String(uploadDoc.pdfVisionManifestJson || "");
 
   const recomputedManuscriptSha256 = sha256Hex(manuscriptText);
@@ -105,10 +239,11 @@ async function retrieveAndVerifyManuscriptUpload({ store, userId, job }) {
     throw makeCodedError("CONTENT_DIGEST_MISMATCH", "Recomputed replication code SHA-256 mismatch");
   }
 
-  const recomputedPdfVisionDigestSha256 = recomputePdfVisionManifestDigest(pdfVisionManifestJson);
+  const pdfVisionState = inspectPdfVisionManifest(pdfVisionManifestJson);
+  const recomputedPdfVisionDigestSha256 = pdfVisionState.digest;
   if (job.pdfVisionDigestSha256) {
     if (
-      !recomputedPdfVisionDigestSha256 ||
+      pdfVisionState.state !== VISION_VERIFICATION_STATES.SUPPLIED_AND_VERIFIED ||
       recomputedPdfVisionDigestSha256 !== String(job.pdfVisionDigestSha256).toLowerCase()
     ) {
       throw makeCodedError("CONTENT_DIGEST_MISMATCH", "Recomputed PDF vision digest mismatch");
@@ -116,10 +251,13 @@ async function retrieveAndVerifyManuscriptUpload({ store, userId, job }) {
   }
 
   return {
+    uploadId,
+    storageMode,
     uploadDoc,
     manuscriptText,
     replicationCodeText,
     pdfVisionManifestJson,
+    pdfVisionState,
     recomputedManuscriptSha256,
     recomputedReplicationCodeSha256,
     recomputedPdfVisionDigestSha256,
@@ -173,6 +311,10 @@ function resolveSectionForOffset(sections, offset) {
   return "BODY";
 }
 
+function computeCanonicalAnchorId(manuscriptSha256, pageNumber, section, startOffset, endOffset, exactQuoteSha256) {
+  return `ANC-${sha256Hex(`${String(manuscriptSha256).toLowerCase()}|${pageNumber}|${section}|${startOffset}|${endOffset}|${String(exactQuoteSha256).toLowerCase()}`).slice(0, 16)}`;
+}
+
 function buildAnchor(manuscriptText, manuscriptSha256, sections, startOffset, endOffset) {
   const exactQuote = manuscriptText.slice(startOffset, endOffset).trim();
   const trimmedStart = manuscriptText.indexOf(exactQuote, Math.max(0, startOffset - 2));
@@ -181,7 +323,14 @@ function buildAnchor(manuscriptText, manuscriptSha256, sections, startOffset, en
   const pageNumber = resolvePageForOffset(manuscriptText, actualStart);
   const section = resolveSectionForOffset(sections, actualStart);
   const exactQuoteSha256 = sha256Hex(exactQuote);
-  const anchorId = `ANC-${sha256Hex(`${manuscriptSha256}|${pageNumber}|${section}|${actualStart}|${actualEnd}|${exactQuoteSha256}`).slice(0, 16)}`;
+  const anchorId = computeCanonicalAnchorId(
+    manuscriptSha256,
+    pageNumber,
+    section,
+    actualStart,
+    actualEnd,
+    exactQuoteSha256
+  );
   return {
     anchorId,
     pageNumber,
@@ -190,45 +339,140 @@ function buildAnchor(manuscriptText, manuscriptSha256, sections, startOffset, en
     endOffset: actualEnd,
     exactQuote,
     exactQuoteSha256,
-    documentSha256: manuscriptSha256,
+    documentSha256: String(manuscriptSha256).toLowerCase(),
     sourceChecksum: exactQuoteSha256,
-    extractionMethod: "ServerManuscriptRefereeV2",
+    extractionMethod: "AutomatedScreeningAnchorV3",
   };
 }
 
-function extractTitleAndAuthors(manuscriptText, uploadDoc) {
+/**
+ * Extracts title, authors, and publicationYear with explicit provenance and confidence.
+ * Prefers structured upload metadata and explicit labeled headers; never elevates fragile
+ * prose 4-digit regex hits to high-confidence publicationYear.
+ */
+function extractMetadataWithConfidence(manuscriptText, uploadDoc = {}) {
   const lines = manuscriptText
     .split(/\r?\n/)
     .map((l) => l.replace(/\[\s*PAGE\s+\d+\s*\]/gi, "").trim())
     .filter((l) => l.length > 0);
 
-  let title = String(uploadDoc.title || "").trim();
-  if (!title) {
-    const titleLine = lines.find((l) => /^title\s*:/i.test(l));
-    if (titleLine) {
-      title = titleLine.replace(/^title\s*:/i, "").trim();
-    } else {
-      title = lines.find((l) => l.length >= 12 && !/^(abstract|methods|results|introduction)\b/i.test(l)) || "Manuscript Under Scientific Review";
-    }
+  // Title
+  let titleMeta;
+  const structuredTitle = String(uploadDoc.title || "").trim();
+  const titleLine = lines.find((l) => /^title\s*:/i.test(l));
+  const fallbackTitle = lines.find((l) => l.length >= 12 && !/^(abstract|methods|results|introduction|year|date|authors?)\b/i.test(l));
+  if (structuredTitle) {
+    titleMeta = {
+      value: structuredTitle.slice(0, 480),
+      sourceField: "UPLOAD_STRUCTURED_METADATA",
+      confidence: 0.95,
+      alternatives: titleLine ? [titleLine.replace(/^title\s*:/i, "").trim().slice(0, 480)] : [],
+    };
+  } else if (titleLine) {
+    titleMeta = {
+      value: titleLine.replace(/^title\s*:/i, "").trim().slice(0, 480),
+      sourceField: "LABELED_HEADER",
+      confidence: 0.85,
+      alternatives: [],
+    };
+  } else if (fallbackTitle) {
+    titleMeta = {
+      value: fallbackTitle.slice(0, 480),
+      sourceField: "HEURISTIC_FIRST_LINE",
+      confidence: 0.45,
+      alternatives: [],
+    };
+  } else {
+    titleMeta = {
+      value: "Untitled Manuscript (Metadata Unconfirmed)",
+      sourceField: "UNRESOLVED",
+      confidence: 0.0,
+      alternatives: [],
+    };
   }
-  title = title.slice(0, 480);
 
-  let authors = String(uploadDoc.authors || "").trim();
-  if (!authors) {
-    const authorLine = lines.find((l) => /^authors?\s*:/i.test(l));
-    if (authorLine) {
-      authors = authorLine.replace(/^authors?\s*:/i, "").trim();
-    } else if (lines.length >= 2 && lines[1].length <= 180 && !/^(abstract|methods|results|introduction)\b/i.test(lines[1])) {
-      authors = lines[1];
-    } else {
-      authors = "Authors Not Explicitly Disclosed in Header";
-    }
+  // Authors
+  let authorsMeta;
+  const structuredAuthors = String(uploadDoc.authors || "").trim();
+  const authorLine = lines.find((l) => /^authors?\s*:/i.test(l));
+  if (structuredAuthors) {
+    authorsMeta = {
+      value: structuredAuthors.slice(0, 480),
+      sourceField: "UPLOAD_STRUCTURED_METADATA",
+      confidence: 0.95,
+      alternatives: authorLine ? [authorLine.replace(/^authors?\s*:/i, "").trim().slice(0, 480)] : [],
+    };
+  } else if (authorLine) {
+    authorsMeta = {
+      value: authorLine.replace(/^authors?\s*:/i, "").trim().slice(0, 480),
+      sourceField: "LABELED_HEADER",
+      confidence: 0.85,
+      alternatives: [],
+    };
+  } else if (
+    lines.length >= 2 &&
+    lines[1].length <= 180 &&
+    !/^(abstract|methods|results|introduction|published|year|date|doi)\b/i.test(lines[1])
+  ) {
+    authorsMeta = {
+      value: lines[1].slice(0, 480),
+      sourceField: "HEURISTIC_SECOND_LINE",
+      confidence: 0.4,
+      alternatives: [],
+    };
+  } else {
+    authorsMeta = {
+      value: "Authors Not Explicitly Disclosed in Header",
+      sourceField: "UNRESOLVED",
+      confidence: 0.0,
+      alternatives: [],
+    };
   }
-  authors = authors.slice(0, 480);
 
-  const yearMatch = manuscriptText.slice(0, 1200).match(/\b(19\d{2}|20[0-3]\d)\b/);
-  const publicationYear = String(uploadDoc.publicationYear || (yearMatch ? yearMatch[1] : ""));
-  return { title, authors, publicationYear };
+  // Publication Year — NEVER treat arbitrary 4-digit numbers in prose (e.g., cohort size or historical year) as exact publication year
+  const structuredYear = String(uploadDoc.publicationYear || "").trim();
+  const headerSlice = lines.slice(0, 8).join("\n");
+  const explicitYearMatch = headerSlice.match(
+    /(?:^(?:publication\s*)?year\s*[:=]\s*|\bpublished\s*[:=]?\s*(?:[a-z]+\s+\d{1,2},?\s*)?|\bdate\s*[:=]\s*(?:[a-z]+\s+\d{1,2},?\s*)?|©\s*|copyright\s*)(19\d{2}|20[0-3]\d)\b/im
+  );
+  const proseYearCandidates = [
+    ...new Set([...manuscriptText.slice(0, 1200).matchAll(/\b(19\d{2}|20[0-3]\d)\b/g)].map((m) => m[1])),
+  ];
+
+  let yearMeta;
+  if (/^(19\d{2}|20[0-3]\d)$/.test(structuredYear)) {
+    yearMeta = {
+      value: structuredYear,
+      sourceField: "UPLOAD_STRUCTURED_METADATA",
+      confidence: 0.95,
+      alternatives: proseYearCandidates.filter((y) => y !== structuredYear),
+    };
+  } else if (explicitYearMatch) {
+    yearMeta = {
+      value: explicitYearMatch[1],
+      sourceField: "LABELED_HEADER",
+      confidence: 0.85,
+      alternatives: proseYearCandidates.filter((y) => y !== explicitYearMatch[1]),
+    };
+  } else {
+    yearMeta = {
+      value: "",
+      sourceField: "UNRESOLVED_LOW_CONFIDENCE",
+      confidence: 0.0,
+      alternatives: proseYearCandidates,
+    };
+  }
+
+  return {
+    title: titleMeta.value,
+    authors: authorsMeta.value,
+    publicationYear: yearMeta.value,
+    metadataExtraction: {
+      title: titleMeta,
+      authors: authorsMeta,
+      publicationYear: yearMeta,
+    },
+  };
 }
 
 function detectStudyDesign(bodyText) {
@@ -246,6 +490,9 @@ function detectStudyDesign(bodyText) {
   }
   if (/\b(?:machine\s+learning|neural\s+network|cross[\s-]?validation|test\s+set|training\s+set|benchmark|f1[\s-]?score)\b/i.test(bodyText)) {
     return "ML_BENCHMARK";
+  }
+  if (/\b(?:theorem|lemma|corollary|proof|asymptotic|convergence\s+bound)\b/i.test(bodyText)) {
+    return "THEORETICAL_PROOF";
   }
   return "GENERAL_EMPIRICAL";
 }
@@ -291,21 +538,31 @@ function mapModeVerdict(reviewMode, refereeDecision) {
 }
 
 /**
- * Genuine deterministic server-side scientific referee engine.
- * Inspects the retrieved, digest-verified manuscript text, performs readiness checks,
- * extracts quantitative claims and mathematical reconstructions, builds verbatim source-anchored
- * findings, derives manuscript-specific rubric scores, and produces canonical referee metadata.
+ * Manuscript-bound automated screening and audit assistant with cryptographic provenance.
+ * Produces ONLY automated evidence states (SOURCE_LOCATED, ARITHMETIC_RECONSTRUCTED,
+ * RULE_SCREENED, UNVERIFIED) and NEVER mints EXPERT_VERIFIED findings, VERIFIED validationStatus,
+ * or human-adjudicated accept/high-certainty decisions without an external blinded benchmark
+ * and explicit human scientific adjudication gate.
  */
 async function runServerRefereeAdjudication({
   job,
   uploadDoc,
   manuscriptText,
   replicationCodeText,
+  pdfVisionState = {
+    state: VISION_VERIFICATION_STATES.NOT_SUPPLIED,
+    digest: "",
+    pageCount: 0,
+    verifiedPageNumbers: [],
+  },
   recomputedManuscriptSha256,
   recomputedReplicationCodeSha256,
   recomputedPdfVisionDigestSha256,
 }) {
-  const { title, authors, publicationYear } = extractTitleAndAuthors(manuscriptText, uploadDoc);
+  const { title, authors, publicationYear, metadataExtraction } = extractMetadataWithConfidence(
+    manuscriptText,
+    uploadDoc
+  );
   const sections = detectSections(manuscriptText);
   const refSection = [...sections].reverse().find((s) => s.sectionName === "REFERENCES");
   const refOffset = refSection ? refSection.startOffset : manuscriptText.length;
@@ -339,12 +596,16 @@ async function runServerRefereeAdjudication({
   const extractionQualityAcceptable = replacementRatio <= 0.02 && manuscriptText.trim().split(/\s+/).length >= 25;
 
   const pageMatches = [...manuscriptText.matchAll(/\[\s*PAGE\s+(\d+)\s*\]/gi)];
-  const totalPages = Math.max(1, ...pageMatches.map((m) => Number(m[1]) || 1));
+  const textPageMarkersDetected = pageMatches.length;
+  const totalTextPages = Math.max(1, ...pageMatches.map((m) => Number(m[1]) || 1));
+  const visionVerified = pdfVisionState.state === VISION_VERIFICATION_STATES.SUPPLIED_AND_VERIFIED;
+  const pdfPagesAnalyzed = visionVerified ? pdfVisionState.pageCount : null;
+
   const readinessCode = !extractionQualityAcceptable
     ? "EXTRACTION_FAILURE"
     : !methodsPresent || !resultsPresent
       ? "INCOMPLETE"
-      : supplementStatus === "ABSENT" || !tablesAndFiguresDetectable
+      : supplementStatus === "ABSENT" || !tablesAndFiguresDetectable || !visionVerified
         ? "READY_WITH_LIMITATIONS"
         : "READY";
 
@@ -354,7 +615,7 @@ async function runServerRefereeAdjudication({
   let claimsDiscovered = 0;
   let claimsReconstructed = 0;
   let majorStatisticalDiscrepancies = 0;
-  let verifiedPassChecks = 0;
+  let consistentArithmeticChecks = 0;
 
   // 1. Quantitative Effect-Size & CI Consistency Audit (HR/OR/RR/IRR + 95% CI + p-value)
   const ratioCiRegex =
@@ -383,10 +644,11 @@ async function runServerRefereeAdjudication({
       findings.push({
         id: `SRV-STAT-${String(findingCounter++).padStart(2, "0")}`,
         title: `Impossible Confidence Interval Bounds for ${measure} ${est}`,
-        allegation: `Reported ${measure} = ${est} lies outside or reverses its reported confidence interval [${lo}, ${hi}], indicating an arithmetic or transcription error.`,
+        allegation: `Reported ${measure} = ${est} lies outside or reverses its reported confidence interval [${lo}, ${hi}], indicating an arithmetic or transcription discrepancy requiring source reconciliation.`,
         severity: "CRITICAL",
         category: "STATISTICAL_RECONSTRUCTION",
-        status: "VERIFIED",
+        status: "PARTIALLY_SUPPORTED",
+        evidenceState: EVIDENCE_STATES.ARITHMETIC_RECONSTRUCTED,
         supportingEvidence: [anchor],
       });
     } else if (ciPContradiction) {
@@ -397,18 +659,20 @@ async function runServerRefereeAdjudication({
         allegation: `Reported ${measure} = ${est} (CI ${lo} to ${hi}) conflicts with reported p ${pOp} ${pVal} relative to the null value 1.0.`,
         severity: "MAJOR",
         category: "STATISTICAL_RECONSTRUCTION",
-        status: "VERIFIED",
+        status: "PARTIALLY_SUPPORTED",
+        evidenceState: EVIDENCE_STATES.ARITHMETIC_RECONSTRUCTED,
         supportingEvidence: [anchor],
       });
     } else {
-      verifiedPassChecks++;
+      consistentArithmeticChecks++;
       findings.push({
-        id: `SRV-PASS-${String(findingCounter++).padStart(2, "0")}`,
-        title: `Consistent Quantitative Effect Estimate (${measure} ${est})`,
-        allegation: `Reconstructed interval ordering (${lo} <= ${est} <= ${hi})${pVal !== null ? ` and significance direction (p ${pOp} ${pVal})` : ""} are mathematically consistent with the verbatim source passage.`,
+        id: `SRV-ARITH-${String(findingCounter++).padStart(2, "0")}`,
+        title: `Arithmetic Interval Ordering Consistent (${measure} ${est})`,
+        allegation: `Automated arithmetic check confirmed interval ordering (${lo} <= ${est} <= ${hi})${pVal !== null ? ` and null-consistency with p ${pOp} ${pVal}` : ""} in the verbatim source passage (human statistical adjudication still required).`,
         severity: "MINOR",
-        category: "STATISTICAL_VERIFICATION",
-        status: "VERIFIED",
+        category: "STATISTICAL_RECONSTRUCTION",
+        status: "PARTIALLY_SUPPORTED",
+        evidenceState: EVIDENCE_STATES.ARITHMETIC_RECONSTRUCTED,
         supportingEvidence: [anchor],
       });
     }
@@ -418,7 +682,12 @@ async function runServerRefereeAdjudication({
   const pctRegex = /\b(\d+(?:\.\d+)?)\s*%(?!\s*(?:ci\b|cri\b|confidence\b|credible\b))/gi;
   for (const m of bodyText.matchAll(pctRegex)) {
     const val = Number(m[1]);
-    if (val > 100.0 && !/\b(?:increase|relative|change|growth|fold|higher|surge)\b/i.test(bodyText.slice(Math.max(0, m.index - 40), m.index + 40))) {
+    if (
+      val > 100.0 &&
+      !/\b(?:increase|relative|change|growth|fold|higher|surge)\b/i.test(
+        bodyText.slice(Math.max(0, m.index - 40), m.index + 40)
+      )
+    ) {
       claimsDiscovered++;
       claimsReconstructed++;
       majorStatisticalDiscrepancies++;
@@ -430,7 +699,8 @@ async function runServerRefereeAdjudication({
         allegation: `Reported proportion ${val}% exceeds 100% without relative-change framing.`,
         severity: "CRITICAL",
         category: "STATISTICAL_RECONSTRUCTION",
-        status: "VERIFIED",
+        status: "PARTIALLY_SUPPORTED",
+        evidenceState: EVIDENCE_STATES.ARITHMETIC_RECONSTRUCTED,
         supportingEvidence: [anchor],
       });
     }
@@ -466,18 +736,20 @@ async function runServerRefereeAdjudication({
             allegation: `From verbatim counts ${a}/${n1} vs ${c}/${n2}, the exact crude OR is ${calcOr.toFixed(2)}, which diverges from reported OR ${reported} by ${(relErr * 100).toFixed(1)}%.`,
             severity: "MAJOR",
             category: "STATISTICAL_RECONSTRUCTION",
-            status: "VERIFIED",
+            status: "PARTIALLY_SUPPORTED",
+            evidenceState: EVIDENCE_STATES.ARITHMETIC_RECONSTRUCTED,
             supportingEvidence: [anchor],
           });
         } else {
-          verifiedPassChecks++;
+          consistentArithmeticChecks++;
           findings.push({
             id: `SRV-2X2-${String(findingCounter++).padStart(2, "0")}`,
-            title: `2x2 Odds Ratio Independently Verified (${reported} vs ${calcOr.toFixed(2)})`,
-            allegation: `Reconstructed crude OR ${calcOr.toFixed(2)} from ${a}/${n1} vs ${c}/${n2} agrees with reported OR ${reported}.`,
+            title: `2x2 Odds Ratio Arithmetically Reconstructed (${reported} vs ${calcOr.toFixed(2)})`,
+            allegation: `Reconstructed crude OR ${calcOr.toFixed(2)} from ${a}/${n1} vs ${c}/${n2} agrees with reported OR ${reported} within tolerance.`,
             severity: "MINOR",
-            category: "STATISTICAL_VERIFICATION",
-            status: "VERIFIED",
+            category: "STATISTICAL_RECONSTRUCTION",
+            status: "PARTIALLY_SUPPORTED",
+            evidenceState: EVIDENCE_STATES.ARITHMETIC_RECONSTRUCTED,
             supportingEvidence: [anchor],
           });
         }
@@ -492,7 +764,8 @@ async function runServerRefereeAdjudication({
             allegation: `From verbatim counts ${a}/${n1} vs ${c}/${n2}, the exact crude RR is ${calcRr.toFixed(2)}, diverging from reported RR ${reported} by ${(relErr * 100).toFixed(1)}%.`,
             severity: "MAJOR",
             category: "STATISTICAL_RECONSTRUCTION",
-            status: "VERIFIED",
+            status: "PARTIALLY_SUPPORTED",
+            evidenceState: EVIDENCE_STATES.ARITHMETIC_RECONSTRUCTED,
             supportingEvidence: [anchor],
           });
         }
@@ -520,129 +793,156 @@ async function runServerRefereeAdjudication({
         allegation: `Enrolled count (${enrolled}) minus attrition/exclusions (${lost}) equals ${enrolled - lost}, which does not reconcile with analyzed N = ${analyzed}.`,
         severity: "MAJOR",
         category: "SAMPLE_FLOW",
-        status: "VERIFIED",
+        status: "PARTIALLY_SUPPORTED",
+        evidenceState: EVIDENCE_STATES.ARITHMETIC_RECONSTRUCTED,
         supportingEvidence: [anchor],
       });
     } else {
-      verifiedPassChecks++;
+      consistentArithmeticChecks++;
     }
   }
 
-  // 5. Methodological / Design Risk Anchors
+  // 5. Explicit Code Artifact Binding vs. Code Auditing Separation (ZERO credit for unexecuted code)
+  const codeTrimmed = String(replicationCodeText || "").trim();
+  const codeAuditState = {
+    codeBound: codeTrimmed.length > 0,
+    codeSha256: codeTrimmed.length > 0 ? recomputedReplicationCodeSha256 : "",
+    codeByteSize: Buffer.byteLength(String(replicationCodeText || ""), "utf8"),
+    codeParsed: false,
+    codeStaticChecksPassed: false,
+    codeExecuted: false,
+    codeReproductionResult: "NOT_EXECUTED",
+    repositoryUrlMentioned: /\b(?:github\.com|osf\.io|zenodo)\b/i.test(manuscriptText),
+    label:
+      codeTrimmed.length > 0
+        ? "Code artifact cryptographically bound (SHA-256 verified) but not parsed, statically audited, or executed."
+        : "No replication code artifact supplied.",
+  };
+
+  // 6. Rule-Screened Methodological Signals (Explicitly labeled RULE_SCREENED, never EXPERT_VERIFIED)
   const hasPrereg = /\b(?:NCT\d{6,8}|ISRCTN\d+|PROSPERO|CRD\d+|pre[\s-]?registered|registered\s+protocol)\b/i.test(bodyText);
   const hasBlinding = /\b(?:double[\s-]?blind|triple[\s-]?blind|blinded\s+outcome|masked)\b/i.test(bodyText);
   const hasConfoundingAdj = /\b(?:multivariable|multivariate|adjusted\s+for|propensity\s+score|instrumental\s+variable|directed\s+acyclic)\b/i.test(bodyText);
-  const hasDataCodeAvail = replicationCodeText.trim().length > 0 || /\b(?:github\.com|osf\.io|zenodo|data\s+availability|code\s+available|reproducible\s+code)\b/i.test(manuscriptText);
   const hasLeakageRisk = /\b(?:normalized\s+before\s+splitting|feature\s+selection\s+on\s+the\s+full\s+dataset|tuned\s+on\s+the\s+test\s+set|without\s+external\s+validation)\b/i.test(bodyText);
 
   const methodsSection = sections.find((s) => s.sectionName === "METHODS" && s.startOffset < refOffset);
   const resultsSection = sections.find((s) => s.sectionName === "RESULTS" && s.startOffset < refOffset);
 
   if (hasLeakageRisk) {
-    const leakMatch = bodyText.match(/\b(?:normalized\s+before\s+splitting|feature\s+selection\s+on\s+the\s+full\s+dataset|tuned\s+on\s+the\s+test\s+set|without\s+external\s+validation)\b/i);
+    const leakMatch = bodyText.match(
+      /\b(?:normalized\s+before\s+splitting|feature\s+selection\s+on\s+the\s+full\s+dataset|tuned\s+on\s+the\s+test\s+set|without\s+external\s+validation)\b/i
+    );
     if (leakMatch) {
       const [sStart, sEnd] = findSentenceRangeAround(bodyText, leakMatch.index, leakMatch[0].length);
       const anchor = buildAnchor(manuscriptText, recomputedManuscriptSha256, sections, sStart, sEnd);
       majorStatisticalDiscrepancies++;
       findings.push({
         id: `SRV-METH-${String(findingCounter++).padStart(2, "0")}`,
-        title: "Data Leakage or Validation Split Contamination Detected",
-        allegation: "Preprocessing, feature selection, or hyperparameter tuning across the full or test dataset compromises out-of-sample validity.",
+        title: "Rule-Screened Data Leakage or Validation Split Risk",
+        allegation: "Source passage indicates preprocessing, feature selection, or tuning across the full/test dataset or absence of external validation; requires human methodological review.",
         severity: "CRITICAL",
-        category: "METHODOLOGICAL_INTEGRITY",
-        status: "VERIFIED",
+        category: "METHODOLOGICAL_SCREENING",
+        status: "PARTIALLY_SUPPORTED",
+        evidenceState: EVIDENCE_STATES.RULE_SCREENED,
         supportingEvidence: [anchor],
       });
     }
   }
 
-  // Always include at least one verbatim source-anchored methodological appraisal entry when Methods/Results exist
   if (methodsSection && methodsSection.body.length >= 20) {
     const firstSentenceEnd = methodsSection.body.search(/[.!?](?:\s|$)/);
     const quoteLen = firstSentenceEnd >= 15 ? firstSentenceEnd + 1 : Math.min(methodsSection.body.length, 180);
-    const bodyAbsStart = manuscriptText.indexOf(methodsSection.body.slice(0, Math.min(40, methodsSection.body.length)), methodsSection.startOffset);
+    const bodyAbsStart = manuscriptText.indexOf(
+      methodsSection.body.slice(0, Math.min(40, methodsSection.body.length)),
+      methodsSection.startOffset
+    );
     if (bodyAbsStart >= 0 && quoteLen >= 15) {
       const anchor = buildAnchor(manuscriptText, recomputedManuscriptSha256, sections, bodyAbsStart, bodyAbsStart + quoteLen);
       const concerns = [];
-      if (design === "RCT" && !hasPrereg) concerns.push("no trial registration identifier detected");
-      if (design === "RCT" && !hasBlinding) concerns.push("blinding/masking protocol not explicitly stated");
-      if (design === "OBSERVATIONAL_COHORT" && !hasConfoundingAdj) concerns.push("no multivariable or causal confounding adjustment identified");
+      if (design === "RCT" && !hasPrereg) concerns.push("no trial registration identifier located");
+      if (design === "RCT" && !hasBlinding) concerns.push("blinding/masking protocol text not located");
+      if (design === "OBSERVATIONAL_COHORT" && !hasConfoundingAdj) concerns.push("no confounding-adjustment text located");
       findings.push({
         id: `SRV-METH-${String(findingCounter++).padStart(2, "0")}`,
-        title: concerns.length > 0 ? `Methodological Design Gaps (${design})` : `Structured ${design} Methodology Verified`,
+        title:
+          concerns.length > 0
+            ? `Rule-Screened Methodological Reporting Gaps (${design})`
+            : `Methods Section Source-Located (${design})`,
         allegation:
           concerns.length > 0
-            ? `Inspection of the Methods section (${design}) identified methodological caveats: ${concerns.join("; ")}.`
-            : `Methods section specifies an identifiable ${design} design with explicit methodological controls.`,
+            ? `Automated rule screening of the Methods section (${design}) flagged reporting gaps: ${concerns.join("; ")}. Human methodological adjudication required.`
+            : `Methods section text was source-located for ${design} design; automated screening cannot confirm substantive validity without human expert adjudication.`,
         severity: concerns.length >= 2 ? "MAJOR" : "MINOR",
-        category: "METHODOLOGY",
-        status: "VERIFIED",
+        category: "METHODOLOGICAL_SCREENING",
+        status: "PARTIALLY_SUPPORTED",
+        evidenceState: concerns.length > 0 ? EVIDENCE_STATES.RULE_SCREENED : EVIDENCE_STATES.SOURCE_LOCATED,
         supportingEvidence: [anchor],
       });
     }
   }
 
   if (findings.length === 0 && resultsSection && resultsSection.body.length >= 20) {
-    const bodyAbsStart = manuscriptText.indexOf(resultsSection.body.slice(0, Math.min(40, resultsSection.body.length)), resultsSection.startOffset);
+    const bodyAbsStart = manuscriptText.indexOf(
+      resultsSection.body.slice(0, Math.min(40, resultsSection.body.length)),
+      resultsSection.startOffset
+    );
     const quoteLen = Math.min(resultsSection.body.length, 180);
     if (bodyAbsStart >= 0 && quoteLen >= 15) {
       const anchor = buildAnchor(manuscriptText, recomputedManuscriptSha256, sections, bodyAbsStart, bodyAbsStart + quoteLen);
       findings.push({
         id: `SRV-RES-${String(findingCounter++).padStart(2, "0")}`,
-        title: "Primary Results Narrative Anchored",
-        allegation: "Results section was extracted and anchored, though limited machine-reconstructible ratio/2x2 tables were present.",
+        title: "Primary Results Narrative Source-Located",
+        allegation: "Results section passage was source-located; limited machine-reconstructible ratio or 2x2 expressions were detected.",
         severity: "MINOR",
         category: "RESULTS_COVERAGE",
-        status: "VERIFIED",
+        status: "PARTIALLY_SUPPORTED",
+        evidenceState: EVIDENCE_STATES.SOURCE_LOCATED,
         supportingEvidence: [anchor],
       });
     }
   }
 
-  // Fallback anchor on incomplete documents so ledger is never empty even when abstaining
   if (findings.length === 0) {
     const trimmedStart = manuscriptText.search(/\S/);
     const snippetEnd = Math.min(manuscriptText.length, trimmedStart + Math.min(160, manuscriptText.trim().length));
     const anchor = buildAnchor(manuscriptText, recomputedManuscriptSha256, sections, Math.max(0, trimmedStart), snippetEnd);
     findings.push({
       id: "SRV-GATE-01",
-      title: "Document Readiness Gate Blocked Full Referee Verdict",
+      title: "Document Readiness Gate Blocked Full Automated Screening",
       allegation: `Manuscript failed readiness checks (readiness=${readinessCode}, methodsPresent=${methodsPresent}, resultsPresent=${resultsPresent}).`,
       severity: "MAJOR",
       category: "DOCUMENT_READINESS",
       status: "UNVERIFIED",
+      evidenceState: EVIDENCE_STATES.UNVERIFIED,
       supportingEvidence: [anchor],
     });
   }
 
-  // 6. Compute manuscript-derived rubric scores & canonical referee decision
-  const criticalCount = findings.filter((f) => f.severity === "CRITICAL" && f.status === "VERIFIED").length;
-  const majorCount = findings.filter((f) => f.severity === "MAJOR" && f.status === "VERIFIED").length;
+  // 7. Honest Automated-Screening Decision & Constrained ValidationStatus
+  // Automated server screening NEVER emits validationStatus="VERIFIED" or VERIFIED_NO_MAJOR_CONCERNS
+  // without blinded external expert benchmark validation AND human adjudication sign-off.
+  const criticalCount = findings.filter((f) => f.severity === "CRITICAL" && f.evidenceState !== EVIDENCE_STATES.UNVERIFIED).length;
+  const majorCount = findings.filter((f) => f.severity === "MAJOR" && f.evidenceState !== EVIDENCE_STATES.UNVERIFIED).length;
   const shouldAbstain = readinessCode === "INCOMPLETE" || readinessCode === "EXTRACTION_FAILURE";
 
   let refereeDecision;
-  let validationStatus;
+  const validationStatus = "ADJUDICATED_WITH_CAVEATS";
   if (shouldAbstain) {
     refereeDecision = "INSUFFICIENT_EVIDENCE";
-    validationStatus = "ADJUDICATED_WITH_CAVEATS";
   } else if (criticalCount > 0 || majorStatisticalDiscrepancies >= 2) {
     refereeDecision = "MAJOR_UNRESOLVED_CONCERNS";
-    validationStatus = "ADJUDICATED_WITH_CAVEATS";
   } else if (majorCount > 0 || majorStatisticalDiscrepancies === 1) {
     refereeDecision = "MATERIAL_CONCERNS";
-    validationStatus = "ADJUDICATED_WITH_CAVEATS";
-  } else if (readinessCode === "READY_WITH_LIMITATIONS" || supplementStatus === "ABSENT" || !hasDataCodeAvail) {
-    refereeDecision = "VERIFIED_WITH_MINOR_CONCERNS";
-    validationStatus = "ADJUDICATED_WITH_CAVEATS";
   } else {
-    refereeDecision = "VERIFIED_NO_MAJOR_CONCERNS";
-    validationStatus = "VERIFIED";
+    // Clean automated screening pass -> explicitly PROVISIONAL_APPRAISAL requiring human adjudication
+    refereeDecision = "PROVISIONAL_APPRAISAL";
   }
 
   const verdict = mapModeVerdict(job.reviewMode, refereeDecision);
   const clamp = (n) => Math.max(1, Math.min(10, Math.round(n)));
 
   const isUnassessed = verdict === "INSUFFICIENT_EVIDENCE_FOR_ASSESSMENT";
+  // Notice: Reproducibility awards ZERO bonus for unexecuted/unaudited code artifacts.
   const scores = isUnassessed
     ? {
         methodologyScore: 0,
@@ -660,20 +960,20 @@ async function runServerRefereeAdjudication({
             criticalCount * 2 -
             majorCount
         ),
-        significanceScore: clamp(7 + (verifiedPassChecks > 0 ? 1 : 0) - criticalCount * 2 - Math.min(2, majorCount)),
+        significanceScore: clamp(7 + (consistentArithmeticChecks > 0 ? 1 : 0) - criticalCount * 2 - Math.min(2, majorCount)),
         clarityScore: clamp(
           (sections.length >= 4 ? 8 : 6) + (tablesAndFiguresDetectable ? 1 : 0) - (readinessCode === "READY_WITH_LIMITATIONS" ? 1 : 0)
         ),
         originalityScore: clamp(6 + (design !== "GENERAL_EMPIRICAL" ? 1 : 0) + (hasPrereg ? 1 : 0) - criticalCount),
         mathRigorScore: clamp(
-          (verifiedPassChecks > 0 ? 8 : 6) +
+          (consistentArithmeticChecks > 0 ? 8 : 6) +
             (claimsReconstructed >= 2 && majorStatisticalDiscrepancies === 0 ? 1 : 0) -
             criticalCount * 3 -
             majorStatisticalDiscrepancies * 2
         ),
         reproducibilityScore: clamp(
           5 +
-            (hasDataCodeAvail ? 3 : 0) +
+            (codeAuditState.codeExecuted && codeAuditState.codeStaticChecksPassed ? 3 : 0) +
             (hasPrereg ? 1 : 0) +
             (supplementStatus === "PRESENT" ? 1 : 0) -
             (supplementStatus === "ABSENT" ? 1 : 0) -
@@ -682,23 +982,41 @@ async function runServerRefereeAdjudication({
       };
 
   const abstentionSummaryJson = JSON.stringify({
-    shouldAbstainFromVerifiedVerdict: shouldAbstain,
+    shouldAbstainFromVerifiedVerdict: true,
     hardBlockAllVerdicts: shouldAbstain,
-    primaryWhatIsMissing: shouldAbstain ? "Substantive Methods and/or Results sections required for scientific adjudication." : "",
-    primaryWhyItMatters: shouldAbstain ? "Without complete Methods and Results, quantitative and methodological claims cannot be audited." : "",
-    primaryBlockedConclusion: shouldAbstain ? "Verified scientific referee verdict withheld." : "",
-    combinedNextSteps: shouldAbstain ? ["Upload the complete manuscript containing Methods, Results, and primary tables."] : [],
+    humanAdjudicationRequired: true,
+    externallyValidated: false,
+    primaryWhatIsMissing: shouldAbstain
+      ? "Substantive Methods and/or Results sections required for scientific screening."
+      : "Independent human scientific adjudication and blinded external benchmark validation.",
+    primaryWhyItMatters: shouldAbstain
+      ? "Without complete Methods and Results, quantitative and methodological claims cannot be audited."
+      : "Automated text screening and arithmetic checks cannot establish overall scientific validity on their own.",
+    primaryBlockedConclusion: shouldAbstain
+      ? "Automated screening verdict withheld due to incomplete manuscript."
+      : "EXPERT_VERIFIED / final publication or clinical acceptance verdict withheld pending human adjudication.",
+    combinedNextSteps: shouldAbstain
+      ? ["Upload the complete manuscript containing Methods, Results, and primary tables."]
+      : ["Review all anchored arithmetic and rule-screened findings with a qualified domain referee."],
     triggeredReasons: shouldAbstain
       ? [
           {
             trigger: "MISSING_METHODS_OR_RESULTS",
             whatIsMissing: `readiness=${readinessCode}, methodsPresent=${methodsPresent}, resultsPresent=${resultsPresent}`,
-            whyItMatters: "Incomplete manuscripts cannot support a verified scientific verdict.",
-            blockedConclusion: "Verified referee verdict withheld.",
+            whyItMatters: "Incomplete manuscripts cannot support automated or human adjudication.",
+            blockedConclusion: "Automated screening verdict withheld.",
             nextStepsForUser: ["Upload complete manuscript with Methods and Results."],
           },
         ]
-      : [],
+      : [
+          {
+            trigger: "HUMAN_ADJUDICATION_REQUIRED",
+            whatIsMissing: "Human domain-expert adjudication and blinded external corpus validation.",
+            whyItMatters: "Automated screening is bounded to source location, arithmetic reconstruction, and rule checks.",
+            blockedConclusion: "EXPERT_VERIFIED status withheld.",
+            nextStepsForUser: ["Perform human peer review using the source-anchored evidence ledger."],
+          },
+        ],
   });
 
   const readinessSummaryJson = JSON.stringify({
@@ -710,61 +1028,83 @@ async function runServerRefereeAdjudication({
     tablesAndFiguresDetectable,
     referencesSeparated: Boolean(refSection),
     extractionQualityAcceptable,
-    visionPagesBound: true,
-    visionDigestVerified: true,
+    visionVerificationState: pdfVisionState.state,
+    visionPagesBound: visionVerified,
+    visionDigestVerified: visionVerified,
+    pdfPagesVerifiedCount: pdfVisionState.pageCount,
+    textPageMarkersDetected,
     supplementStatus,
-    reasons: shouldAbstain ? ["Substantive Methods or Results missing."] : [],
-    requestedActions: shouldAbstain ? ["Upload complete manuscript."] : [],
+    reasons: [
+      ...(shouldAbstain ? ["Substantive Methods or Results missing."] : []),
+      ...(!visionVerified ? ["PDF page vision manifest was not supplied (text-only screening)."] : []),
+    ],
+    requestedActions: [
+      ...(shouldAbstain ? ["Upload complete manuscript."] : []),
+      ...(!visionVerified ? ["Attach verified PDF page-vision manifest if figure/table visual audit is required."] : []),
+    ],
   });
 
   const coverageLabel = shouldAbstain
     ? "Evidence insufficient"
-    : claimsReconstructed > 0 && supplementStatus !== "ABSENT"
-      ? "Complete quantitative coverage"
-      : "Partial quantitative coverage";
+    : visionVerified
+      ? "Automated screening with verified PDF vision manifest (human adjudication required)"
+      : "Automated text-only screening (PDF vision not supplied; human adjudication required)";
 
   const refereeCoverageJson = JSON.stringify({
-    pagesExtracted: totalPages,
-    totalPages,
-    pagesAnalyzed: totalPages,
+    pagesExtracted: totalTextPages,
+    totalPages: totalTextPages,
+    textPagesAnalyzed: totalTextPages,
+    textPageMarkersDetected,
+    pdfPagesAnalyzed,
+    pdfVisionState: pdfVisionState.state,
+    pagesAnalyzed: visionVerified ? pdfVisionState.pageCount : 0,
     pagesOmitted: 0,
     claimsDiscovered,
     claimsRetained: findings.length,
     claimsReconstructed,
     claimsSkipped: 0,
-    unsupportedClaims: findings.filter((f) => f.status !== "VERIFIED").length,
+    unsupportedClaims: findings.filter((f) => f.evidenceState === EVIDENCE_STATES.UNVERIFIED).length,
     unresolvedClaims: shouldAbstain ? 1 : 0,
-    sourceAnchorsVerified: findings.filter((f) => f.status === "VERIFIED").length,
+    sourceAnchorsVerified: findings.filter((f) => f.evidenceState !== EVIDENCE_STATES.UNVERIFIED).length,
     interPassDisagreements: 0,
     extractionCapApplied: false,
     claimCapApplied: false,
+    humanAdjudicationRequired: true,
+    externallyValidated: false,
+    codeAuditState,
+    metadataExtraction,
     standardizedLabel: coverageLabel,
   });
 
-  const abstractSummary = `Server referee audit of "${title}" (${design}, ${totalPages} page(s), SHA-256 ${recomputedManuscriptSha256.slice(0, 12)}): inspected ${claimsReconstructed} quantitative claim(s), verified ${verifiedPassChecks} consistent check(s), and flagged ${majorStatisticalDiscrepancies} statistical/methodological discrepancy(ies).`;
-  const blueTeamVerification = `Anchored ${findings.filter((f) => f.status === "VERIFIED").length} verbatim finding(s) against manuscript digest ${recomputedManuscriptSha256.slice(0, 12)}; readiness=${readinessCode}, methodsPresent=${methodsPresent}, resultsPresent=${resultsPresent}.`;
+  const abstractSummary = `Automated server screening of "${title}" (${design}, ${totalTextPages} text page(s), PDF vision=${pdfVisionState.state}, SHA-256 ${recomputedManuscriptSha256.slice(0, 12)}): reconstructed ${claimsReconstructed} quantitative expression(s), recorded ${consistentArithmeticChecks} consistent arithmetic check(s), and flagged ${majorStatisticalDiscrepancies} discrepancy/risk item(s). Human scientific adjudication required.`;
+  const blueTeamVerification = `Anchored ${findings.filter((f) => f.evidenceState !== EVIDENCE_STATES.UNVERIFIED).length} verbatim source finding(s) against manuscript digest ${recomputedManuscriptSha256.slice(0, 12)}; readiness=${readinessCode}, visionState=${pdfVisionState.state}, methodsPresent=${methodsPresent}, resultsPresent=${resultsPresent}. No finding is labeled EXPERT_VERIFIED.`;
   const redTeamCritique =
     majorStatisticalDiscrepancies > 0
-      ? `Flagged ${majorStatisticalDiscrepancies} source-anchored statistical or methodological defect(s) (${criticalCount} critical, ${majorCount} major): ${findings.filter((f) => f.severity === "CRITICAL" || f.severity === "MAJOR").map((f) => f.title).join("; ")}.`
-      : `No critical arithmetic contradictions detected across ${claimsReconstructed} reconstructed quantitative expression(s) in "${title}".`;
-  const mathAuditReport = `Deterministic server statistical audit: discovered=${claimsDiscovered}, reconstructed=${claimsReconstructed}, verifiedConsistent=${verifiedPassChecks}, discrepancies=${majorStatisticalDiscrepancies}.`;
-  const editorNote = `Decision=${refereeDecision}, Verdict=${verdict} (${job.reviewMode}), ValidationStatus=${validationStatus}. Internal invariants verified server-side; external blinded expert-corpus validation remains pending.`;
+      ? `Automated screening flagged ${majorStatisticalDiscrepancies} source-anchored discrepancy/risk item(s) (${criticalCount} critical, ${majorCount} major): ${findings.filter((f) => f.severity === "CRITICAL" || f.severity === "MAJOR").map((f) => f.title).join("; ")}.`
+      : `Automated screening found no arithmetic interval/2x2 contradictions across ${claimsReconstructed} reconstructed expression(s) in "${title}"; substantive scientific validity still requires human referee adjudication.`;
+  const mathAuditReport = `Automated arithmetic reconstruction: discovered=${claimsDiscovered}, reconstructed=${claimsReconstructed}, consistentChecks=${consistentArithmeticChecks}, discrepancies=${majorStatisticalDiscrepancies}.`;
+  const codeAuditReport = codeAuditState.label;
+  const editorNote = `Decision=${refereeDecision}, Verdict=${verdict} (${job.reviewMode}), ValidationStatus=${validationStatus}. Engine role: manuscript-bound automated screening and audit assistant with cryptographic provenance; human scientific adjudication required (externallyValidated=false).`;
   const formattedDossier = [
-    `# Server-Attested Scientific Referee Dossier: ${title}`,
-    `Authors: ${authors}`,
-    `Study Design: ${design} | Readiness: ${readinessCode} | Decision: ${refereeDecision} | Verdict: ${verdict}`,
+    `# Automated Scientific Screening Dossier (Cryptographic Provenance): ${title}`,
+    `Authors: ${authors} (confidence=${metadataExtraction.authors.confidence}) | Year: ${publicationYear || "Unconfirmed"} (confidence=${metadataExtraction.publicationYear.confidence})`,
+    `Study Design: ${design} | Readiness: ${readinessCode} | Vision: ${pdfVisionState.state} | Decision: ${refereeDecision} | Verdict: ${verdict}`,
     `Manuscript SHA-256: ${recomputedManuscriptSha256}`,
+    `Notice: Manuscript-bound automated screening output only. No finding is EXPERT_VERIFIED; human scientific adjudication is required.`,
     "",
     "## Executive Summary",
     abstractSummary,
     "",
-    "## Quantitative & Statistical Audit",
+    "## Arithmetic & Quantitative Screening",
     mathAuditReport,
     "",
-    "## Source-Anchored Findings",
-    ...findings.map((f) => `- [${f.severity}/${f.status}] ${f.id} ${f.title}: ${f.allegation}`),
+    "## Code Artifact Binding & Audit Status",
+    codeAuditReport,
     "",
-    "## Editorial Determination",
+    "## Source-Anchored Findings",
+    ...findings.map((f) => `- [${f.severity}/${f.evidenceState}] ${f.id} ${f.title}: ${f.allegation}`),
+    "",
+    "## Determination & Human Adjudication Gate",
     editorNote,
   ].join("\n");
 
@@ -774,38 +1114,125 @@ async function runServerRefereeAdjudication({
     authors,
     publicationYear,
     venueOrCitation: String(uploadDoc.venueOrCitation || ""),
-    isEmpirical: true,
+    isEmpirical: design !== "THEORETICAL_PROOF",
     refereeDecision,
     verdict,
     validationStatus,
     schemaVersion: 5,
     scores,
-    refereeConfidence: shouldAbstain ? 1 : majorStatisticalDiscrepancies > 0 ? 4 : 5,
-    extractionConfidence: extractionQualityAcceptable ? 5 : 2,
-    coverageDisclosure: `${coverageLabel} (${totalPages}/${totalPages} pages analyzed; ${claimsReconstructed} quantitative checks; design=${design}).`,
+    reproducibilityJustification: `${codeAuditState.label} Unexecuted artifacts receive zero reproducibility execution credit.`,
+    refereeConfidence: shouldAbstain ? 1 : majorStatisticalDiscrepancies > 0 ? 3 : 3,
+    extractionConfidence: extractionQualityAcceptable ? (visionVerified ? 5 : 4) : 2,
+    coverageDisclosure: `${coverageLabel} (textPages=${totalTextPages}; pdfPagesAnalyzed=${pdfPagesAnalyzed === null ? "null (not supplied)" : pdfPagesAnalyzed}; ${claimsReconstructed} arithmetic checks; design=${design}).`,
     structuredFindingsJson: JSON.stringify(findings),
     abstentionSummaryJson,
     readinessSummaryJson,
     refereeCoverageJson,
     abstractSummary,
-    researchQuestion: `Evaluated scientific validity and quantitative consistency of "${title}" (${design}).`,
-    keyMethodology: `${design} appraisal with deterministic reconstruction (methodsPresent=${methodsPresent}, resultsPresent=${resultsPresent}, codeAttached=${replicationCodeText.trim().length > 0}).`,
-    coreContributions: `Server-verified appraisal of ${claimsReconstructed} quantitative claim(s) across ${totalPages} page(s).`,
+    researchQuestion: `Automated screening of quantitative consistency and reporting structure in "${title}" (${design}).`,
+    keyMethodology: `${design} automated screening (methodsPresent=${methodsPresent}, resultsPresent=${resultsPresent}, visionState=${pdfVisionState.state}, codeBound=${codeAuditState.codeBound}, codeExecuted=false).`,
+    coreContributions: `Cryptographically bound automated screening of ${claimsReconstructed} quantitative expression(s) across ${totalTextPages} text page(s).`,
     redTeamCritique,
     blueTeamVerification,
     mathAuditReport,
-    codeAuditReport: replicationCodeText.trim().length > 0 ? `Replication code digest verified (${recomputedReplicationCodeSha256.slice(0, 12)}).` : "No replication code supplied.",
+    codeAuditReport,
     editorNote,
     formattedDossier,
     replicationCodeSha256: recomputedReplicationCodeSha256,
     pdfVisionDigestSha256: recomputedPdfVisionDigestSha256,
-    providerRoute: "PaperCriticBackendRefereeV2",
-    modelId: "deterministic-server-referee-v2",
+    pdfVisionState,
+    codeAuditState,
+    metadataExtraction,
+    humanAdjudicationRequired: true,
+    externallyValidated: false,
+    providerRoute: "PaperCriticAutomatedScreeningV3",
+    modelId: "automated-screening-engine-v3",
+    engineRole: "manuscript-bound automated screening and audit assistant with cryptographic provenance; human scientific adjudication required",
   };
 }
 
+/**
+ * Server-side retention purge worker: deletes expired `manuscript_uploads` past `retentionDeleteAfter`,
+ * removes backing private object-store artifacts if present, and writes an immutable
+ * `users/{userId}/deletion_audit_logs/{auditId}` record for every purged artifact.
+ */
+async function purgeExpiredManuscriptUploads({
+  store,
+  objectStore = null,
+  candidateUploadPaths = [],
+  purgerId = "paper-critic-retention-purger-v1",
+  nowMs = Date.now(),
+}) {
+  const summary = { inspected: 0, purged: 0, skippedNotExpired: 0, errors: 0 };
+  for (const uploadPath of candidateUploadPaths) {
+    summary.inspected++;
+    try {
+      const match = /^users\/([a-zA-Z0-9_-]{1,128})\/manuscript_uploads\/([a-zA-Z0-9_-]{1,128})$/.exec(uploadPath);
+      if (!match) {
+        summary.errors++;
+        continue;
+      }
+      const [, userId, uploadId] = match;
+      const uploadDoc = await store.runTransaction(async (tx) => tx.get(uploadPath));
+      if (!uploadDoc) continue;
+      const deleteAfterMs = toMillis(uploadDoc.retentionDeleteAfter);
+      if (!(deleteAfterMs > 0) || deleteAfterMs > nowMs) {
+        summary.skippedNotExpired++;
+        continue;
+      }
+
+      if (uploadDoc.artifactStoragePath && objectStore && typeof objectStore.deleteObject === "function") {
+        const safePath = validatePrivateObjectPath(userId, uploadDoc.artifactStoragePath);
+        await objectStore.deleteObject(safePath, String(uploadDoc.artifactStorageBucket || ""));
+      }
+      if (uploadDoc.codeStoragePath && objectStore && typeof objectStore.deleteObject === "function") {
+        const safeCodePath = validatePrivateObjectPath(userId, uploadDoc.codeStoragePath);
+        await objectStore.deleteObject(safeCodePath, String(uploadDoc.artifactStorageBucket || ""));
+      }
+
+      const auditId = `del_${uploadId}_${nowMs}`;
+      const auditPath = `users/${userId}/deletion_audit_logs/${auditId}`;
+      await store.runTransaction(async (tx) => {
+        const fresh = await tx.get(uploadPath);
+        if (!fresh) return;
+        if (typeof tx.delete === "function") {
+          tx.delete(uploadPath);
+        }
+        tx.set(auditPath, {
+          userId,
+          auditId,
+          uploadId,
+          uploadPath,
+          artifactStoragePath: String(fresh.artifactStoragePath || ""),
+          codeStoragePath: String(fresh.codeStoragePath || ""),
+          manuscriptSha256: String(fresh.declaredManuscriptSha256 || ""),
+          purgerId,
+          deletedAt: new Date(nowMs),
+          reason: "RETENTION_WINDOW_EXPIRED",
+        });
+      });
+      summary.purged++;
+    } catch {
+      summary.errors++;
+    }
+  }
+  return summary;
+}
+
 module.exports = {
+  EVIDENCE_STATES,
+  VISION_VERIFICATION_STATES,
+  MAX_INLINE_MANUSCRIPT_BYTES,
+  MAX_INLINE_CODE_BYTES,
   retrieveAndVerifyManuscriptUpload,
+  inspectPdfVisionManifest,
   recomputePdfVisionManifestDigest,
+  extractMetadataWithConfidence,
+  resolvePageForOffset,
+  detectSections,
+  resolveSectionForOffset,
+  computeCanonicalAnchorId,
+  buildAnchor,
   runServerRefereeAdjudication,
+  purgeExpiredManuscriptUploads,
 };

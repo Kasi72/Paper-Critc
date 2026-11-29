@@ -197,6 +197,12 @@ data class SectionAnchorRange(
   }
 }
 
+enum class PdfVisionVerificationState {
+  NOT_SUPPLIED,
+  SUPPLIED_AND_VERIFIED,
+  FAILED
+}
+
 data class DocumentReadinessAssessment(
   val readiness: DocumentReadiness,
   val searchableTextExists: Boolean,
@@ -212,7 +218,10 @@ data class DocumentReadinessAssessment(
   val requestedActions: List<String>,
   val lowTextPageCount: Int = 0,
   val detectedSectionAnchors: List<SectionAnchorRange> = emptyList(),
-  val visionDigestVerified: Boolean = visionPagesBound
+  val visionDigestVerified: Boolean = visionPagesBound,
+  val visionVerificationState: PdfVisionVerificationState =
+    if (visionPagesBound && visionDigestVerified) PdfVisionVerificationState.SUPPLIED_AND_VERIFIED
+    else PdfVisionVerificationState.NOT_SUPPLIED
 ) {
   val materialLimitationReasons: List<String>
     get() = buildList {
@@ -234,6 +243,7 @@ data class DocumentReadinessAssessment(
       (readiness == DocumentReadiness.READY_WITH_LIMITATIONS && !hasMaterialLimitations)) &&
       visionPagesBound &&
       visionDigestVerified &&
+      visionVerificationState == PdfVisionVerificationState.SUPPLIED_AND_VERIFIED &&
       methodsPresent &&
       resultsPresent &&
       extractionQualityAcceptable
@@ -253,6 +263,7 @@ data class DocumentReadinessAssessment(
     o.put("extractionQualityAcceptable", extractionQualityAcceptable)
     o.put("visionPagesBound", visionPagesBound)
     o.put("visionDigestVerified", visionDigestVerified)
+    o.put("visionVerificationState", visionVerificationState.name)
     o.put("supplementStatus", supplementStatus.name)
     o.put("lowTextPageCount", lowTextPageCount)
     o.put("reasons", JSONArray(reasons))
@@ -275,6 +286,13 @@ data class DocumentReadinessAssessment(
         // Fail-closed: missing or ambiguous visionPagesBound / visionDigestVerified MUST default to false.
         val visionBound = if (o.has("visionPagesBound")) o.optBoolean("visionPagesBound", false) else false
         val visionVerified = if (o.has("visionDigestVerified")) o.optBoolean("visionDigestVerified", false) else visionBound
+        val parsedVisionState = PdfVisionVerificationState.entries.firstOrNull {
+          it.name.equals(o.optString("visionVerificationState"), ignoreCase = true)
+        } ?: if (visionBound && visionVerified) {
+          PdfVisionVerificationState.SUPPLIED_AND_VERIFIED
+        } else {
+          PdfVisionVerificationState.NOT_SUPPLIED
+        }
         DocumentReadinessAssessment(
           readiness = DocumentReadiness.entries.firstOrNull {
             it.name.equals(o.optString("readiness"), ignoreCase = true)
@@ -312,7 +330,8 @@ data class DocumentReadinessAssessment(
               }
             }
           },
-          visionDigestVerified = visionVerified
+          visionDigestVerified = visionVerified,
+          visionVerificationState = parsedVisionState
         )
       }.getOrNull()
     }

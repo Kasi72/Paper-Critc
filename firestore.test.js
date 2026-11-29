@@ -728,12 +728,13 @@ test("Referee provenance, manifest, abstention, auditCommitment immutability, an
     )
   );
 
-  // Immutable owner-isolated manuscript_uploads/{uploadId} rules
+  // Immutable owner-isolated manuscript_uploads/{uploadId} rules (INLINE_BOUNDED <= 64KB + PRIVATE_OBJECT_STORE metadata-only)
   const uploadsCol = aliceDb.collection("users").doc(ALICE_UID).collection("manuscript_uploads");
   const nowMs = Date.now();
   const validUpload = {
     userId: ALICE_UID,
     uploadId: "upload_001",
+    storageMode: "INLINE_BOUNDED",
     manuscriptText: "Methods: Randomized controlled trial of 400 adults comparing Drug A vs placebo.\nResults: HR 0.72 (95% CI 0.56 to 0.92, p = 0.01).",
     declaredManuscriptSha256: "a".repeat(64),
     createdAt: new Date(nowMs - 3000),
@@ -742,12 +743,98 @@ test("Referee provenance, manifest, abstention, auditCommitment immutability, an
   await assertSucceeds(uploadsCol.doc("upload_001").set(validUpload));
   // Uploads are immutable after creation (prevents post-consent tampering)
   await assertFails(uploadsCol.doc("upload_001").update({ manuscriptText: "Tampered manuscript body text here." }));
+  // Oversized inline plaintext (> 65,536 bytes) MUST fail (must use PRIVATE_OBJECT_STORE)
+  await assertFails(
+    uploadsCol.doc("upload_oversized_inline").set({
+      ...validUpload,
+      uploadId: "upload_oversized_inline",
+      manuscriptText: "M".repeat(65537),
+    })
+  );
+  // Valid PRIVATE_OBJECT_STORE metadata-only upload succeeds
+  const validObjectUpload = {
+    userId: ALICE_UID,
+    uploadId: "upload_obj_001",
+    storageMode: "PRIVATE_OBJECT_STORE",
+    artifactStoragePath: `private_artifacts/${ALICE_UID}/upload_obj_001/manuscript.txt`,
+    artifactStorageBucket: "paper-critic-private.appspot.com",
+    artifactEncryptionMode: "CMEK_OR_GOOGLE_MANAGED_AES256",
+    manuscriptByteSize: 120000,
+    declaredManuscriptSha256: "a".repeat(64),
+    createdAt: new Date(nowMs - 3000),
+    retentionDeleteAfter: new Date(nowMs + 7 * 24 * 60 * 60 * 1000),
+  };
+  await assertSucceeds(uploadsCol.doc("upload_obj_001").set(validObjectUpload));
+  // PRIVATE_OBJECT_STORE with inline manuscriptText MUST fail
+  await assertFails(
+    uploadsCol.doc("upload_obj_inline_leak").set({
+      ...validObjectUpload,
+      uploadId: "upload_obj_inline_leak",
+      manuscriptText: "Inline plaintext forbidden in object store mode.",
+    })
+  );
+  // PRIVATE_OBJECT_STORE with cross-user or path-traversal artifactStoragePath MUST fail
+  await assertFails(
+    uploadsCol.doc("upload_obj_cross").set({
+      ...validObjectUpload,
+      uploadId: "upload_obj_cross",
+      artifactStoragePath: `private_artifacts/${BOB_UID}/upload_obj_cross/manuscript.txt`,
+    })
+  );
+  await assertFails(
+    uploadsCol.doc("upload_obj_traversal").set({
+      ...validObjectUpload,
+      uploadId: "upload_obj_traversal",
+      artifactStoragePath: `private_artifacts/${ALICE_UID}/../${BOB_UID}/manuscript.txt`,
+    })
+  );
   // Bob cannot read Alice's manuscript upload
   await assertFails(
     bobDb.collection("users").doc(ALICE_UID).collection("manuscript_uploads").doc("upload_001").get()
   );
 
-  // Hardened analysis_jobs/{jobId} rules (owner-bound manuscriptUploadPath, nonce, attemptCount, consent freshness, future expiresAt)
+  // Immutable owner-isolated consent_records/{consentId} rules
+  const consentsCol = aliceDb.collection("users").doc(ALICE_UID).collection("consent_records");
+  const validConsent = {
+    userId: ALICE_UID,
+    consentId: "consent_001",
+    uploadId: "upload_001",
+    manuscriptUploadPath: `users/${ALICE_UID}/manuscript_uploads/upload_001`,
+    manuscriptSha256: "a".repeat(64),
+    purpose: "SERVER_REFEREE_ANALYSIS",
+    providerRoute: "PaperCriticAutomatedScreeningV3",
+    modelId: "automated-screening-engine-v3",
+    policyVersion: "privacy-v1",
+    termsVersion: "terms-v1",
+    approvedAtMs: nowMs - 5000,
+    approvedAt: new Date(nowMs - 5000),
+    canonicalConsentDigestSha256: "b".repeat(64),
+    createdAt: new Date(nowMs - 3000),
+    retentionDeleteAfter: new Date(nowMs + 30 * 24 * 60 * 60 * 1000),
+  };
+  await assertSucceeds(consentsCol.doc("consent_001").set(validConsent));
+  // Consent records are immutable after creation
+  await assertFails(consentsCol.doc("consent_001").update({ policyVersion: "privacy-v2" }));
+  // Cross-user or mismatched upload path on consent record MUST fail
+  await assertFails(
+    consentsCol.doc("consent_bad_upload").set({
+      ...validConsent,
+      consentId: "consent_bad_upload",
+      manuscriptUploadPath: `users/${BOB_UID}/manuscript_uploads/upload_001`,
+    })
+  );
+  await assertFails(
+    consentsCol.doc("consent_bad_purpose").set({
+      ...validConsent,
+      consentId: "consent_bad_purpose",
+      purpose: "ARBITRARY_SCRAPING",
+    })
+  );
+  await assertFails(
+    bobDb.collection("users").doc(ALICE_UID).collection("consent_records").doc("consent_001").get()
+  );
+
+  // Hardened analysis_jobs/{jobId} rules (owner-bound manuscriptUploadPath + consentRecordPath, nonce, idempotencyKey, attemptCount, consent freshness, future expiresAt)
   const jobsCol = aliceDb.collection("users").doc(ALICE_UID).collection("analysis_jobs");
   const validJob = {
     userId: ALICE_UID,
@@ -755,9 +842,11 @@ test("Referee provenance, manifest, abstention, auditCommitment immutability, an
     status: "PENDING",
     manuscriptSha256: "a".repeat(64),
     manuscriptUploadPath: `users/${ALICE_UID}/manuscript_uploads/upload_001`,
+    consentRecordPath: `users/${ALICE_UID}/consent_records/consent_001`,
     consentDigestAtApproval: "b".repeat(64),
     reviewMode: "POST_PUBLICATION_APPRAISAL",
     nonce: "nonce_secure_random_123456",
+    idempotencyKey: "idem_job_001_key",
     attemptCount: 0,
     createdAt: new Date(nowMs - 2000),
     consentApprovedAt: new Date(nowMs - 5000),
@@ -766,14 +855,24 @@ test("Referee provenance, manifest, abstention, auditCommitment immutability, an
   };
   await assertSucceeds(jobsCol.doc("job_001").set(validJob));
   // Missing manuscriptUploadPath MUST fail
-  const { manuscriptUploadPath: _omit, ...jobWithoutUpload } = validJob;
+  const { manuscriptUploadPath: _omitUpload, ...jobWithoutUpload } = validJob;
   await assertFails(jobsCol.doc("job_no_upload").set({ ...jobWithoutUpload, jobId: "job_no_upload" }));
-  // Cross-user manuscriptUploadPath MUST fail
+  // Missing consentRecordPath MUST fail
+  const { consentRecordPath: _omitConsent, ...jobWithoutConsent } = validJob;
+  await assertFails(jobsCol.doc("job_no_consent").set({ ...jobWithoutConsent, jobId: "job_no_consent" }));
+  // Cross-user manuscriptUploadPath or consentRecordPath MUST fail
   await assertFails(
     jobsCol.doc("job_cross_upload").set({
       ...validJob,
       jobId: "job_cross_upload",
       manuscriptUploadPath: `users/${BOB_UID}/manuscript_uploads/upload_001`,
+    })
+  );
+  await assertFails(
+    jobsCol.doc("job_cross_consent").set({
+      ...validJob,
+      jobId: "job_cross_consent",
+      consentRecordPath: `users/${BOB_UID}/consent_records/consent_001`,
     })
   );
   await assertFails(
@@ -814,16 +913,48 @@ test("Referee provenance, manifest, abstention, auditCommitment immutability, an
     bobDb.collection("users").doc(ALICE_UID).collection("analysis_jobs").doc("job_001").get()
   );
 
+  // Server-only deletion_audit_logs/{auditId}: denies all client writes, allows owner read, denies cross-user read
+  const delAuditCol = aliceDb.collection("users").doc(ALICE_UID).collection("deletion_audit_logs");
+  await assertFails(
+    delAuditCol.doc("del_001").set({
+      userId: ALICE_UID,
+      auditId: "del_001",
+      uploadId: "upload_001",
+      reason: "CLIENT_FORGED_DELETE",
+    })
+  );
+  await testEnv.withSecurityRulesDisabled(async (ctx) => {
+    await ctx.firestore()
+      .collection("users")
+      .doc(ALICE_UID)
+      .collection("deletion_audit_logs")
+      .doc("del_server_001")
+      .set({
+        userId: ALICE_UID,
+        auditId: "del_server_001",
+        uploadId: "upload_001",
+        reason: "RETENTION_WINDOW_EXPIRED",
+        deletedAt: new Date(nowMs),
+      });
+  });
+  await assertSucceeds(delAuditCol.doc("del_server_001").get());
+  await assertFails(
+    bobDb.collection("users").doc(ALICE_UID).collection("deletion_audit_logs").doc("del_server_001").get()
+  );
+
   // Server-only analysis_nonces/{nonce} MUST deny all client reads and writes
   const noncesCol = aliceDb.collection("users").doc(ALICE_UID).collection("analysis_nonces");
   await assertFails(noncesCol.doc("nonce_secure_random_123456").set({ userId: ALICE_UID, jobId: "job_001" }));
   await assertFails(noncesCol.doc("nonce_secure_random_123456").get());
   await assertFails(noncesCol.get());
 
+  await assertSucceeds(uploadsCol.doc("upload_obj_001").delete());
   await assertSucceeds(uploadsCol.doc("upload_001").delete());
+  await assertSucceeds(consentsCol.doc("consent_001").delete());
   await assertSucceeds(jobsCol.doc("job_001").delete());
   await assertSucceeds(maxRef.delete());
   await assertSucceeds(provRef.delete());
   await assertSucceeds(ref.delete());
 });
+
 

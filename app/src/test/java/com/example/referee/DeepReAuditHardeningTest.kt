@@ -1063,4 +1063,67 @@ class DeepReAuditHardeningTest {
     assertFalse("Bare caller strings without PdfVisionManifestResult MUST fail visionPagesBound", bypassAttempt.visionPagesBound)
     assertFalse(bypassAttempt.allowsVerifiedVerdict)
   }
+
+  @Test
+  fun canonicalConsentPayload_evidenceStates_andVisionVerificationState_enforceHardeningInvariants() {
+    // 1. Canonical consent payload matches backend `functions/src/consentVerifier.js` byte-for-byte
+    val payload = com.example.data.repository.ReviewRepository.buildCanonicalConsentPayload(
+      userId = "uid-parity-1",
+      uploadId = "up-parity-1",
+      manuscriptUploadPath = "users/uid-parity-1/manuscript_uploads/up-parity-1",
+      manuscriptSha256 = "A".repeat(64),
+      replicationCodeSha256 = "",
+      pdfVisionDigestSha256 = "",
+      purpose = "SERVER_REFEREE_ANALYSIS",
+      providerRoute = "PaperCriticAutomatedScreeningV3",
+      modelId = "automated-screening-engine-v3",
+      policyVersion = "privacy-v1",
+      termsVersion = "terms-v1",
+      approvedAtMs = 1750000000000L
+    )
+    val expected = listOf(
+      "paper_critic_consent_v1",
+      "userId=uid-parity-1",
+      "uploadId=up-parity-1",
+      "manuscriptUploadPath=users/uid-parity-1/manuscript_uploads/up-parity-1",
+      "manuscriptSha256=${"a".repeat(64)}",
+      "replicationCodeSha256=",
+      "pdfVisionDigestSha256=",
+      "purpose=SERVER_REFEREE_ANALYSIS",
+      "providerRoute=PaperCriticAutomatedScreeningV3",
+      "modelId=automated-screening-engine-v3",
+      "policyVersion=privacy-v1",
+      "termsVersion=terms-v1",
+      "approvedAtMs=1750000000000"
+    ).joinToString("\n")
+    assertEquals(expected, payload)
+
+    // 2. FindingEvidenceState blocks EXPERT_VERIFIED for automated screening and round-trips cleanly
+    assertFalse(com.example.data.model.FindingEvidenceState.EXPERT_VERIFIED.allowedForAutomatedScreening)
+    assertTrue(com.example.data.model.FindingEvidenceState.ARITHMETIC_RECONSTRUCTED.allowedForAutomatedScreening)
+    assertTrue(com.example.data.model.FindingEvidenceState.RULE_SCREENED.allowedForAutomatedScreening)
+    assertTrue(com.example.data.model.FindingEvidenceState.SOURCE_LOCATED.allowedForAutomatedScreening)
+    assertTrue(com.example.data.model.FindingEvidenceState.UNVERIFIED.allowedForAutomatedScreening)
+
+    val finding = ReviewFinding(
+      id = "EV-01",
+      title = "Arithmetic check",
+      allegation = "CI bounds checked",
+      severity = "MINOR",
+      status = FindingStatus.PARTIALLY_SUPPORTED,
+      evidenceState = com.example.data.model.FindingEvidenceState.ARITHMETIC_RECONSTRUCTED.name
+    )
+    val encoded = com.example.data.model.ReviewFindingCodec.encode(listOf(finding))
+    val decoded = com.example.data.model.ReviewFindingCodec.decode(encoded)
+    assertEquals(1, decoded.size)
+    assertEquals(com.example.data.model.FindingEvidenceState.ARITHMETIC_RECONSTRUCTED.name, decoded.single().evidenceState)
+
+    // 3. PdfVisionVerificationState fail-closed JSON decoding
+    val omittedVision = DocumentReadinessAssessment.fromJson("""{"readiness":"READY"}""")
+    assertNotNull(omittedVision)
+    assertEquals(com.example.data.ai.referee.PdfVisionVerificationState.NOT_SUPPLIED, omittedVision!!.visionVerificationState)
+    assertFalse(omittedVision.visionDigestVerified)
+    assertFalse(omittedVision.allowsVerifiedVerdict)
+  }
 }
+

@@ -341,4 +341,98 @@ object RefereeBenchmarkHarness {
    */
   fun evaluateExternalCorpusValidation(criteria: ExternalBenchmarkAuditCriteria?): Boolean =
     criteria?.meetsExternalValidationThresholds() == true
+
+  /**
+   * Stratified 6-domain internal benchmark fixture suite covering CLINICAL, OBSERVATIONAL,
+   * RCT, META_ANALYSIS, ML, and THEORETICAL manuscripts. Explicitly keeps
+   * `externallyValidated = false` and `humanAdjudicationRequired = true`.
+   */
+  fun stratifiedSixDomainFixtures(): Map<BenchmarkDomain, List<BenchmarkFixtureCase>> {
+    val base = defaultInternalFixtures()
+    val cleanRct = base[0]
+    val flawedRct = base[1]
+    val incompleteAbstain = base[2]
+    val conflictAbstain = base[3]
+
+    return linkedMapOf(
+      BenchmarkDomain.CLINICAL to listOf(
+        cleanRct.copy(caseId = "DOM-CLIN-01", label = "Clinical diagnostic/prognostic study"),
+        flawedRct.copy(caseId = "DOM-CLIN-02", label = "Clinical CI arithmetic error")
+      ),
+      BenchmarkDomain.OBSERVATIONAL to listOf(
+        cleanRct.copy(caseId = "DOM-OBS-01", label = "Adjusted observational cohort"),
+        conflictAbstain.copy(caseId = "DOM-OBS-02", label = "Observational inter-pass endpoint disagreement")
+      ),
+      BenchmarkDomain.RCT to listOf(cleanRct, flawedRct),
+      BenchmarkDomain.META_ANALYSIS to listOf(
+        cleanRct.copy(caseId = "DOM-META-01", label = "Random-effects meta-analysis"),
+        flawedRct.copy(caseId = "DOM-META-02", label = "Meta-analysis pooled CI discrepancy")
+      ),
+      BenchmarkDomain.ML to listOf(
+        flawedRct.copy(caseId = "DOM-ML-01", label = "ML validation leakage / calibration defect"),
+        incompleteAbstain.copy(caseId = "DOM-ML-02", label = "ML abstract-only incomplete paper")
+      ),
+      BenchmarkDomain.THEORETICAL to listOf(
+        incompleteAbstain.copy(caseId = "DOM-THEO-01", label = "Theoretical note without empirical methods/results"),
+        conflictAbstain.copy(caseId = "DOM-THEO-02", label = "Theoretical proof ambiguity abstention")
+      )
+    )
+  }
+
+  fun evaluateStratified(
+    fixturesByDomain: Map<BenchmarkDomain, List<BenchmarkFixtureCase>> = stratifiedSixDomainFixtures()
+  ): StratifiedBenchmarkReport {
+    val perDomain = fixturesByDomain.map { (domain, cases) ->
+      val report = evaluate(cases)
+      DomainBenchmarkMetrics(
+        domain = domain,
+        fixtureCount = cases.size,
+        agreementRate = report.interPassAgreementRate,
+        expectedCalibrationError = report.expectedCalibrationError,
+        brierScore = report.brierScore,
+        falsePositiveRate = report.falsePositiveRate,
+        falseNegativeRate = report.falseNegativeRate,
+        abstentionRate = report.abstentionRate,
+        coverageRate = report.reportReproducibilityRate
+      )
+    }
+    val allCases = fixturesByDomain.values.flatten()
+    val aggregate = evaluate(allCases)
+    return StratifiedBenchmarkReport(
+      aggregate = aggregate,
+      domainMetrics = perDomain,
+      externallyValidated = false,
+      humanAdjudicationRequired = true,
+      governanceNotice = "Internal stratified domain benchmark only (externallyValidated=false, humanAdjudicationRequired=true). No automated output may be labeled EXPERT_VERIFIED without a blinded external expert corpus."
+    )
+  }
 }
+
+enum class BenchmarkDomain {
+  CLINICAL,
+  OBSERVATIONAL,
+  RCT,
+  META_ANALYSIS,
+  ML,
+  THEORETICAL
+}
+
+data class DomainBenchmarkMetrics(
+  val domain: BenchmarkDomain,
+  val fixtureCount: Int,
+  val agreementRate: Double,
+  val expectedCalibrationError: Double,
+  val brierScore: Double,
+  val falsePositiveRate: Double,
+  val falseNegativeRate: Double,
+  val abstentionRate: Double,
+  val coverageRate: Double
+)
+
+data class StratifiedBenchmarkReport(
+  val aggregate: BenchmarkMetricsReport,
+  val domainMetrics: List<DomainBenchmarkMetrics>,
+  val externallyValidated: Boolean = false,
+  val humanAdjudicationRequired: Boolean = true,
+  val governanceNotice: String
+)

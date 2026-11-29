@@ -489,7 +489,14 @@ data class ServerAttestation(
     if (pdfVisionDigestSha256.isNotBlank() && !HEX64_REGEX.matches(pdfVisionDigestSha256.trim())) return fail("Invalid pdfVisionDigestSha256.")
     if (findingsChecksum.isNotBlank() && !HEX64_REGEX.matches(findingsChecksum.trim())) return fail("Invalid findingsChecksum.")
     if (narrativeChecksum.isNotBlank() && !HEX64_REGEX.matches(narrativeChecksum.trim())) return fail("Invalid narrativeChecksum.")
-    if (validationStatus !in setOf("VERIFIED", "ADJUDICATED_WITH_CAVEATS")) return fail("Invalid attested validationStatus.")
+    if (validationStatus !in setOf(
+        "VERIFIED",
+        "ADJUDICATED_WITH_CAVEATS",
+        "AUTOMATED_SCREENING_ONLY",
+        "PROVISIONAL_UNADJUDICATED",
+        "UNVERIFIED"
+      )
+    ) return fail("Invalid attested validationStatus.")
     if (refereeDecision.isBlank() || verdict.isBlank()) return fail("Missing refereeDecision or verdict.")
     if (!DER_SIGNATURE_HEX_REGEX.matches(signatureHex.trim())) return fail("Malformed DER ECDSA signature hex.")
 

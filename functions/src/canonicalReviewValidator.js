@@ -12,6 +12,8 @@ const {
 const {
   ALLOWED_CODE_REPRO_STATES,
   ALLOWED_SCORE_STATUSES,
+  PROPOSITION_STATUSES,
+  ROB_JUDGMENTS,
   buildServerEngineManifest,
 } = require("./medicalPsychiatryEngine");
 
@@ -392,22 +394,48 @@ function validateCanonicalReviewBeforeSigning({
   }
 
   // 5. Validation status & human-gate rules for server-attested records
-  const allowedAttestedStatuses = new Set(["VERIFIED", "ADJUDICATED_WITH_CAVEATS"]);
-  if (!allowedAttestedStatuses.has(reviewDoc.validationStatus)) {
-    errors.push(
-      `Server-attested review validationStatus must be VERIFIED or ADJUDICATED_WITH_CAVEATS (got '${reviewDoc.validationStatus}').`
-    );
-  }
+  const automatedValidationStatuses = new Set([
+    "AUTOMATED_SCREENING_ONLY",
+    "PROVISIONAL_UNADJUDICATED",
+    "UNVERIFIED",
+  ]);
+  const humanAdjudicatedValidationStatuses = new Set([
+    "VERIFIED",
+    "ADJUDICATED_WITH_CAVEATS",
+  ]);
   const verifiedDecisions = new Set(["VERIFIED_NO_MAJOR_CONCERNS", "VERIFIED_WITH_MINOR_CONCERNS"]);
-  if (reviewDoc.validationStatus === "VERIFIED" && !verifiedDecisions.has(reviewDoc.refereeDecision)) {
-    errors.push(`validationStatus=VERIFIED is incompatible with refereeDecision='${reviewDoc.refereeDecision}'.`);
-  }
-  if (!expertGatePassed) {
-    if (reviewDoc.validationStatus === "VERIFIED") {
-      errors.push("Automated screening cannot emit validationStatus=VERIFIED without blinded external validation and human adjudication.");
+
+  if (!humanAdjudicationVerified) {
+    if (!automatedValidationStatuses.has(reviewDoc.validationStatus)) {
+      errors.push(
+        `Automated un-adjudicated output cannot claim validationStatus='${reviewDoc.validationStatus}' (must be AUTOMATED_SCREENING_ONLY, PROVISIONAL_UNADJUDICATED, or UNVERIFIED).`
+      );
+    }
+    if (isUnassessed && reviewDoc.validationStatus !== "UNVERIFIED" && reviewDoc.validationStatus !== "AUTOMATED_SCREENING_ONLY") {
+      errors.push(
+        `Unassessed output cannot claim validationStatus='${reviewDoc.validationStatus}'.`
+      );
     }
     if (verifiedDecisions.has(reviewDoc.refereeDecision)) {
-      errors.push(`Automated screening cannot emit expert-verified refereeDecision='${reviewDoc.refereeDecision}' without human adjudication.`);
+      errors.push(
+        `Automated screening cannot emit expert-verified refereeDecision='${reviewDoc.refereeDecision}' without human adjudication.`
+      );
+    }
+  } else {
+    if (!humanAdjudicatedValidationStatuses.has(reviewDoc.validationStatus) && !automatedValidationStatuses.has(reviewDoc.validationStatus)) {
+      errors.push(
+        `Human-adjudicated review has unrecognized validationStatus='${reviewDoc.validationStatus}'.`
+      );
+    }
+    if (reviewDoc.validationStatus === "VERIFIED" && !verifiedDecisions.has(reviewDoc.refereeDecision)) {
+      errors.push(
+        `validationStatus=VERIFIED is incompatible with refereeDecision='${reviewDoc.refereeDecision}'.`
+      );
+    }
+    if (reviewDoc.validationStatus === "VERIFIED" && !expertGatePassed) {
+      errors.push(
+        "validationStatus=VERIFIED requires both humanAdjudicationVerified and server-verified external benchmark validation."
+      );
     }
   }
 
@@ -571,6 +599,16 @@ function validateCanonicalReviewBeforeSigning({
     if (manifest.consentReviewMode && String(manifest.consentReviewMode) !== String(job.reviewMode || "")) {
       errors.push("Manifest consentReviewMode does not match job.reviewMode.");
     }
+    if (reviewDoc.scoreStatus === ALLOWED_SCORE_STATUSES.EXPERT_CALIBRATED) {
+      if (
+        !String(manifest.benchmarkValidationId || "").trim() ||
+        !HEX64_REGEX.test(String(manifest.benchmarkReportSha256 || "").trim())
+      ) {
+        errors.push(
+          "EXPERT_CALIBRATED review must bind both benchmarkValidationId and benchmarkReportSha256 in analysisManifestJson."
+        );
+      }
+    }
     if (auditEntries) {
       const chainResult = verifyServerAuditChain(
         auditEntries,
@@ -580,6 +618,74 @@ function validateCanonicalReviewBeforeSigning({
       );
       if (!chainResult.valid) {
         errors.push(`Audit chain verification failed: ${chainResult.reason}`);
+      }
+    }
+  }
+
+  // 10. Validate bounded medical & psychiatry audit dossier invariants when present
+  if (typeof reviewDoc.medicalAuditDossierJson === "string" && reviewDoc.medicalAuditDossierJson.trim()) {
+    const medicalDossier = parseJsonStrict(
+      reviewDoc.medicalAuditDossierJson,
+      "object",
+      "medicalAuditDossierJson",
+      errors
+    );
+    if (medicalDossier) {
+      const psyAudit = medicalDossier.psychiatryAudit;
+      if (psyAudit && Array.isArray(psyAudit.propositions)) {
+        const contradicted = psyAudit.propositions.filter(
+          (p) => p && p.status === PROPOSITION_STATUSES.CONTRADICTED
+        ).length;
+        if (
+          psyAudit.conflictingPropositionsCount !== undefined &&
+          Number(psyAudit.conflictingPropositionsCount) !== contradicted
+        ) {
+          errors.push(
+            `psychiatryAudit.conflictingPropositionsCount (${psyAudit.conflictingPropositionsCount}) disagrees with actual CONTRADICTED proposition count (${contradicted}).`
+          );
+        }
+        for (const prop of psyAudit.propositions) {
+          if (
+            prop &&
+            prop.status === PROPOSITION_STATUSES.REPORTED &&
+            (!Array.isArray(prop.sourceAnchors) || prop.sourceAnchors.length === 0)
+          ) {
+            errors.push(
+              `Psychiatry proposition '${prop.id || prop.label || "unknown"}' marked REPORTED without sourceAnchors.`
+            );
+          }
+        }
+      }
+
+      const rob = medicalDossier.riskOfBiasProfile;
+      if (rob) {
+        if (rob.humanConfirmationRequired !== true) {
+          errors.push("riskOfBiasProfile.humanConfirmationRequired must be true.");
+        }
+        const domains = rob.frameworkAdapterResult?.officialDomains;
+        if (Array.isArray(domains)) {
+          for (const dom of domains) {
+            if (!dom || typeof dom !== "object") continue;
+            const criteria = Array.isArray(dom.signalingCriteria) ? dom.signalingCriteria : [];
+            const hasMissingInfo = criteria.some((c) => c && c.judgment === ROB_JUDGMENTS.NO_INFORMATION);
+            if (dom.domainJudgment === ROB_JUDGMENTS.LOW_RISK && hasMissingInfo) {
+              errors.push(
+                `RoB domain '${dom.domainId || dom.domainTitle}' cannot claim LOW_RISK while criteria have NO_INFORMATION.`
+              );
+            }
+          }
+        }
+      }
+
+      const appEval = medicalDossier.clinicalApplicability;
+      if (
+        appEval &&
+        appEval.category === "DIRECTLY_APPLICABLE" &&
+        appEval.humanTransportabilityApproved !== true
+      ) {
+        errors.push(
+          "clinicalApplicability.category cannot claim DIRECTLY_APPLICABLE without humanTransportabilityApproved=true."
+        );
       }
     }
   }

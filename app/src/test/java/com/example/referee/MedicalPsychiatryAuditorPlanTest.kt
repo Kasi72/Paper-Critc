@@ -1,5 +1,11 @@
 package com.example.referee
 
+import androidx.compose.ui.test.assertIsDisplayed
+import androidx.compose.ui.test.assertTextContains
+import androidx.compose.ui.test.hasTestTag
+import androidx.compose.ui.test.junit4.createComposeRule
+import androidx.compose.ui.test.onNodeWithTag
+import androidx.compose.ui.test.performScrollToNode
 import com.example.data.ai.referee.Amstar2GradeFrameworkAdapter
 import com.example.data.ai.referee.BoundedMedicalAuditorOrchestrator
 import com.example.data.ai.referee.ClinicalApplicabilityCategory
@@ -11,6 +17,7 @@ import com.example.data.ai.referee.EquatorGuidelineRegistry
 import com.example.data.ai.referee.ExpertReviewerCredential
 import com.example.data.ai.referee.FindingHumanApprovalRecord
 import com.example.data.ai.referee.HumanAdjudicationWorkflowEngine
+import com.example.data.ai.referee.PropositionStatus
 import com.example.data.ai.referee.PsychiatrySpecialtyAuditEngine
 import com.example.data.ai.referee.Quadas2FrameworkAdapter
 import com.example.data.ai.referee.ReleaseGateLevel
@@ -33,11 +40,19 @@ import com.example.data.model.PaperReview
 import com.example.data.model.ReviewFinding
 import com.example.data.model.ReviewFindingCodec
 import com.example.data.model.ScoreStatus
+import com.example.ui.screens.DossierDetailView
+import com.example.ui.theme.MyApplicationTheme
+import com.example.ui.viewmodel.FollowUpQaState
+import com.example.util.PdfExportScope
+import com.example.util.PdfReportExporter
+import java.io.File
+import org.json.JSONObject
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
 import org.junit.Assert.assertNotNull
 import org.junit.Assert.assertNull
 import org.junit.Assert.assertTrue
+import org.junit.Rule
 import org.junit.Test
 import org.junit.runner.RunWith
 import org.robolectric.RobolectricTestRunner
@@ -51,6 +66,9 @@ import org.robolectric.annotation.Config
 @RunWith(RobolectricTestRunner::class)
 @Config(manifest = Config.NONE)
 class MedicalPsychiatryAuditorPlanTest {
+
+    @get:Rule
+    val composeTestRule = createComposeRule()
 
     private val dummySha = "a".repeat(64)
 
@@ -538,16 +556,24 @@ class MedicalPsychiatryAuditorPlanTest {
             replicationCodeText = "library(stats)\nglm(response ~ arm, family = binomial)"
         )
 
-        // 7-state CodeReproducibilityState check
-        assertEquals(7, CodeReproducibilityState.entries.size)
-        assertEquals(CodeReproducibilityState.CODE_STATIC_CHECKED, dossier.codeReproducibilityState)
+        // 8-state CodeReproducibilityState check (regex token scan yields CODE_TOKEN_SCREENED, NEVER CODE_STATIC_CHECKED)
+        assertEquals(8, CodeReproducibilityState.entries.size)
+        assertEquals(CodeReproducibilityState.CODE_TOKEN_SCREENED, dossier.codeReproducibilityState)
         assertEquals(
             CodeReproducibilityState.CODE_NOT_SUPPLIED,
             CodeReproducibilityEvaluator.evaluate("", performStaticParse = false)
         )
         assertEquals(
             CodeReproducibilityState.CODE_BOUND_NOT_EXECUTED,
-            CodeReproducibilityEvaluator.evaluate("library(stats)", performStaticParse = false)
+            CodeReproducibilityEvaluator.evaluate("library(stats)", performStaticParse = false, performTokenScreen = false)
+        )
+        assertEquals(
+            CodeReproducibilityState.CODE_PARSED,
+            CodeReproducibilityEvaluator.evaluate("library(stats)", astParserVerified = true, dependencyMetadataVerified = false)
+        )
+        assertEquals(
+            CodeReproducibilityState.CODE_STATIC_CHECKED,
+            CodeReproducibilityEvaluator.evaluate("library(stats)", astParserVerified = true, dependencyMetadataVerified = true)
         )
 
         // Signed EngineManifest check
@@ -650,5 +676,158 @@ class MedicalPsychiatryAuditorPlanTest {
         val legacyRubric = legacyScoredReview.toRubric()
         assertTrue(legacyRubric.isAssessed)
         assertTrue(legacyRubric.overallCredibilityScore > 0)
+    }
+
+    @Test
+    fun `Shared cross-engine golden medical audit fixtures enforce section-aware negation, contradictions, RoB INSUFFICIENT_INFORMATION, and unsupported method disclosure`() {
+        val rawJson = javaClass.classLoader?.getResourceAsStream("golden_medical_audit_fixtures.json")
+            ?.bufferedReader(Charsets.UTF_8)
+            ?.use { it.readText() }
+            ?: File("src/test/resources/golden_medical_audit_fixtures.json").readText(Charsets.UTF_8)
+
+        val root = JSONObject(rawJson)
+        val fixtures = root.getJSONArray("fixtures")
+        assertEquals(7, fixtures.length())
+
+        for (i in 0 until fixtures.length()) {
+            val fx = fixtures.getJSONObject(i)
+            val id = fx.getString("id")
+            val manuscriptText = fx.getString("manuscriptText")
+            val codeText = fx.optString("replicationCodeText", "")
+            val exp = fx.getJSONObject("expected")
+
+            val dossier = BoundedMedicalAuditorOrchestrator.runFullBoundedAudit(
+                manuscriptText = manuscriptText,
+                documentSha256 = dummySha,
+                replicationCodeText = codeText
+            )
+
+            if (exp.has("primaryStudyDesign")) {
+                assertEquals("$id design mismatch", exp.getString("primaryStudyDesign"), dossier.routingResult.primaryClassification.name)
+            }
+            if (exp.has("primaryFramework")) {
+                assertEquals("$id framework mismatch", exp.getString("primaryFramework"), dossier.riskOfBiasProfile.primaryFramework)
+            }
+            if (exp.has("structuredInterviewUsed")) {
+                assertEquals("$id structuredInterviewUsed mismatch", exp.getBoolean("structuredInterviewUsed"), dossier.psychiatryAudit.diagnosticAudit.structuredInterviewUsed)
+            }
+            if (exp.has("diagnosticBlindingReported")) {
+                assertEquals("$id diagnosticBlindingReported mismatch", exp.getBoolean("diagnosticBlindingReported"), dossier.psychiatryAudit.diagnosticAudit.diagnosticBlindingReported)
+            }
+            if (exp.has("conflictingPropositionsCount")) {
+                assertEquals("$id conflicts mismatch", exp.getInt("conflictingPropositionsCount"), dossier.psychiatryAudit.conflictingPropositionsCount)
+            }
+            if (exp.has("minConflictingPropositionsCount")) {
+                assertTrue("$id min conflicts mismatch", dossier.psychiatryAudit.conflictingPropositionsCount >= exp.getInt("minConflictingPropositionsCount"))
+            }
+            if (exp.has("structuredInterviewStatus")) {
+                val expectedPropStatus = PropositionStatus.valueOf(exp.getString("structuredInterviewStatus"))
+                val siProp = dossier.psychiatryAudit.propositions.firstOrNull { it.id == "structured_diagnostic_interview" }
+                assertNotNull("$id missing structured_diagnostic_interview proposition", siProp)
+                assertEquals("$id structuredInterviewStatus mismatch", expectedPropStatus, siProp!!.status)
+                if (exp.optBoolean("structuredInterviewBackgroundMentionOnly", false)) {
+                    assertEquals("BACKGROUND_OR_DISCUSSION_MENTION_ONLY_NOT_LOCATED_IN_METHODS", siProp.clarification)
+                }
+            }
+            if (exp.has("blindingStatus")) {
+                val expectedBlindStatus = PropositionStatus.valueOf(exp.getString("blindingStatus"))
+                val blProp = dossier.psychiatryAudit.propositions.firstOrNull { it.id == "blinding_masking_assessment" }
+                assertNotNull("$id missing blinding_masking_assessment proposition", blProp)
+                assertEquals("$id blindingStatus mismatch", expectedBlindStatus, blProp!!.status)
+            }
+            if (exp.optBoolean("requiresInsufficientInfoDomain", false)) {
+                val domains = dossier.riskOfBiasProfile.frameworkAdapterResult!!.officialDomains
+                assertTrue(
+                    "$id must preserve INSUFFICIENT_INFORMATION",
+                    domains.any { it.judgment == RiskOfBiasJudgment.INSUFFICIENT_INFORMATION }
+                )
+            }
+            if (exp.has("expectedApplicability")) {
+                val expectedApp = ClinicalApplicabilityCategory.valueOf(exp.getString("expectedApplicability"))
+                assertEquals("$id applicability mismatch", expectedApp, dossier.clinicalApplicability.category)
+            }
+            if (exp.has("mcidAssessable")) {
+                val expectMcid = exp.getBoolean("mcidAssessable")
+                val hasNotAssessableDisclosure = dossier.seniorClinicianSummary.contains("MCID_NOT_ASSESSABLE_FROM_SUPPLIED_MATERIAL")
+                assertEquals("$id mcidAssessable mismatch", !expectMcid, hasNotAssessableDisclosure)
+            }
+            if (exp.has("codeReproducibilityState")) {
+                assertEquals("$id codeReproducibilityState mismatch", exp.getString("codeReproducibilityState"), dossier.codeReproducibilityState.name)
+            }
+            if (exp.has("minNotAssessedMethodsCount")) {
+                val coverage = dossier.statisticalAudit.statisticalMethodCoverage
+                assertTrue("$id unsupportedNotAssessedCount mismatch", coverage.unsupportedNotAssessedCount >= exp.getInt("minNotAssessedMethodsCount"))
+                val reqMethods = exp.getJSONArray("requiredNotAssessedMethods")
+                for (mIdx in 0 until reqMethods.length()) {
+                    val mName = reqMethods.getString(mIdx)
+                    val entry = coverage.perMethodStatus.firstOrNull { it.method == mName }
+                    assertNotNull("$id missing coverage entry for $mName", entry)
+                    assertEquals("NOT_ASSESSED", entry!!.status)
+                }
+            }
+        }
+    }
+
+    @Test
+    fun `Automated screening UI and PDF render prominent NOT PEER REVIEWED BY A HUMAN banner and withhold numeric scores`() {
+        val screeningReview = PaperReview(
+            id = "rev-ui-screen-1",
+            userId = "uid-owner",
+            title = "Psychiatric Screening Trial",
+            authors = "Patel et al.",
+            credibilityScore = 0L,
+            verdict = "PROVISIONAL_APPRAISAL",
+            methodologyScore = 0,
+            significanceScore = 0,
+            clarityScore = 0,
+            originalityScore = 0,
+            mathRigorScore = 0,
+            reproducibilityScore = 0,
+            scoreStatus = ScoreStatus.SCREENING_SIGNAL.name,
+            scoreValue = null,
+            compositeScore = null,
+            validationStatus = "AUTOMATED_SCREENING_ONLY",
+            seniorClinicianSummary = "Odds ratio internally consistent; human psychiatric adjudication required.",
+            codeReproducibilityState = CodeReproducibilityState.CODE_TOKEN_SCREENED.name
+        )
+
+        val renderedPdf = PdfReportExporter.renderAndInspectPdf(
+            review = screeningReview,
+            scope = PdfExportScope.SCIENTIFIC_APPRAISAL_REPORT
+        )
+        assertTrue(renderedPdf.diagnostics.isClean)
+        assertTrue(
+            "PDF must prominently disclose NOT PEER REVIEWED BY A HUMAN — AUTOMATED SCREENING ONLY",
+            renderedPdf.renderedText.contains("NOT PEER REVIEWED BY A HUMAN — AUTOMATED SCREENING ONLY")
+        )
+        assertTrue(
+            "PDF must label uncalibrated screening scores cleanly",
+            renderedPdf.renderedText.contains("SCREENING ONLY") || renderedPdf.renderedText.contains("SCORE WITHHELD")
+        )
+        assertFalse("PDF must NEVER render fake 0/100 score", renderedPdf.renderedText.contains("0/100"))
+        assertFalse("PDF must NEVER render fake 0/10 axis score", renderedPdf.renderedText.contains("0/10"))
+
+        composeTestRule.setContent {
+            MyApplicationTheme {
+                DossierDetailView(
+                    review = screeningReview,
+                    followUpState = FollowUpQaState.Idle,
+                    onBackToAnalyze = {},
+                    onToggleBookmark = {},
+                    onSavePersonalNotes = {},
+                    onDelete = {},
+                    onAskFollowUp = {}
+                )
+            }
+        }
+        composeTestRule.onNodeWithTag("dossier_detail_list")
+            .performScrollToNode(hasTestTag("dossier_human_review_required_banner"))
+        composeTestRule.onNodeWithTag("dossier_human_review_required_banner").assertIsDisplayed()
+        composeTestRule.onNodeWithTag("dossier_detail_list")
+            .performScrollToNode(hasTestTag("rubric_score_status_label"))
+        composeTestRule.onNodeWithTag("rubric_score_status_label").assertTextContains("SCREENING SIGNAL (SCORE WITHHELD)")
+        composeTestRule.onNodeWithTag("dossier_detail_list")
+            .performScrollToNode(hasTestTag("dossier_senior_clinician_card"))
+        composeTestRule.onNodeWithTag("dossier_senior_clinician_card").assertIsDisplayed()
     }
 }

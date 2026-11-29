@@ -99,7 +99,15 @@ function signAttestation(fields, privateKeyPem) {
   if (!HEX64_REGEX.test(normalized.manuscriptSha256) || !HEX64_REGEX.test(normalized.auditCommitment)) {
     throw new Error("ATTESTATION_INVALID_DIGEST");
   }
-  if (!["VERIFIED", "ADJUDICATED_WITH_CAVEATS"].includes(normalized.validationStatus)) {
+  if (
+    ![
+      "VERIFIED",
+      "ADJUDICATED_WITH_CAVEATS",
+      "AUTOMATED_SCREENING_ONLY",
+      "PROVISIONAL_UNADJUDICATED",
+      "UNVERIFIED",
+    ].includes(normalized.validationStatus)
+  ) {
     throw new Error("ATTESTATION_INVALID_VALIDATION_STATUS");
   }
   if (!(normalized.attestedAtMs > 0) || !(normalized.expiresAtMs > normalized.attestedAtMs)) {
@@ -123,7 +131,17 @@ function verifyAttestation(attestation, expected, publicKeyPemOrBase64, nowMs = 
   if (attestation.algorithm !== ATTESTATION_ALGORITHM) return false;
   if (!(attestation.attestedAtMs > 0) || !(attestation.expiresAtMs > attestation.attestedAtMs)) return false;
   if (nowMs > attestation.expiresAtMs) return false;
-  if (!["VERIFIED", "ADJUDICATED_WITH_CAVEATS"].includes(attestation.validationStatus)) return false;
+  if (
+    ![
+      "VERIFIED",
+      "ADJUDICATED_WITH_CAVEATS",
+      "AUTOMATED_SCREENING_ONLY",
+      "PROVISIONAL_UNADJUDICATED",
+      "UNVERIFIED",
+    ].includes(attestation.validationStatus)
+  ) {
+    return false;
+  }
 
   const checkFields = [
     "ownerUid",

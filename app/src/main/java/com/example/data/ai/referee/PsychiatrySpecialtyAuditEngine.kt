@@ -250,6 +250,49 @@ object DsmIcdLicensingComplianceGuard {
   }
 }
 
+enum class PropositionStatus {
+  REPORTED,
+  NOT_REPORTED,
+  EXPLICITLY_REPORTED_NOT_DONE,
+  CONTRADICTED,
+  UNCLEAR,
+  NOT_APPLICABLE
+}
+
+data class ManuscriptSectionSegment(
+  val section: String,
+  val startOffset: Int,
+  val endOffset: Int,
+  val body: String
+)
+
+data class PropositionRecord(
+  val id: String,
+  val label: String,
+  val status: PropositionStatus,
+  val clarification: String,
+  val sourceAnchors: List<EvidenceAnchor> = emptyList(),
+  val sectionNames: List<String> = emptyList()
+) {
+  fun toJson(): JSONObject = JSONObject().apply {
+    put("id", id)
+    put("label", label)
+    put("status", status.name)
+    put("clarification", clarification)
+    put("sectionNames", JSONArray(sectionNames))
+    put("sourceAnchors", JSONArray(sourceAnchors.map { it.anchorId }))
+  }
+}
+
+data class SectionSplitResult(
+  val hasExplicitSections: Boolean,
+  val segments: List<ManuscriptSectionSegment>,
+  val executionSegments: List<ManuscriptSectionSegment>,
+  val methodsResultsSegments: List<ManuscriptSectionSegment>,
+  val backgroundSegments: List<ManuscriptSectionSegment>,
+  val referenceSegments: List<ManuscriptSectionSegment>
+)
+
 data class PsychiatrySpecialtyAuditResult(
   val isPsychiatryApplicable: Boolean,
   val diagnosticAudit: PsychiatricDiagnosticAuditReport,
@@ -258,6 +301,8 @@ data class PsychiatrySpecialtyAuditResult(
   val treatmentTrialAudit: PsychiatricTreatmentTrialAudit,
   val suicideSafetyAudit: SuicideAndSelfHarmSafetyAudit,
   val adverseEffectsAudit: PsychiatricAdverseEffectsAudit,
+  val propositions: List<PropositionRecord> = emptyList(),
+  val conflictingPropositionsCount: Int = propositions.count { it.status == PropositionStatus.CONTRADICTED },
   val findings: List<ReviewFinding>,
   val licensingCompliancePolicy: String = DsmIcdLicensingComplianceGuard.COMPLIANCE_POLICY_ID
 ) {
@@ -271,14 +316,105 @@ data class PsychiatrySpecialtyAuditResult(
     put("treatmentTrialAudit", treatmentTrialAudit.toJson())
     put("suicideSafetyAudit", suicideSafetyAudit.toJson())
     put("adverseEffectsAudit", adverseEffectsAudit.toJson())
+    put("propositions", JSONArray(propositions.map { it.toJson() }))
+    put("conflictingPropositionsCount", conflictingPropositionsCount)
   }
 }
 
 /**
- * Section 7 — Psychiatry-Specific Scientific Audit Engine.
+ * Section 7 — Psychiatry-Specific Scientific Audit Engine (v2.0 Section + Negation Aware).
  */
 object PsychiatrySpecialtyAuditEngine {
-  const val PSYCHIATRY_ENGINE_VERSION = "PsychiatrySpecialtyAuditEngine-v1.1"
+  const val PSYCHIATRY_ENGINE_VERSION = "PsychiatrySpecialtyAuditEngine-v2.0"
+
+  private val HEADER_REGEX = Regex(
+    "(?im)^\\s*(?:#+\\s*|\\d+(?:\\.\\d+)*\\.?\\s+)?(abstract|introduction|background|objective|objectives|methods?|materials?\\s+and\\s+methods?|methodology|study\\s+design|patients?\\s+and\\s+methods?|results?|findings?|outcomes?|discussion|limitations?|conclusions?|supplementary\\s+(?:material|appendix)|appendix|references|bibliography|works\\s+cited)\\b\\s*[:.\\-—]?\\s*$"
+  )
+
+  private val PRE_NEGATION_REGEX = Regex(
+    "\\b(?:no|not|without|lacking|omitted|did\\s+not|were\\s+not|was\\s+not|neither|never|unable\\s+to|failed\\s+to|absence\\s+of|not\\s+performed|not\\s+conducted|not\\s+assessed|unblinded|open[\\s-]?label|unmasked)\\b\\s*(?:a|an|any|the)?\\s*$",
+    RegexOption.IGNORE_CASE
+  )
+  private val POST_NEGATION_REGEX = Regex(
+    "^\\s*(?:was\\s+not|were\\s+not|not\\s+performed|not\\s+conducted|not\\s+used|not\\s+assessed|was\\s+omitted|were\\s+omitted|not\\s+reported|absent)\\b",
+    RegexOption.IGNORE_CASE
+  )
+  private val BACKGROUND_ATTRIBUTION_REGEX = Regex(
+    "\\b(?:previously|prior\\s+studies|previous\\s+trials?|in\\s+the\\s+literature|other\\s+investigators|guidelines\\s+recommend|future\\s+studies\\s+should)\\b",
+    RegexOption.IGNORE_CASE
+  )
+
+  fun splitManuscriptSections(manuscriptText: String): SectionSplitResult {
+    val matches = HEADER_REGEX.findAll(manuscriptText).toList()
+    if (matches.isEmpty()) {
+      val seg = ManuscriptSectionSegment("UNSECTIONED", 0, manuscriptText.length, manuscriptText)
+      return SectionSplitResult(
+        hasExplicitSections = false,
+        segments = listOf(seg),
+        executionSegments = listOf(seg),
+        methodsResultsSegments = listOf(seg),
+        backgroundSegments = emptyList(),
+        referenceSegments = emptyList()
+      )
+    }
+
+    val headers = matches.map { m ->
+      val raw = m.groupValues[1].lowercase()
+      val canonical = when {
+        raw.startsWith("abstract") -> "ABSTRACT"
+        raw.startsWith("introduction") || raw.startsWith("background") || raw.startsWith("objective") -> "INTRODUCTION"
+        raw.contains("method") || raw.contains("design") || raw.contains("patient") -> "METHODS"
+        raw.startsWith("result") || raw.startsWith("finding") || raw.startsWith("outcome") -> "RESULTS"
+        raw.startsWith("discussion") || raw.startsWith("limitation") || raw.startsWith("conclusion") -> "DISCUSSION"
+        raw.startsWith("supplementary") || raw.startsWith("appendix") -> "SUPPLEMENTARY"
+        raw.startsWith("reference") || raw.startsWith("bibliography") || raw.startsWith("works") -> "REFERENCES"
+        else -> "OTHER"
+      }
+      Triple(canonical, m.range.first, m.range.last + 1)
+    }
+
+    val segments = mutableListOf<ManuscriptSectionSegment>()
+    if (headers.first().second > 0) {
+      val lead = manuscriptText.substring(0, headers.first().second)
+      if (lead.trim().isNotEmpty()) {
+        segments.add(ManuscriptSectionSegment("FRONT_MATTER", 0, headers.first().second, lead))
+      }
+    }
+    for (i in headers.indices) {
+      val (sec, _, bodyStart) = headers[i]
+      val endOffset = if (i + 1 < headers.size) headers[i + 1].second else manuscriptText.length
+      if (endOffset > bodyStart) {
+        segments.add(
+          ManuscriptSectionSegment(sec, bodyStart, endOffset, manuscriptText.substring(bodyStart, endOffset))
+        )
+      }
+    }
+
+    val executionSections = setOf("ABSTRACT", "METHODS", "RESULTS", "SUPPLEMENTARY", "UNSECTIONED")
+    val methodsResultsSections = setOf("METHODS", "RESULTS", "SUPPLEMENTARY", "UNSECTIONED")
+    val backgroundSections = setOf("INTRODUCTION", "DISCUSSION")
+    return SectionSplitResult(
+      hasExplicitSections = true,
+      segments = segments,
+      executionSegments = segments.filter { it.section in executionSections },
+      methodsResultsSegments = segments.filter { it.section in methodsResultsSections },
+      backgroundSegments = segments.filter { it.section in backgroundSections },
+      referenceSegments = segments.filter { it.section == "REFERENCES" }
+    )
+  }
+
+  private fun sentenceBoundsAround(text: String, offset: Int): Pair<Int, Int> {
+    var start = offset
+    while (start > 0 && text[start - 1] != '.' && text[start - 1] != '\n' && text[start - 1] != '!' && text[start - 1] != '?') {
+      start--
+    }
+    var end = offset
+    while (end < text.length && text[end] != '.' && text[end] != '\n' && text[end] != '!' && text[end] != '?') {
+      end++
+    }
+    if (end < text.length && (text[end] == '.' || text[end] == '!' || text[end] == '?')) end++
+    return start to end
+  }
 
   private data class ScaleCatalogEntry(
     val canonicalName: String,
@@ -326,12 +462,131 @@ object PsychiatrySpecialtyAuditEngine {
     documentSha256: String = ""
   ): PsychiatrySpecialtyAuditResult {
     val docSha = documentSha256.ifBlank { TamperEvidentAuditLog.sha256Hex(manuscriptText) }
-    val refBoundary = Regex("(?im)^\\s*(?:references|bibliography)\\b").find(manuscriptText)?.range?.first
-      ?: manuscriptText.length
-    val body = manuscriptText.substring(0, refBoundary)
+    val split = splitManuscriptSections(manuscriptText)
+    val refBoundary = split.referenceSegments.firstOrNull()?.startOffset ?: manuscriptText.length
+    val execBody = if (split.executionSegments.isNotEmpty()) {
+      split.executionSegments.joinToString("\n") { it.body }
+    } else {
+      manuscriptText.substring(0, refBoundary)
+    }
+    val body = execBody
     val findings = mutableListOf<ReviewFinding>()
     var findingCounter = 1
     fun nextFindingId() = "PSY-%02d".format(findingCounter++)
+
+    fun buildSectionAnchor(sectionName: String, absStart: Int, absEnd: Int): EvidenceAnchor? {
+      val s = absStart.coerceIn(0, manuscriptText.length)
+      val e = absEnd.coerceIn(s, manuscriptText.length)
+      val quote = manuscriptText.substring(s, e).trim()
+      if (quote.length < 8) return null
+      val page = StudyDesignRouter.resolvePageNumber(manuscriptText, s)
+      val quoteSha = TamperEvidentAuditLog.sha256Hex(quote)
+      val anchorId = TypedEvidenceAnchor.computeAnchorId(docSha, page, sectionName, s, e, quoteSha)
+      return EvidenceAnchor(
+        documentId = docSha.take(16),
+        pageNumber = page,
+        section = sectionName,
+        exactQuote = quote,
+        startOffset = s,
+        endOffset = e,
+        extractionMethod = "PsychiatrySpecialtyAuditV2",
+        sourceChecksum = quoteSha,
+        anchorId = anchorId,
+        documentSha256 = docSha,
+        exactQuoteSha256 = quoteSha
+      )
+    }
+
+    fun evaluateProposition(
+      id: String,
+      label: String,
+      positiveRegex: Regex,
+      explicitNegationRegex: Regex? = null
+    ): PropositionRecord {
+      data class Hit(val negated: Boolean, val section: String, val anchor: EvidenceAnchor)
+
+      val positiveHits = mutableListOf<Hit>()
+      val negatedHits = mutableListOf<Hit>()
+
+      for (seg in split.executionSegments) {
+        val segBody = seg.body
+        for (m in positiveRegex.findAll(segBody)) {
+          val (sStart, sEnd) = sentenceBoundsAround(segBody, m.range.first)
+          val preWin = segBody.substring(maxOf(sStart, m.range.first - 95), m.range.first)
+          val postWin = segBody.substring(m.range.last + 1, minOf(sEnd, m.range.last + 1 + 65))
+          val isBackground = BACKGROUND_ATTRIBUTION_REGEX.containsMatchIn(preWin)
+          if (isBackground) continue
+          val isNegated = PRE_NEGATION_REGEX.containsMatchIn(preWin) || POST_NEGATION_REGEX.containsMatchIn(postWin)
+          val anchor = buildSectionAnchor(seg.section, seg.startOffset + sStart, seg.startOffset + sEnd) ?: continue
+          val hit = Hit(isNegated, seg.section, anchor)
+          if (isNegated) negatedHits.add(hit) else positiveHits.add(hit)
+        }
+        if (explicitNegationRegex != null) {
+          for (m in explicitNegationRegex.findAll(segBody)) {
+            val (sStart, sEnd) = sentenceBoundsAround(segBody, m.range.first)
+            val anchor = buildSectionAnchor(seg.section, seg.startOffset + sStart, seg.startOffset + sEnd) ?: continue
+            negatedHits.add(Hit(true, seg.section, anchor))
+          }
+        }
+      }
+
+      if (positiveHits.isNotEmpty() && negatedHits.isNotEmpty()) {
+        return PropositionRecord(
+          id = id,
+          label = label,
+          status = PropositionStatus.CONTRADICTED,
+          clarification = "CROSS_SECTION_CONTRADICTION: Claimed positive in [${positiveHits.first().section}] but explicitly negated in [${negatedHits.first().section}].",
+          sourceAnchors = listOf(positiveHits.first().anchor, negatedHits.first().anchor),
+          sectionNames = listOf(positiveHits.first().section, negatedHits.first().section).distinct()
+        )
+      }
+      if (positiveHits.isNotEmpty()) {
+        return PropositionRecord(
+          id = id,
+          label = label,
+          status = PropositionStatus.REPORTED,
+          clarification = "REPORTED_IN_${positiveHits.first().section}",
+          sourceAnchors = positiveHits.take(2).map { it.anchor },
+          sectionNames = positiveHits.map { it.section }.distinct()
+        )
+      }
+      if (negatedHits.isNotEmpty()) {
+        return PropositionRecord(
+          id = id,
+          label = label,
+          status = PropositionStatus.EXPLICITLY_REPORTED_NOT_DONE,
+          clarification = "EXPLICITLY_REPORTED_NOT_DONE_IN_${negatedHits.first().section}",
+          sourceAnchors = negatedHits.take(2).map { it.anchor },
+          sectionNames = negatedHits.map { it.section }.distinct()
+        )
+      }
+
+      val bgHits = split.backgroundSegments.mapNotNull { seg ->
+        positiveRegex.find(seg.body)?.let { m ->
+          val (sStart, sEnd) = sentenceBoundsAround(seg.body, m.range.first)
+          buildSectionAnchor(seg.section, seg.startOffset + sStart, seg.startOffset + sEnd)
+        }
+      }
+      if (bgHits.isNotEmpty()) {
+        return PropositionRecord(
+          id = id,
+          label = label,
+          status = PropositionStatus.NOT_REPORTED,
+          clarification = "BACKGROUND_OR_DISCUSSION_MENTION_ONLY_NOT_LOCATED_IN_METHODS",
+          sourceAnchors = bgHits.take(1),
+          sectionNames = bgHits.mapNotNull { it.section }.distinct()
+        )
+      }
+
+      return PropositionRecord(
+        id = id,
+        label = label,
+        status = PropositionStatus.NOT_REPORTED,
+        clarification = "NOT_LOCATED_IN_SUPPLIED_MATERIAL",
+        sourceAnchors = emptyList(),
+        sectionNames = emptyList()
+      )
+    }
 
     fun anchorForMatch(match: MatchResult?, fallbackSection: String = "METHODS"): List<EvidenceAnchor> {
       val target = match ?: Regex("\\S+.{15,160}").find(body) ?: return emptyList()
@@ -349,11 +604,62 @@ object PsychiatrySpecialtyAuditEngine {
           exactQuote = quote,
           startOffset = sentenceRange.first,
           endOffset = sentenceRange.last,
-          extractionMethod = "PsychiatrySpecialtyAuditV1",
+          extractionMethod = "PsychiatrySpecialtyAuditV2",
           sourceChecksum = quoteSha,
           anchorId = anchorId,
           documentSha256 = docSha,
           exactQuoteSha256 = quoteSha
+        )
+      )
+    }
+
+    // Core Section + Negation-Aware Propositions
+    val structuredInterviewProp = evaluateProposition(
+      id = "structured_diagnostic_interview",
+      label = "Structured diagnostic interview",
+      positiveRegex = Regex("\\b(?:scid(?:[\\s-]?5|[\\s-]?iv)?|mini\\s+international|m\\.i\\.n\\.i\\.|cidi|k[\\s-]?sads|adis|structured\\s+(?:clinical|diagnostic)\\s+interview)\\b", RegexOption.IGNORE_CASE)
+    )
+    val randProp = evaluateProposition(
+      id = "randomization_allocation_concealment",
+      label = "Allocation concealment / random sequence",
+      positiveRegex = Regex("\\b(?:allocation\\s+concealment|central\\s+interactive\\s+web|sealed\\s+opaque\\s+envelopes|computer[\\s-]?generated\\s+random)\\b", RegexOption.IGNORE_CASE)
+    )
+    val blindingProp = evaluateProposition(
+      id = "blinding_masking_assessment",
+      label = "Blinding / masking protocol",
+      positiveRegex = Regex("\\b(?:double[\\s-]?blind|triple[\\s-]?blind|blinded\\s+(?:independent\\s+)?(?:rater|evaluator|assessor|outcome)|blinding\\s+assessment|bang'?s\\s+blinding\\s+index|james'?\\s+blinding\\s+index)\\b", RegexOption.IGNORE_CASE),
+      explicitNegationRegex = Regex("\\b(?:open[\\s-]?label|unblinded|did\\s+not\\s+assess\\s+blinding)\\b", RegexOption.IGNORE_CASE)
+    )
+    val irrProp = evaluateProposition(
+      id = "inter_rater_reliability",
+      label = "Diagnostic/rater inter-rater reliability (kappa/ICC)",
+      positiveRegex = Regex("\\b(?:inter[\\s-]?rater\\s+reliability|cohen'?s\\s+kappa|intraclass\\s+correlation|\\bicc\\s*=|kappa\\s*=)\\b", RegexOption.IGNORE_CASE)
+    )
+    val cssrsProp = evaluateProposition(
+      id = "prospective_suicidality_cssrs",
+      label = "Prospective validated suicidality ascertainment (C-SSRS)",
+      positiveRegex = Regex("\\b(?:c[\\s-]?ssrs|columbia[\\s-]?suicide\\s+severity|prospective\\s+suicidality\\s+assessment)\\b", RegexOption.IGNORE_CASE)
+    )
+    val propositions = listOf(structuredInterviewProp, randProp, blindingProp, irrProp, cssrsProp)
+
+    propositions.filter { it.status == PropositionStatus.CONTRADICTED }.forEach { conflict ->
+      findings.add(
+        ReviewFinding(
+          id = nextFindingId(),
+          title = "Cross-Section Contradiction: ${conflict.label}",
+          allegation = "${conflict.clarification} Conflicting statements across sections cannot be treated as consistent reporting.",
+          severity = "MAJOR",
+          status = FindingStatus.CONTRADICTED,
+          supportingEvidence = conflict.sourceAnchors,
+          methodologicalJustification = "Positive reporting in one section conflicts with explicit negation in another manuscript section.",
+          recommendedCorrection = "Reconcile contradictory statements across Abstract, Methods, and Results.",
+          reportingStatus = "CONTRADICTED",
+          flawTier = "MATERIALLY_WEAKENS_CONFIDENCE",
+          evidenceState = FindingEvidenceState.INDETERMINATE.name,
+          category = "CROSS_SECTION_CONTRADICTION",
+          assumptions = listOf("Methods and Results statements take precedence over Abstract summaries when reconciled"),
+          uncertainty = "High — explicit inter-section conflict detected",
+          recommendedHumanAction = "Verify true protocol execution in study registry / raw methods documentation."
         )
       )
     }
@@ -375,41 +681,41 @@ object PsychiatrySpecialtyAuditEngine {
       rdoc != null -> "RDoC"
       else -> "UNSPECIFIED"
     }
-    val structuredHits = buildList {
-      if (Regex("\\bscid(?:[\\s-]?5|[\\s-]?iv)?\\b", RegexOption.IGNORE_CASE).containsMatchIn(body)) add("SCID")
-      if (Regex("\\b(?:mini\\s+international|m\\.i\\.n\\.i\\.)\\b", RegexOption.IGNORE_CASE).containsMatchIn(body)) add("MINI")
-      if (Regex("\\bcidi\\b", RegexOption.IGNORE_CASE).containsMatchIn(body)) add("CIDI")
-      if (Regex("\\bk[\\s-]?sads\\b", RegexOption.IGNORE_CASE).containsMatchIn(body)) add("K-SADS")
-      if (Regex("\\badis\\b", RegexOption.IGNORE_CASE).containsMatchIn(body)) add("ADIS")
-    }
-    val negatedStructuredInterview = Regex("\\b(?:without|no|lacking|omitted|not\\s+confirmed\\s+by)\\s+(?:a\\s+|any\\s+)?structured\\s+(?:clinical|diagnostic)\\s+interview\\b", RegexOption.IGNORE_CASE).containsMatchIn(body)
-    val structuredInterviewUsed = !negatedStructuredInterview && (structuredHits.isNotEmpty() ||
-      Regex("\\bstructured\\s+(?:clinical|diagnostic)\\s+interview\\b", RegexOption.IGNORE_CASE).containsMatchIn(body))
+    val structuredInterviewUsed = structuredInterviewProp.status == PropositionStatus.REPORTED
+    val structuredHits = if (structuredInterviewUsed) {
+      buildList {
+        if (Regex("\\bscid(?:[\\s-]?5|[\\s-]?iv)?\\b", RegexOption.IGNORE_CASE).containsMatchIn(body)) add("SCID")
+        if (Regex("\\b(?:mini\\s+international|m\\.i\\.n\\.i\\.)\\b", RegexOption.IGNORE_CASE).containsMatchIn(body)) add("MINI")
+        if (Regex("\\bcidi\\b", RegexOption.IGNORE_CASE).containsMatchIn(body)) add("CIDI")
+        if (Regex("\\bk[\\s-]?sads\\b", RegexOption.IGNORE_CASE).containsMatchIn(body)) add("K-SADS")
+        if (Regex("\\badis\\b", RegexOption.IGNORE_CASE).containsMatchIn(body)) add("ADIS")
+      }
+    } else emptyList()
     val interviewerQualifications = Regex("\\b(?:board[\\s-]?certified\\s+psychiatrist|trained\\s+(?:clinician|psychologist|rater)|master'?s[\\s-]?level\\s+clinician)\\b", RegexOption.IGNORE_CASE).containsMatchIn(body)
     val interviewerTraining = Regex("\\b(?:rater\\s+training|calibration\\s+session|certified\\s+raters?)\\b", RegexOption.IGNORE_CASE).containsMatchIn(body)
-    val interRaterReliability = Regex("\\b(?:inter[\\s-]?rater\\s+reliability|cohen'?s\\s+kappa|intraclass\\s+correlation|\\bicc\\s*=|kappa\\s*=)\\b", RegexOption.IGNORE_CASE).containsMatchIn(body)
+    val interRaterReliability = irrProp.status == PropositionStatus.REPORTED
     val differentialDx = Regex("\\b(?:differential\\s+diagnos\\w*|bipolar\\s+disorder\\s+was\\s+excluded|psychotic\\s+disorder\\s+excluded)\\b", RegexOption.IGNORE_CASE).containsMatchIn(body)
     val comorbidityAssessed = Regex("\\b(?:comorbid\\w*|co[\\s-]?occurring\\s+anxiety|axis\\s+i|psychiatric\\s+comorbidities)\\b", RegexOption.IGNORE_CASE).containsMatchIn(body)
     val substanceExcluded = Regex("\\b(?:substance[\\s-]?induced|substance\\s+use\\s+disorder|urine\\s+toxicology|alcohol\\s+dependence)\\b", RegexOption.IGNORE_CASE).containsMatchIn(body)
     val medicalNeuroExcluded = Regex("\\b(?:medical\\s+or\\s+neurological|thyroid|hypothyroidism|traumatic\\s+brain\\s+injury|seizure\\s+disorder)\\b", RegexOption.IGNORE_CASE).containsMatchIn(body)
-    val dxBlinding = Regex("\\b(?:blinded\\s+independent\\s+(?:rater|evaluator|assessor)|masked\\s+clinician)\\b", RegexOption.IGNORE_CASE).containsMatchIn(body)
+    val dxBlinding = blindingProp.status == PropositionStatus.REPORTED
     val dxTimingAndDrift = Regex("\\b(?:diagnostic\\s+stability|longitudinal\\s+re[\\s-]?assessment|rater\\s+drift)\\b", RegexOption.IGNORE_CASE).containsMatchIn(body)
     val complexHighRiskExcluded = Regex("\\b(?:excluded\\s+.*?(?:suicid\\w*|comorbid\\w*|psychos\\w*|substance|older\\s+adults|elderly)|(?:older\\s+adults|elderly|patients\\s+with\\s+comorbid|comorbid\\w*|suicid\\w*)[^.\\n]*?\\bwere\\s+excluded|active\\s+suicidal\\s+ideation\\s+was\\s+an\\s+exclusion)\\b", RegexOption.IGNORE_CASE).containsMatchIn(body)
 
     val diagnosticConcerns = mutableListOf<String>()
     if (routingResult.isPsychiatryFocused && !structuredInterviewUsed) {
-      diagnosticConcerns.add("Case ascertainment lacks a reported structured diagnostic interview (e.g., SCID-5, MINI, CIDI) or relies on unstructured clinical impression / self-report cut-off.")
+      diagnosticConcerns.add("Case ascertainment lacks a reported structured diagnostic interview (${structuredInterviewProp.clarification}) or relies on unstructured clinical impression / self-report cut-off.")
       findings.add(
         ReviewFinding(
           id = nextFindingId(),
           title = "Diagnostic Ascertainment Lacks Structured Clinical Interview or Inter-Rater Reliability",
-          allegation = "Psychiatric case definition does not report a validated structured diagnostic interview (DSM-5-TR/ICD-11 CDDR aligned) and/or omits rater qualifications and inter-rater reliability (kappa/ICC).",
+          allegation = "Psychiatric case definition (${structuredInterviewProp.clarification}) does not confirm a validated structured diagnostic interview (DSM-5-TR/ICD-11 CDDR aligned) in Methods/Results and/or omits rater qualifications and inter-rater reliability (kappa/ICC).",
           severity = "MAJOR",
           status = FindingStatus.PARTIALLY_SUPPORTED,
-          supportingEvidence = anchorForMatch(dsm5 ?: icd11 ?: icd10, "METHODS"),
+          supportingEvidence = (structuredInterviewProp.sourceAnchors + anchorForMatch(dsm5 ?: icd11 ?: icd10, "METHODS")).distinctBy { it.anchorId }.take(2),
           methodologicalJustification = "Unstructured diagnostic ascertainment increases diagnostic misclassification and heterogeneity across study sites.",
           recommendedCorrection = "Report exact DSM-5-TR or WHO ICD-11 CDDR diagnostic criteria, structured interview instrument, rater training, and inter-rater reliability.",
-          reportingStatus = "REPORTED_BUT_INADEQUATE",
+          reportingStatus = structuredInterviewProp.status.name,
           flawTier = "MATERIALLY_WEAKENS_CONFIDENCE",
           evidenceState = FindingEvidenceState.POTENTIAL_BIAS.name,
           category = "PSYCHIATRY_DIAGNOSTIC_AUDIT",
@@ -590,12 +896,14 @@ object PsychiatrySpecialtyAuditEngine {
       )
     }
 
-    // 7.4 Psychiatric Treatment & Psychotherapy Trial Audit
+    // 7.4 Psychiatric Treatment & Psychotherapy Trial Audit (anchored to execution sections + propositions)
     val isIntervention = routingResult.effectiveClassification.isRandomizedTrial ||
       Regex("\\b(?:randomi[sz]ed|assigned\\s+to\\s+receive|intervention\\s+group|treatment\\s+arm|placebo(?:\\s+arm)?)\\b", RegexOption.IGNORE_CASE).containsMatchIn(body)
-    val randConceal = Regex("\\b(?:allocation\\s+concealment|central\\s+interactive\\s+web|sealed\\s+opaque\\s+envelopes|computer[\\s-]?generated\\s+random)\\b", RegexOption.IGNORE_CASE).containsMatchIn(body)
-    val blindingSuccess = Regex("\\b(?:blinding\\s+assessment|bang'?s\\s+blinding\\s+index|james'?\\s+blinding\\s+index|guessed\\s+treatment\\s+assignment)\\b", RegexOption.IGNORE_CASE).containsMatchIn(body)
-    val functionalUnblinding = Regex("\\b(?:ketamine|esketamine|psilocybin|mdma|electroconvulsive|sedation|dissociation|anticholinergic)\\b", RegexOption.IGNORE_CASE).containsMatchIn(body) && !blindingSuccess
+    val randConceal = randProp.status == PropositionStatus.REPORTED
+    val blindingSuccess = blindingProp.status == PropositionStatus.REPORTED
+    val functionalUnblinding = (Regex("\\b(?:ketamine|esketamine|psilocybin|mdma|electroconvulsive|sedation|dissociation|anticholinergic)\\b", RegexOption.IGNORE_CASE).containsMatchIn(body) && !blindingSuccess) ||
+      blindingProp.status == PropositionStatus.EXPLICITLY_REPORTED_NOT_DONE ||
+      blindingProp.status == PropositionStatus.CONTRADICTED
     val expectancyChecked = Regex("\\b(?:treatment\\s+expectancy|credibility/expectancy\\s+questionnaire|\\bceq\\b)\\b", RegexOption.IGNORE_CASE).containsMatchIn(body)
     val doseDurationAdherence = Regex("\\b(?:mg/day|dose\\s+titration|pill\\s+count|plasma\\s+level|session\\s+attendance|adherence\\s+was)\\b", RegexOption.IGNORE_CASE).containsMatchIn(body)
     val concomitantRescue = Regex("\\b(?:concomitant\\s+medication|rescue\\s+medication|benzodiazepine\\s+use\\s+was)\\b", RegexOption.IGNORE_CASE).containsMatchIn(body)
@@ -611,7 +919,7 @@ object PsychiatrySpecialtyAuditEngine {
 
     val trialConcerns = mutableListOf<String>()
     if (isIntervention && functionalUnblinding) {
-      trialConcerns.add("Risk of functional unblinding due to distinctive psychoactive/somatic effects without formal blinding integrity assessment.")
+      trialConcerns.add("Risk of functional unblinding or omitted blinding assessment (${blindingProp.clarification}).")
     }
     if (isIntervention && !attritionHandled) {
       trialConcerns.add("Attrition or treatment-adherence handling lacks explicit ITT / MMRM / multiple-imputation specification.")
@@ -647,7 +955,7 @@ object PsychiatrySpecialtyAuditEngine {
     val attemptsMentioned = Regex("\\bsuicide\\s+attempts?\\b", RegexOption.IGNORE_CASE).containsMatchIn(body)
     val deathsMentioned = Regex("\\b(?:suicide\\s+deaths?|completed\\s+suicide)\\b", RegexOption.IGNORE_CASE).containsMatchIn(body)
     val nssiMentioned = Regex("\\b(?:non[\\s-]?suicidal\\s+self[\\s-]?injury|\\bnssi\\b|self[\\s-]?harm)\\b", RegexOption.IGNORE_CASE).containsMatchIn(body)
-    val cssrsUsed = Regex("\\b(?:c[\\s-]?ssrs|columbia[\\s-]?suicide\\s+severity|prospective\\s+suicidality\\s+assessment)\\b", RegexOption.IGNORE_CASE).containsMatchIn(body)
+    val cssrsUsed = cssrsProp.status == PropositionStatus.REPORTED
     val baselineVsEmergent = Regex("\\b(?:treatment[\\s-]?emergent\\s+suicidal|worsening\\s+of\\s+suicidal\\s+ideation\\s+from\\s+baseline)\\b", RegexOption.IGNORE_CASE).containsMatchIn(body)
     val independentSafetyAdjudication = Regex("\\b(?:independent\\s+(?:safety|suicidality)\\s+adjudication|data\\s+and\\s+safety\\s+monitoring\\s+board|\\bdsmb\\b)\\b", RegexOption.IGNORE_CASE).containsMatchIn(body)
     val rareEventMethods = Regex("\\b(?:peto\\s+odds\\s+ratio|exact\\s+logistic|continuity\\s+correction|zero[\\s-]?event\\s+trials?)\\b", RegexOption.IGNORE_CASE).containsMatchIn(body)
@@ -738,6 +1046,8 @@ object PsychiatrySpecialtyAuditEngine {
       treatmentTrialAudit = treatmentTrialAudit,
       suicideSafetyAudit = suicideSafetyAudit,
       adverseEffectsAudit = adverseEffectsAudit,
+      propositions = propositions,
+      conflictingPropositionsCount = propositions.count { it.status == PropositionStatus.CONTRADICTED },
       findings = findings
     )
   }

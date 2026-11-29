@@ -295,6 +295,50 @@ data class ClinicalImportanceBreakdown(
   }
 }
 
+data class ExtractedContinuousEffect(
+  val label: String,
+  val estimate: Double,
+  val lowerCi: Double,
+  val upperCi: Double,
+  val isRatioScale: Boolean = false
+) {
+  fun toJson(): JSONObject = JSONObject().apply {
+    put("label", label)
+    put("estimate", estimate)
+    put("lo", lowerCi)
+    put("hi", upperCi)
+    put("isRatioScale", isRatioScale)
+  }
+}
+
+data class StatisticalMethodCoverageItem(
+  val method: String,
+  val status: String, // ASSESSED, NOT_ASSESSED
+  val checksCount: Int = 0,
+  val reason: String = ""
+) {
+  fun toJson(): JSONObject = JSONObject().apply {
+    put("method", method)
+    put("status", status)
+    if (checksCount > 0) put("checksCount", checksCount)
+    if (reason.isNotBlank()) put("reason", reason)
+  }
+}
+
+data class StatisticalMethodCoverageSummary(
+  val supportedCheckedCount: Int = 0,
+  val unsupportedNotAssessedCount: Int = 0,
+  val coverageRatio: Double = 0.0,
+  val perMethodStatus: List<StatisticalMethodCoverageItem> = emptyList()
+) {
+  fun toJson(): JSONObject = JSONObject().apply {
+    put("supportedCheckedCount", supportedCheckedCount)
+    put("unsupportedNotAssessedCount", unsupportedNotAssessedCount)
+    put("coverageRatio", coverageRatio)
+    put("perMethodStatus", JSONArray(perMethodStatus.map { it.toJson() }))
+  }
+}
+
 data class MultiPassStatisticalAuditReport(
   val typedClaims: List<StatisticalClaim>,
   val crossPassDisagreements: List<CrossPassDisagreementRecord>,
@@ -303,7 +347,9 @@ data class MultiPassStatisticalAuditReport(
   val clinicalImportance: ClinicalImportanceBreakdown,
   val findings: List<ReviewFinding>,
   val engineClassification: String = TypedStatisticalExtractionAndReconstructionEngine.ENGINE_CLASSIFICATION,
-  val validationTier: String = TypedStatisticalExtractionAndReconstructionEngine.VALIDATION_TIER
+  val validationTier: String = TypedStatisticalExtractionAndReconstructionEngine.VALIDATION_TIER,
+  val extractedContinuousEffects: List<ExtractedContinuousEffect> = emptyList(),
+  val statisticalMethodCoverage: StatisticalMethodCoverageSummary = StatisticalMethodCoverageSummary()
 ) {
   fun toJson(): JSONObject = JSONObject().apply {
     put("engineClassification", engineClassification)
@@ -313,6 +359,8 @@ data class MultiPassStatisticalAuditReport(
     put("missingDataAndMultiplicity", missingDataAndMultiplicity.toJson())
     put("causalAnalysis", causalAnalysis.toJson())
     put("clinicalImportance", clinicalImportance.toJson())
+    put("extractedContinuousEffects", JSONArray(extractedContinuousEffects.map { it.toJson() }))
+    put("statisticalMethodCoverage", statisticalMethodCoverage.toJson())
   }
 }
 
@@ -861,7 +909,7 @@ object StatisticalMethodValidationMatrix {
  * Explicitly classified as a BOUNDED_RECONSTRUCTION_PROTOTYPE (engineering validation only).
  */
 object TypedStatisticalExtractionAndReconstructionEngine {
-  const val STATISTICAL_ENGINE_VERSION = "TypedStatisticalReconstructionPrototype-v2.1"
+  const val STATISTICAL_ENGINE_VERSION = "TypedStatisticalEngine-v2.2-MultiPass"
   const val ENGINE_CLASSIFICATION = "BOUNDED_RECONSTRUCTION_PROTOTYPE"
   const val VALIDATION_TIER = "ENGINEERING_VALIDATION_ONLY_NOT_CLINICAL_VALIDATION"
 
@@ -1321,13 +1369,77 @@ object TypedStatisticalExtractionAndReconstructionEngine {
       applicabilitySummary = "Applicability is bounded by inclusion/exclusion criteria (e.g., exclusion of older adults, high-suicidality, or comorbid psychiatric patients)."
     )
 
+    val contEffectRegex = Regex(
+      "\\b(?:mean\\s+difference|md|smd|hedges['’]?\\s*g|cohen['’]?\\s*d)\\b[^.\\n]{0,45}?(?:=|is|of|was|:)?\\s*(-?\\d+(?:\\.\\d+)?)\\s*(?:\\(|,\\s*)95%\\s*CI\\s*[:\\[]?\\s*(-?\\d+(?:\\.\\d+)?)\\s*(?:to|,|[-–])\\s*(-?\\d+(?:\\.\\d+)?)",
+      RegexOption.IGNORE_CASE
+    )
+    val extractedContinuousEffects = contEffectRegex.findAll(body).mapNotNull { cm ->
+      val est = cm.groupValues[1].toDoubleOrNull()
+      val lo = cm.groupValues[2].toDoubleOrNull()
+      val hi = cm.groupValues[3].toDoubleOrNull()
+      if (est != null && lo != null && hi != null) {
+        ExtractedContinuousEffect(
+          label = cm.value.take(60),
+          estimate = est,
+          lowerCi = min(lo, hi),
+          upperCi = max(lo, hi),
+          isRatioScale = false
+        )
+      } else null
+    }.toList()
+
+    val supportedCheckedCount = typedClaims.count {
+      it.reconstructionStatus != StatisticalReconstructionOutcome.NOT_RECONSTRUCTABLE
+    }
+    val unsupportedSpecs = listOf(
+      "Cox Proportional Hazards" to Regex("\\b(?:cox\\s+proportional|coxph|cox\\s+regression|kaplan[\\s-]?meier)\\b", RegexOption.IGNORE_CASE),
+      "MMRM / Mixed-Effects Model" to Regex("\\b(?:mmrm|mixed[\\s-]?effects?|linear\\s+mixed\\s+model|lmer|hierarchical\\s+linear)\\b", RegexOption.IGNORE_CASE),
+      "Generalized Estimating Equations (GEE)" to Regex("\\b(?:generalized\\s+estimating\\s+equations?|\\bgee\\b)\\b", RegexOption.IGNORE_CASE),
+      "Bayesian / MCMC Modeling" to Regex("\\b(?:bayesian|mcmc|stan|brms|credible\\s+interval|posterior\\s+probability)\\b", RegexOption.IGNORE_CASE),
+      "Network Meta-Analysis" to Regex("\\b(?:network\\s+meta[\\s-]?analysis|sucra)\\b", RegexOption.IGNORE_CASE),
+      "Structural Equation / CFA Modeling" to Regex("\\b(?:structural\\s+equation|\\bsem\\b|confirmatory\\s+factor\\s+analysis|\\bcfa\\b)\\b", RegexOption.IGNORE_CASE),
+      "Item Response Theory (IRT)" to Regex("\\b(?:item\\s+response\\s+theory|\\birt\\b|rasch\\s+model)\\b", RegexOption.IGNORE_CASE)
+    )
+    val perMethodStatus = mutableListOf<StatisticalMethodCoverageItem>()
+    if (supportedCheckedCount > 0) {
+      perMethodStatus.add(
+        StatisticalMethodCoverageItem(
+          method = "Reported Ratios / 2x2 / Sample Flow Arithmetic",
+          status = "ASSESSED",
+          checksCount = supportedCheckedCount
+        )
+      )
+    }
+    var unsupportedNotAssessedCount = 0
+    for ((methodName, pattern) in unsupportedSpecs) {
+      if (pattern.containsMatchIn(body)) {
+        unsupportedNotAssessedCount++
+        perMethodStatus.add(
+          StatisticalMethodCoverageItem(
+            method = methodName,
+            status = "NOT_ASSESSED",
+            reason = "Model-dependent likelihood/covariance reconstruction requires full individual-level data or execution sandbox."
+          )
+        )
+      }
+    }
+    val totalMethodsObserved = (if (supportedCheckedCount > 0) 1 else 0) + unsupportedNotAssessedCount
+    val statisticalMethodCoverage = StatisticalMethodCoverageSummary(
+      supportedCheckedCount = supportedCheckedCount,
+      unsupportedNotAssessedCount = unsupportedNotAssessedCount,
+      coverageRatio = if (totalMethodsObserved == 0) 0.0 else ((if (supportedCheckedCount > 0) 1.0 else 0.0) / totalMethodsObserved.toDouble()),
+      perMethodStatus = perMethodStatus
+    )
+
     return MultiPassStatisticalAuditReport(
       typedClaims = typedClaims,
       crossPassDisagreements = crossPassDisagreements,
       missingDataAndMultiplicity = missingDataAndMultiplicity,
       causalAnalysis = causalAnalysis,
       clinicalImportance = clinicalImportance,
-      findings = findings
+      findings = findings,
+      extractedContinuousEffects = extractedContinuousEffects,
+      statisticalMethodCoverage = statisticalMethodCoverage
     )
   }
 

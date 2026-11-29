@@ -1723,8 +1723,8 @@ class Reviewer2PipelineService {
         quantJson = quantJsonOrNull,
         fallbackMathAudit = stage01eTo01fdMathAudit,
         fallbackNumbersCheck = stage02aNumbersCheck,
-        calibratedQuantScore = adjudicated.mathRigorScore,
-        scoreBreakdown = adjudicated.scoreBreakdown,
+        calibratedQuantScore = 0,
+        scoreBreakdown = null,
         epistemicOverride = finalEpistemic
       )
     } else {
@@ -1754,12 +1754,15 @@ class Reviewer2PipelineService {
       "Reproducibility & Data Provenance Audit (Stages 01i–01n, 07b) skipped by user configuration."
     }
 
+    val resolvedScoreStatus = if (verdict == "INSUFFICIENT_EVIDENCE_FOR_ASSESSMENT") {
+      ScoreStatus.NOT_ASSESSED.name
+    } else {
+      ScoreStatus.SCREENING_SIGNAL.name
+    }
     val compiledEditorAndReviewerNote = buildString {
       appendLine(
-        "[6-AXIS CALIBRATED SCORECARD: Credibility=$credibilityScore/100 | " +
-          "Methodology=${adjudicated.methodologyScore}/10 | Significance=${adjudicated.significanceScore}/10 | " +
-          "Clarity=${adjudicated.clarityScore}/10 | Novelty=${adjudicated.originalityScore}/10 | " +
-          "Math=${adjudicated.mathRigorScore}/10 | Reproducibility=${adjudicated.reproducibilityScore}/10]"
+        "[6-AXIS SCREENING SCORECARD: Score Status=$resolvedScoreStatus — " +
+          "Calibrated 1-10 & 0-100 numeric scores WITHHELD (automated screening only; human adjudication required)]"
       )
       appendLine("[CONFIDENCE:$refereeConfidence/5] [EXTRACTION_CONFIDENCE:$extractionConfidence/5] [MODE:${options.reviewMode.name}] [STATUS:$validationStatus]")
       appendLine("[RUBRIC:Methodology] $methodologyJustification")
@@ -1802,12 +1805,12 @@ class Reviewer2PipelineService {
       year = resolvedYear,
       venueOrCitation = resolvedVenue,
       isEmpirical = options.isEmpirical,
-      credibilityScore = credibilityScore,
-      noveltyScore = adjudicated.originalityScore,
-      methodologyScore = adjudicated.methodologyScore,
-      mathRigorScore = adjudicated.mathRigorScore,
-      reproducibilityScore = adjudicated.reproducibilityScore,
-      clarityScore = adjudicated.clarityScore,
+      credibilityScore = 0L,
+      noveltyScore = 0,
+      methodologyScore = 0,
+      mathRigorScore = 0,
+      reproducibilityScore = 0,
+      clarityScore = 0,
       verdict = verdict,
       forensicReport = forensicReport,
       abstractSummary = abstractSummary,
@@ -1834,14 +1837,14 @@ class Reviewer2PipelineService {
       publicationYear = resolvedYear,
       venueOrCitation = resolvedVenue,
       isEmpirical = options.isEmpirical,
-      credibilityScore = credibilityScore,
+      credibilityScore = 0L,
       verdict = verdict,
-      methodologyScore = adjudicated.methodologyScore,
-      significanceScore = adjudicated.significanceScore,
-      clarityScore = adjudicated.clarityScore,
-      originalityScore = adjudicated.originalityScore,
-      mathRigorScore = adjudicated.mathRigorScore,
-      reproducibilityScore = adjudicated.reproducibilityScore,
+      methodologyScore = 0,
+      significanceScore = 0,
+      clarityScore = 0,
+      originalityScore = 0,
+      mathRigorScore = 0,
+      reproducibilityScore = 0,
       methodologyJustification = methodologyJustification,
       significanceJustification = significanceJustification,
       clarityJustification = clarityJustification,
@@ -1875,11 +1878,7 @@ class Reviewer2PipelineService {
       auditCommitment = refereeOutput.auditCommitment,
       refereeCoverageJson = refereeOutput.coverageMetrics.toJson(),
       serverAttestationJson = "",
-      scoreStatus = if (verdict == "INSUFFICIENT_EVIDENCE_FOR_ASSESSMENT" || credibilityScore == 0L) {
-        ScoreStatus.NOT_ASSESSED.name
-      } else {
-        ScoreStatus.SCREENING_SIGNAL.name
-      },
+      scoreStatus = resolvedScoreStatus,
       scoreValue = null,
       compositeScore = null,
       engineManifestJson = boundedMedicalAudit.engineManifest.toJson().toString(),
@@ -2474,9 +2473,15 @@ class Reviewer2PipelineService {
       appendLine()
     }
 
+    val quantScoreTag = if (calibratedQuantScore > 0) {
+      "Score: $calibratedQuantScore/10"
+    } else {
+      "Score Withheld — Screening Signal Only"
+    }
+
     if (quantJson == null) {
       // Graceful fallback to Pass 2B math & numbers summary
-      appendLine("[STAGE 01e–01fd — QUANTITATIVE, STATISTICAL & EQUATION AUDIT (Score: $calibratedQuantScore/10)]")
+      appendLine("[STAGE 01e–01fd — QUANTITATIVE, STATISTICAL & EQUATION AUDIT ($quantScoreTag)]")
       appendLine(fallbackMathAudit.ifBlank { "Quantitative audit completed; see adjudicated findings." })
       if (fallbackNumbersCheck.isNotBlank()) {
         appendLine()
@@ -2489,7 +2494,12 @@ class Reviewer2PipelineService {
     // 3. Dedicated 8-Pillar Specialist Quantitative Audit
     val matrixRows = clean(quantJson.optString("quantAuditMatrixRows", ""))
     if (matrixRows.isNotBlank()) {
-      appendLine("[STAGE 01e–02a — QUANTITATIVE DIAGNOSTIC SCORECARD MATRIX (Quant Rigor: $calibratedQuantScore/10)]")
+      val matrixTag = if (calibratedQuantScore > 0) {
+        "Quant Rigor: $calibratedQuantScore/10"
+      } else {
+        "Quant Rigor: Score Withheld — Screening Signal Only"
+      }
+      appendLine("[STAGE 01e–02a — QUANTITATIVE DIAGNOSTIC SCORECARD MATRIX ($matrixTag)]")
       appendLine(matrixRows)
       appendLine()
     }
@@ -6586,8 +6596,18 @@ class Reviewer2PipelineService {
         appendLine("Venue/Ref      : $venueOrCitation")
         appendLine("Track          : ${if (isEmpirical) "Empirical (01a Breaker / 01b Butcher / 01c Shredder)" else "Theoretical / Non-Empirical (01a + 01a_2)"}")
         appendLine("Date           : $dateStr")
-        appendLine("Credibility    : $credibilityScore / 100")
-        appendLine("6-Axis Scores  : Novelty=$noveltyScore/10 | Methodology=$methodologyScore/10 | Math=$mathRigorScore/10 | Repro=$reproducibilityScore/10 | Clarity=$clarityScore/10")
+        val hasNumericScores = credibilityScore > 0L ||
+          listOf(noveltyScore, methodologyScore, mathRigorScore, reproducibilityScore, clarityScore).any { it > 0 }
+        if (hasNumericScores) {
+          appendLine("Credibility    : $credibilityScore / 100")
+          appendLine("6-Axis Scores  : Novelty=$noveltyScore/10 | Methodology=$methodologyScore/10 | Math=$mathRigorScore/10 | Repro=$reproducibilityScore/10 | Clarity=$clarityScore/10")
+        } else if (verdict == "INSUFFICIENT_EVIDENCE_FOR_ASSESSMENT") {
+          appendLine("Credibility    : NOT ASSESSED (Readiness Gate Blocked)")
+          appendLine("6-Axis Scores  : NOT ASSESSED")
+        } else {
+          appendLine("Credibility    : WITHHELD (Automated Screening Signal Only — Human Adjudication Required)")
+          appendLine("6-Axis Scores  : WITHHELD (Calibrated 1-10 scores require server-verified human adjudication)")
+        }
         appendLine("Decision       : ${verdict.replace('_', ' ')}")
         if (forensicReport != null) {
           appendLine("Domain         : ${forensicReport.detectedDiscipline}")

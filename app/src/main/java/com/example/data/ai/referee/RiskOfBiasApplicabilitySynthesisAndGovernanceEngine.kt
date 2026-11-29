@@ -11,8 +11,9 @@ import org.json.JSONArray
 import org.json.JSONObject
 
 /**
- * 7-State Code & Artifact Reproducibility Taxonomy.
+ * 8-State Code & Artifact Reproducibility Taxonomy.
  * Unexecuted code NEVER receives execution or reproduction credit.
+ * Regex keyword screening produces CODE_TOKEN_SCREENED, NEVER CODE_STATIC_CHECKED.
  */
 enum class CodeReproducibilityState(
   val displayBadge: String,
@@ -20,6 +21,7 @@ enum class CodeReproducibilityState(
 ) {
   CODE_NOT_SUPPLIED("CODE NOT SUPPLIED", false),
   CODE_BOUND_NOT_EXECUTED("CODE BOUND (NOT EXECUTED)", false),
+  CODE_TOKEN_SCREENED("CODE TOKEN-SCREENED (NOT EXECUTED)", false),
   CODE_PARSED("CODE PARSED (NOT EXECUTED)", false),
   CODE_STATIC_CHECKED("CODE STATIC-CHECKED (NOT EXECUTED)", false),
   CODE_EXECUTED("CODE EXECUTED", true),
@@ -30,20 +32,49 @@ enum class CodeReproducibilityState(
 object CodeReproducibilityEvaluator {
   fun evaluate(
     replicationCodeText: String,
-    performStaticParse: Boolean = false
+    performStaticParse: Boolean = false,
+    performTokenScreen: Boolean = false,
+    astParserVerified: Boolean = false,
+    dependencyMetadataVerified: Boolean = false,
+    sandboxExecuted: Boolean = false,
+    sandboxReproduced: Boolean? = null,
+    sandboxCommand: String = "",
+    lockfileSha256: String = "",
+    inputHash: String = "",
+    outputHash: String = "",
+    timeoutMs: Long = 0L
   ): CodeReproducibilityState {
     val trimmed = replicationCodeText.trim()
     if (trimmed.isEmpty()) return CodeReproducibilityState.CODE_NOT_SUPPLIED
-    if (!performStaticParse) return CodeReproducibilityState.CODE_BOUND_NOT_EXECUTED
-    val hasValidSyntaxConstructs = Regex(
-      "\\b(?:library|import|def|function|glm|lm|coxph|lmer|stan|brms|scipy|statsmodels)\\b",
-      RegexOption.IGNORE_CASE
-    ).containsMatchIn(trimmed)
-    return if (hasValidSyntaxConstructs) {
-      CodeReproducibilityState.CODE_STATIC_CHECKED
-    } else {
-      CodeReproducibilityState.CODE_PARSED
+    if (sandboxExecuted &&
+      sandboxCommand.isNotBlank() &&
+      lockfileSha256.isNotBlank() &&
+      inputHash.isNotBlank() &&
+      outputHash.isNotBlank() &&
+      timeoutMs > 0L
+    ) {
+      return when (sandboxReproduced) {
+        true -> CodeReproducibilityState.CODE_REPRODUCED
+        false -> CodeReproducibilityState.CODE_REPRODUCTION_FAILED
+        null -> CodeReproducibilityState.CODE_EXECUTED
+      }
     }
+    if (astParserVerified && dependencyMetadataVerified) {
+      return CodeReproducibilityState.CODE_STATIC_CHECKED
+    }
+    if (astParserVerified) {
+      return CodeReproducibilityState.CODE_PARSED
+    }
+    if (performTokenScreen || performStaticParse) {
+      val hasTokens = Regex(
+        "\\b(?:library|import|def|function|glm|lm|coxph|lmer|stan|brms|scipy|statsmodels)\\b",
+        RegexOption.IGNORE_CASE
+      ).containsMatchIn(trimmed)
+      if (hasTokens) {
+        return CodeReproducibilityState.CODE_TOKEN_SCREENED
+      }
+    }
+    return CodeReproducibilityState.CODE_BOUND_NOT_EXECUTED
   }
 }
 
@@ -97,13 +128,19 @@ data class FrameworkDomainResult(
   val domainTitle: String,
   val judgment: RiskOfBiasJudgment,
   val signalingQuestions: List<SignalingQuestionResponse>,
-  val rationale: String
+  val rationale: String,
+  val humanConfirmationRequired: Boolean = true,
+  val targetOutcome: String = "Primary efficacy outcome",
+  val sourceAnchors: List<EvidenceAnchor> = emptyList()
 ) {
   fun toJson(): JSONObject = JSONObject().apply {
     put("domainCode", domainCode)
     put("domainTitle", domainTitle)
+    put("targetOutcome", targetOutcome)
     put("judgment", judgment.name)
+    put("humanConfirmationRequired", humanConfirmationRequired)
     put("rationale", rationale)
+    put("sourceAnchors", JSONArray(sourceAnchors.map { it.anchorId }))
     put("signalingQuestions", JSONArray(signalingQuestions.map { it.toJson() }))
   }
 }
@@ -112,18 +149,28 @@ data class FrameworkRiskOfBiasAdapterResult(
   val frameworkId: String, // RoB_2, ROBINS_I, QUADAS_2, AMSTAR_2_GRADE
   val frameworkTitle: String,
   val officialDomains: List<FrameworkDomainResult>,
-  val overallJudgment: RiskOfBiasJudgment
+  val overallJudgment: RiskOfBiasJudgment,
+  val humanConfirmationRequired: Boolean = true
 ) {
   fun toJson(): JSONObject = JSONObject().apply {
     put("frameworkId", frameworkId)
     put("frameworkTitle", frameworkTitle)
+    put("humanConfirmationRequired", humanConfirmationRequired)
     put("overallJudgment", overallJudgment.name)
     put("officialDomains", JSONArray(officialDomains.map { it.toJson() }))
   }
 }
 
+internal fun aggregateFrameworkRoBJudgment(domains: List<FrameworkDomainResult>): RiskOfBiasJudgment = when {
+  domains.any { it.judgment == RiskOfBiasJudgment.HIGH_RISK } -> RiskOfBiasJudgment.HIGH_RISK
+  domains.any { it.judgment == RiskOfBiasJudgment.SOME_CONCERNS } -> RiskOfBiasJudgment.SOME_CONCERNS
+  domains.any { it.judgment == RiskOfBiasJudgment.INSUFFICIENT_INFORMATION } -> RiskOfBiasJudgment.INSUFFICIENT_INFORMATION
+  else -> RiskOfBiasJudgment.LOW_RISK
+}
+
 /**
  * Separate Cochrane RoB 2 Adapter (5 official domains D1–D5 with signaling questions).
+ * Preserves INSUFFICIENT_INFORMATION when signaling questions yield NO_INFORMATION.
  */
 object RoB2FrameworkAdapter {
   fun evaluate(
@@ -131,73 +178,112 @@ object RoB2FrameworkAdapter {
     psychiatry: PsychiatrySpecialtyAuditResult,
     stats: MultiPassStatisticalAuditReport
   ): FrameworkRiskOfBiasAdapterResult {
-    val prereg = Regex("\\b(?:nct\\d{6,10}|isrctn|eudract|preregister\\w*)\\b", RegexOption.IGNORE_CASE).containsMatchIn(manuscriptText)
+    val execText = PsychiatrySpecialtyAuditEngine.splitManuscriptSections(manuscriptText)
+      .executionSegments.joinToString("\n") { it.body }
+    val prereg = Regex("\\b(?:nct\\d{6,10}|isrctn|eudract|preregister\\w*)\\b", RegexOption.IGNORE_CASE).containsMatchIn(execText)
     val attritionConcern = !psychiatry.treatmentTrialAudit.attritionAndTreatmentSwitchingHandled ||
       stats.missingDataAndMultiplicity.locfOrCompleteCaseBiasRisk ||
       stats.missingDataAndMultiplicity.differentialAttritionDetected
+    val missingnessSpecified = stats.missingDataAndMultiplicity.primaryMissingDataMethod != "UNSPECIFIED"
 
+    val randNegated = psychiatry.propositions.any {
+      it.id == "PSY-PROP-RANDOMIZATION" &&
+        (it.status == PropositionStatus.EXPLICITLY_REPORTED_NOT_DONE || it.status == PropositionStatus.CONTRADICTED)
+    }
+    val d1Judgment = when {
+      psychiatry.treatmentTrialAudit.randomizationAndConcealmentAdequate -> RiskOfBiasJudgment.LOW_RISK
+      randNegated -> RiskOfBiasJudgment.HIGH_RISK
+      else -> RiskOfBiasJudgment.INSUFFICIENT_INFORMATION
+    }
     val d1 = FrameworkDomainResult(
       domainCode = "RoB2_D1",
       domainTitle = "Domain 1: Risk of bias arising from the randomization process",
-      judgment = if (psychiatry.treatmentTrialAudit.randomizationAndConcealmentAdequate) RiskOfBiasJudgment.LOW_RISK else RiskOfBiasJudgment.SOME_CONCERNS,
+      judgment = d1Judgment,
       signalingQuestions = listOf(
-        SignalingQuestionResponse("1.1", "Was the allocation sequence random?", if (psychiatry.treatmentTrialAudit.randomizationAndConcealmentAdequate) "YES" else "NO_INFORMATION", "Evaluated randomization sequence description."),
+        SignalingQuestionResponse("1.1", "Was the allocation sequence random?", if (psychiatry.treatmentTrialAudit.randomizationAndConcealmentAdequate) "YES" else if (randNegated) "NO" else "NO_INFORMATION", "Evaluated randomization sequence description."),
         SignalingQuestionResponse("1.2", "Was the allocation sequence concealed until participants were enrolled and assigned?", if (psychiatry.treatmentTrialAudit.randomizationAndConcealmentAdequate) "YES" else "NO_INFORMATION", "Evaluated allocation concealment mechanism.")
       ),
-      rationale = if (psychiatry.treatmentTrialAudit.randomizationAndConcealmentAdequate) "Random sequence generation and allocation concealment explicitly described." else "Allocation concealment or baseline prognostic balance not fully verifiable."
+      rationale = if (d1Judgment == RiskOfBiasJudgment.LOW_RISK) "Random sequence generation and allocation concealment explicitly described." else "Allocation concealment or random sequence generation cannot be verified from execution sections."
     )
+
+    val blindNegated = psychiatry.propositions.any {
+      it.id == "PSY-PROP-DIAGNOSTIC-BLINDING" &&
+        (it.status == PropositionStatus.EXPLICITLY_REPORTED_NOT_DONE || it.status == PropositionStatus.CONTRADICTED)
+    }
+    val d2Judgment = when {
+      blindNegated -> RiskOfBiasJudgment.HIGH_RISK
+      psychiatry.treatmentTrialAudit.functionalUnblindingRiskDetected -> RiskOfBiasJudgment.SOME_CONCERNS
+      psychiatry.treatmentTrialAudit.blindingFeasibilityAndSuccessAssessed -> RiskOfBiasJudgment.LOW_RISK
+      else -> RiskOfBiasJudgment.INSUFFICIENT_INFORMATION
+    }
     val d2 = FrameworkDomainResult(
       domainCode = "RoB2_D2",
       domainTitle = "Domain 2: Risk of bias due to deviations from the intended interventions",
-      judgment = if (psychiatry.treatmentTrialAudit.functionalUnblindingRiskDetected) RiskOfBiasJudgment.SOME_CONCERNS else RiskOfBiasJudgment.LOW_RISK,
+      judgment = d2Judgment,
       signalingQuestions = listOf(
-        SignalingQuestionResponse("2.1", "Were participants and personnel aware of intervention assignments?", if (psychiatry.treatmentTrialAudit.functionalUnblindingRiskDetected) "PROBABLE_YES" else "NO", "Assessed functional unblinding and blinding integrity check."),
-        SignalingQuestionResponse("2.6", "Was an appropriate analysis (ITT / treatment-policy estimand) used to estimate the effect of assignment?", if (psychiatry.treatmentTrialAudit.attritionAndTreatmentSwitchingHandled) "YES" else "PROBABLE_NO", "Assessed ITT / adherence handling.")
+        SignalingQuestionResponse("2.1", "Were participants and personnel aware of intervention assignments?", if (blindNegated) "YES" else if (psychiatry.treatmentTrialAudit.functionalUnblindingRiskDetected) "PROBABLE_YES" else if (psychiatry.treatmentTrialAudit.blindingFeasibilityAndSuccessAssessed) "NO" else "NO_INFORMATION", "Assessed functional unblinding and blinding integrity check."),
+        SignalingQuestionResponse("2.6", "Was an appropriate analysis (ITT / treatment-policy estimand) used to estimate the effect of assignment?", if (psychiatry.treatmentTrialAudit.attritionAndTreatmentSwitchingHandled) "YES" else "NO_INFORMATION", "Assessed ITT / adherence handling.")
       ),
-      rationale = if (psychiatry.treatmentTrialAudit.functionalUnblindingRiskDetected) "Potential functional unblinding or expectancy effects without formal blinding integrity check." else "Blinding and treatment-policy analysis described."
+      rationale = if (d2Judgment == RiskOfBiasJudgment.LOW_RISK) "Blinding and treatment-policy analysis described." else "Blinding integrity or treatment-policy deviations require human confirmation."
     )
+
+    val d3Judgment = when {
+      stats.missingDataAndMultiplicity.locfOrCompleteCaseBiasRisk || stats.missingDataAndMultiplicity.differentialAttritionDetected -> RiskOfBiasJudgment.HIGH_RISK
+      !missingnessSpecified -> RiskOfBiasJudgment.INSUFFICIENT_INFORMATION
+      attritionConcern -> RiskOfBiasJudgment.SOME_CONCERNS
+      else -> RiskOfBiasJudgment.LOW_RISK
+    }
     val d3 = FrameworkDomainResult(
       domainCode = "RoB2_D3",
       domainTitle = "Domain 3: Risk of bias due to missing outcome data",
-      judgment = if (attritionConcern) RiskOfBiasJudgment.SOME_CONCERNS else RiskOfBiasJudgment.LOW_RISK,
+      judgment = d3Judgment,
       signalingQuestions = listOf(
-        SignalingQuestionResponse("3.1", "Were data for this outcome available for all, or nearly all, participants randomized?", if (attritionConcern) "NO" else "YES", "Missingness method: ${stats.missingDataAndMultiplicity.primaryMissingDataMethod}"),
-        SignalingQuestionResponse("3.2", "Is there evidence that the result was not biased by missing outcome data (e.g., MNAR sensitivity)?", if (stats.missingDataAndMultiplicity.mnarSensitivityAnalysisReported) "YES" else "NO", "MNAR sensitivity reported: ${stats.missingDataAndMultiplicity.mnarSensitivityAnalysisReported}")
+        SignalingQuestionResponse("3.1", "Were data for this outcome available for all, or nearly all, participants randomized?", if (!missingnessSpecified) "NO_INFORMATION" else if (attritionConcern) "NO" else "YES", "Missingness method: ${stats.missingDataAndMultiplicity.primaryMissingDataMethod}"),
+        SignalingQuestionResponse("3.2", "Is there evidence that the result was not biased by missing outcome data (e.g., MNAR sensitivity)?", if (stats.missingDataAndMultiplicity.mnarSensitivityAnalysisReported) "YES" else "NO_INFORMATION", "MNAR sensitivity reported: ${stats.missingDataAndMultiplicity.mnarSensitivityAnalysisReported}")
       ),
-      rationale = if (attritionConcern) "Attrition and treatment-adherence handling create a potential risk of bias." else "Missing outcome data handled with MMRM/MI and acceptable retention."
+      rationale = if (d3Judgment == RiskOfBiasJudgment.LOW_RISK) "Missing outcome data handled with MMRM/MI and acceptable retention." else "Missing outcome data handling or MNAR sensitivity incomplete."
     )
+
+    val hasIncompletePsych = psychiatry.psychometricInstruments.any { it.cosminCompletenessStatus != "ADEQUATE" }
+    val d4Judgment = when {
+      blindNegated -> RiskOfBiasJudgment.HIGH_RISK
+      hasIncompletePsych -> RiskOfBiasJudgment.SOME_CONCERNS
+      psychiatry.diagnosticAudit.diagnosticBlindingReported && psychiatry.psychometricInstruments.isNotEmpty() -> RiskOfBiasJudgment.LOW_RISK
+      else -> RiskOfBiasJudgment.INSUFFICIENT_INFORMATION
+    }
     val d4 = FrameworkDomainResult(
       domainCode = "RoB2_D4",
       domainTitle = "Domain 4: Risk of bias in measurement of the outcome",
-      judgment = if (psychiatry.diagnosticAudit.diagnosticBlindingReported && psychiatry.psychometricInstruments.all { it.cosminCompletenessStatus == "ADEQUATE" }) RiskOfBiasJudgment.LOW_RISK else RiskOfBiasJudgment.SOME_CONCERNS,
+      judgment = d4Judgment,
       signalingQuestions = listOf(
-        SignalingQuestionResponse("4.1", "Was the method of measuring the outcome inappropriate?", if (psychiatry.psychometricInstruments.any { it.cosminCompletenessStatus != "ADEQUATE" }) "PROBABLE_YES" else "NO", "COSMIN psychometric validity audit."),
-        SignalingQuestionResponse("4.3", "Were outcome assessors aware of the intervention received by study participants?", if (psychiatry.diagnosticAudit.diagnosticBlindingReported) "NO" else "NO_INFORMATION", "Independent blinded outcome assessor check.")
+        SignalingQuestionResponse("4.1", "Was the method of measuring the outcome inappropriate?", if (hasIncompletePsych) "PROBABLE_YES" else if (psychiatry.psychometricInstruments.isEmpty()) "NO_INFORMATION" else "NO", "COSMIN psychometric validity audit."),
+        SignalingQuestionResponse("4.3", "Were outcome assessors aware of the intervention received by study participants?", if (blindNegated) "YES" else if (psychiatry.diagnosticAudit.diagnosticBlindingReported) "NO" else "NO_INFORMATION", "Independent blinded outcome assessor check.")
       ),
-      rationale = if (psychiatry.diagnosticAudit.diagnosticBlindingReported) "Blinded independent raters reported." else "Outcome assessor blinding or scale validity reporting incomplete."
+      rationale = if (d4Judgment == RiskOfBiasJudgment.LOW_RISK) "Blinded independent raters and adequate psychometric instruments reported." else "Outcome assessor blinding or scale validity reporting incomplete."
     )
+
+    val d5Judgment = when {
+      stats.missingDataAndMultiplicity.unadjustedPValueOverclaimRisk -> RiskOfBiasJudgment.SOME_CONCERNS
+      prereg -> RiskOfBiasJudgment.LOW_RISK
+      else -> RiskOfBiasJudgment.INSUFFICIENT_INFORMATION
+    }
     val d5 = FrameworkDomainResult(
       domainCode = "RoB2_D5",
       domainTitle = "Domain 5: Risk of bias in selection of the reported result",
-      judgment = if (prereg && !stats.missingDataAndMultiplicity.unadjustedPValueOverclaimRisk) RiskOfBiasJudgment.LOW_RISK else RiskOfBiasJudgment.SOME_CONCERNS,
+      judgment = d5Judgment,
       signalingQuestions = listOf(
         SignalingQuestionResponse("5.1", "Were the data that produced this result analyzed in accordance with a pre-specified analysis plan?", if (prereg) "YES" else "NO_INFORMATION", "Trial registry check."),
-        SignalingQuestionResponse("5.2", "Is the numerical result likely to have been selected from multiple eligible outcome measurements or analyses?", if (stats.missingDataAndMultiplicity.unadjustedPValueOverclaimRisk) "PROBABLE_YES" else "NO", "Multiplicity method: ${stats.missingDataAndMultiplicity.multiplicityMethod}")
+        SignalingQuestionResponse("5.2", "Is the numerical result likely to have been selected from multiple eligible outcome measurements or analyses?", if (stats.missingDataAndMultiplicity.unadjustedPValueOverclaimRisk) "PROBABLE_YES" else if (prereg) "NO" else "NO_INFORMATION", "Multiplicity method: ${stats.missingDataAndMultiplicity.multiplicityMethod}")
       ),
-      rationale = if (prereg) "Trial registration located." else "Pre-specified statistical analysis plan not verified."
+      rationale = if (prereg) "Trial registration located." else "Pre-specified statistical analysis plan not verified in supplied text."
     )
 
     val domains = listOf(d1, d2, d3, d4, d5)
-    val overall = when {
-      domains.any { it.judgment == RiskOfBiasJudgment.HIGH_RISK } -> RiskOfBiasJudgment.HIGH_RISK
-      domains.any { it.judgment == RiskOfBiasJudgment.SOME_CONCERNS } -> RiskOfBiasJudgment.SOME_CONCERNS
-      else -> RiskOfBiasJudgment.LOW_RISK
-    }
     return FrameworkRiskOfBiasAdapterResult(
       frameworkId = "RoB_2",
       frameworkTitle = "Cochrane Risk of Bias 2 (RoB 2) for Randomized Trials",
       officialDomains = domains,
-      overallJudgment = overall
+      overallJudgment = aggregateFrameworkRoBJudgment(domains)
     )
   }
 }
@@ -211,8 +297,11 @@ object RobinsIFrameworkAdapter {
     psychiatry: PsychiatrySpecialtyAuditResult,
     stats: MultiPassStatisticalAuditReport
   ): FrameworkRiskOfBiasAdapterResult {
-    val hasDagOrPropensity = Regex("\\b(?:directed\\s+acyclic\\s+graph|dag|propensity\\s+score|inverse\\s+probability\\s+weight|ipTW|target\\s+trial)\\b", RegexOption.IGNORE_CASE).containsMatchIn(manuscriptText)
-    val immortalTime = Regex("\\bimmortal\\s+time\\b", RegexOption.IGNORE_CASE).containsMatchIn(manuscriptText)
+    val execText = PsychiatrySpecialtyAuditEngine.splitManuscriptSections(manuscriptText)
+      .executionSegments.joinToString("\n") { it.body }
+    val hasDagOrPropensity = Regex("\\b(?:directed\\s+acyclic\\s+graph|dag|propensity\\s+score|inverse\\s+probability\\s+weight|ipTW|target\\s+trial)\\b", RegexOption.IGNORE_CASE).containsMatchIn(execText)
+    val immortalTime = Regex("\\bimmortal\\s+time\\b", RegexOption.IGNORE_CASE).containsMatchIn(execText)
+    val prereg = Regex("\\b(?:nct\\d{6,10}|prospero|isrctn|preregister\\w*)\\b", RegexOption.IGNORE_CASE).containsMatchIn(execText)
     val domains = listOf(
       FrameworkDomainResult(
         domainCode = "ROBINS_I_D1",
@@ -227,43 +316,47 @@ object RobinsIFrameworkAdapter {
       FrameworkDomainResult(
         domainCode = "ROBINS_I_D2",
         domainTitle = "Domain 2: Bias in selection of participants into the study",
-        judgment = if (immortalTime) RiskOfBiasJudgment.HIGH_RISK else RiskOfBiasJudgment.SOME_CONCERNS,
+        judgment = if (immortalTime) RiskOfBiasJudgment.HIGH_RISK else RiskOfBiasJudgment.INSUFFICIENT_INFORMATION,
         signalingQuestions = listOf(
-          SignalingQuestionResponse("2.1", "Was selection of participants into the study based on participant characteristics observed after the start of intervention?", if (immortalTime) "YES" else "NO", "Immortal time / time-zero alignment check.")
+          SignalingQuestionResponse("2.1", "Was selection of participants into the study based on participant characteristics observed after the start of intervention?", if (immortalTime) "YES" else "NO_INFORMATION", "Immortal time / time-zero alignment check.")
         ),
-        rationale = if (immortalTime) "Immortal-time or post-exposure selection window detected." else "Evaluated alignment of eligibility, exposure start, and follow-up time zero."
+        rationale = if (immortalTime) "Immortal-time or post-exposure selection window detected." else "Time-zero alignment requires explicit protocol/index date review."
       ),
       FrameworkDomainResult(
         domainCode = "ROBINS_I_D3",
         domainTitle = "Domain 3: Bias in classification of interventions/exposures",
-        judgment = if (psychiatry.diagnosticAudit.structuredInterviewUsed) RiskOfBiasJudgment.LOW_RISK else RiskOfBiasJudgment.SOME_CONCERNS,
+        judgment = if (psychiatry.diagnosticAudit.structuredInterviewUsed) RiskOfBiasJudgment.LOW_RISK else RiskOfBiasJudgment.INSUFFICIENT_INFORMATION,
         signalingQuestions = listOf(
-          SignalingQuestionResponse("3.1", "Were intervention/exposure groups clearly defined?", if (psychiatry.diagnosticAudit.structuredInterviewUsed) "YES" else "PROBABLE_NO", "Exposure/diagnostic ascertainment check.")
+          SignalingQuestionResponse("3.1", "Were intervention/exposure groups clearly defined?", if (psychiatry.diagnosticAudit.structuredInterviewUsed) "YES" else "NO_INFORMATION", "Exposure/diagnostic ascertainment check.")
         ),
         rationale = "Evaluated exposure and diagnostic classification precision."
       ),
       FrameworkDomainResult(
         domainCode = "ROBINS_I_D4",
         domainTitle = "Domain 4: Bias due to deviations from intended interventions",
-        judgment = if (psychiatry.treatmentTrialAudit.concomitantAndRescueMedicationControlled) RiskOfBiasJudgment.LOW_RISK else RiskOfBiasJudgment.SOME_CONCERNS,
+        judgment = if (psychiatry.treatmentTrialAudit.concomitantAndRescueMedicationControlled) RiskOfBiasJudgment.LOW_RISK else RiskOfBiasJudgment.INSUFFICIENT_INFORMATION,
         signalingQuestions = listOf(
-          SignalingQuestionResponse("4.1", "Were there deviations from the intended intervention beyond what would be expected in usual practice?", "NO_INFORMATION", "Co-intervention & treatment switching check.")
+          SignalingQuestionResponse("4.1", "Were there deviations from the intended intervention beyond what would be expected in usual practice?", if (psychiatry.treatmentTrialAudit.concomitantAndRescueMedicationControlled) "NO" else "NO_INFORMATION", "Co-intervention & treatment switching check.")
         ),
         rationale = "Evaluated concomitant medications, psychotherapy co-interventions, and switching."
       ),
       FrameworkDomainResult(
         domainCode = "ROBINS_I_D5",
         domainTitle = "Domain 5: Bias due to missing data",
-        judgment = if (stats.missingDataAndMultiplicity.locfOrCompleteCaseBiasRisk) RiskOfBiasJudgment.SOME_CONCERNS else RiskOfBiasJudgment.LOW_RISK,
+        judgment = when {
+          stats.missingDataAndMultiplicity.locfOrCompleteCaseBiasRisk -> RiskOfBiasJudgment.SOME_CONCERNS
+          stats.missingDataAndMultiplicity.primaryMissingDataMethod == "UNSPECIFIED" -> RiskOfBiasJudgment.INSUFFICIENT_INFORMATION
+          else -> RiskOfBiasJudgment.LOW_RISK
+        },
         signalingQuestions = listOf(
-          SignalingQuestionResponse("5.1", "Were outcome data available for all, or nearly all, participants?", if (stats.missingDataAndMultiplicity.locfOrCompleteCaseBiasRisk) "NO" else "YES", "Missing data method: ${stats.missingDataAndMultiplicity.primaryMissingDataMethod}")
+          SignalingQuestionResponse("5.1", "Were outcome data available for all, or nearly all, participants?", if (stats.missingDataAndMultiplicity.locfOrCompleteCaseBiasRisk) "NO" else if (stats.missingDataAndMultiplicity.primaryMissingDataMethod == "UNSPECIFIED") "NO_INFORMATION" else "YES", "Missing data method: ${stats.missingDataAndMultiplicity.primaryMissingDataMethod}")
         ),
         rationale = "Evaluated cohort attrition and missing covariate/outcome handling."
       ),
       FrameworkDomainResult(
         domainCode = "ROBINS_I_D6",
         domainTitle = "Domain 6: Bias in measurement of outcomes",
-        judgment = if (psychiatry.diagnosticAudit.diagnosticBlindingReported) RiskOfBiasJudgment.LOW_RISK else RiskOfBiasJudgment.SOME_CONCERNS,
+        judgment = if (psychiatry.diagnosticAudit.diagnosticBlindingReported) RiskOfBiasJudgment.LOW_RISK else RiskOfBiasJudgment.INSUFFICIENT_INFORMATION,
         signalingQuestions = listOf(
           SignalingQuestionResponse("6.2", "Were outcome assessors aware of the intervention/exposure received by study participants?", if (psychiatry.diagnosticAudit.diagnosticBlindingReported) "NO" else "NO_INFORMATION", "Blinded outcome assessment check.")
         ),
@@ -272,23 +365,22 @@ object RobinsIFrameworkAdapter {
       FrameworkDomainResult(
         domainCode = "ROBINS_I_D7",
         domainTitle = "Domain 7: Bias in selection of the reported result",
-        judgment = if (stats.missingDataAndMultiplicity.unadjustedPValueOverclaimRisk) RiskOfBiasJudgment.SOME_CONCERNS else RiskOfBiasJudgment.LOW_RISK,
+        judgment = when {
+          stats.missingDataAndMultiplicity.unadjustedPValueOverclaimRisk -> RiskOfBiasJudgment.SOME_CONCERNS
+          prereg -> RiskOfBiasJudgment.LOW_RISK
+          else -> RiskOfBiasJudgment.INSUFFICIENT_INFORMATION
+        },
         signalingQuestions = listOf(
-          SignalingQuestionResponse("7.1", "Is the reported effect estimate likely to be selected from multiple outcome measurements or multiple analyses?", if (stats.missingDataAndMultiplicity.unadjustedPValueOverclaimRisk) "PROBABLE_YES" else "NO", "Multiplicity and pre-registration check.")
+          SignalingQuestionResponse("7.1", "Is the reported effect estimate likely to be selected from multiple outcome measurements or multiple analyses?", if (stats.missingDataAndMultiplicity.unadjustedPValueOverclaimRisk) "PROBABLE_YES" else if (prereg) "NO" else "NO_INFORMATION", "Multiplicity and pre-registration check.")
         ),
         rationale = "Evaluated selective outcome and model specification reporting."
       )
     )
-    val overall = when {
-      domains.any { it.judgment == RiskOfBiasJudgment.HIGH_RISK } -> RiskOfBiasJudgment.HIGH_RISK
-      domains.any { it.judgment == RiskOfBiasJudgment.SOME_CONCERNS } -> RiskOfBiasJudgment.SOME_CONCERNS
-      else -> RiskOfBiasJudgment.LOW_RISK
-    }
     return FrameworkRiskOfBiasAdapterResult(
       frameworkId = "ROBINS_I",
       frameworkTitle = "Cochrane ROBINS-I for Non-Randomized Studies of Interventions/Exposures",
       officialDomains = domains,
-      overallJudgment = overall
+      overallJudgment = aggregateFrameworkRoBJudgment(domains)
     )
   }
 }
@@ -301,15 +393,22 @@ object Quadas2FrameworkAdapter {
     manuscriptText: String,
     psychiatry: PsychiatrySpecialtyAuditResult
   ): FrameworkRiskOfBiasAdapterResult {
-    val caseControlSpectrum = Regex("\\bcase[\\s-]?control\\b", RegexOption.IGNORE_CASE).containsMatchIn(manuscriptText)
-    val prespecifiedCutoff = Regex("\\b(?:pre[\\s-]?specified\\s+threshold|pre[\\s-]?defined\\s+cut[\\s-]?off)\\b", RegexOption.IGNORE_CASE).containsMatchIn(manuscriptText)
+    val execText = PsychiatrySpecialtyAuditEngine.splitManuscriptSections(manuscriptText)
+      .executionSegments.joinToString("\n") { it.body }
+    val caseControlSpectrum = Regex("\\bcase[\\s-]?control\\b", RegexOption.IGNORE_CASE).containsMatchIn(execText)
+    val consecutiveSample = Regex("\\bconsecutive(?:ly)?\\s+(?:enrolled|sampled|patients)\\b", RegexOption.IGNORE_CASE).containsMatchIn(execText)
+    val prespecifiedCutoff = Regex("\\b(?:pre[\\s-]?specified\\s+threshold|pre[\\s-]?defined\\s+cut[\\s-]?off)\\b", RegexOption.IGNORE_CASE).containsMatchIn(execText)
     val domains = listOf(
       FrameworkDomainResult(
         domainCode = "QUADAS2_D1",
         domainTitle = "Domain 1: Patient Selection",
-        judgment = if (caseControlSpectrum) RiskOfBiasJudgment.HIGH_RISK else RiskOfBiasJudgment.SOME_CONCERNS,
+        judgment = when {
+          caseControlSpectrum -> RiskOfBiasJudgment.HIGH_RISK
+          consecutiveSample -> RiskOfBiasJudgment.LOW_RISK
+          else -> RiskOfBiasJudgment.INSUFFICIENT_INFORMATION
+        },
         signalingQuestions = listOf(
-          SignalingQuestionResponse("1.1", "Was a consecutive or random sample of patients enrolled?", if (caseControlSpectrum) "NO" else "NO_INFORMATION", "Evaluated sampling frame."),
+          SignalingQuestionResponse("1.1", "Was a consecutive or random sample of patients enrolled?", if (caseControlSpectrum) "NO" else if (consecutiveSample) "YES" else "NO_INFORMATION", "Evaluated sampling frame."),
           SignalingQuestionResponse("1.2", "Was a case-control design avoided?", if (caseControlSpectrum) "NO" else "YES", "Evaluated spectrum bias risk.")
         ),
         rationale = if (caseControlSpectrum) "Case-control diagnostic spectrum inflates sensitivity and specificity." else "Verify consecutive clinical spectrum."
@@ -317,7 +416,7 @@ object Quadas2FrameworkAdapter {
       FrameworkDomainResult(
         domainCode = "QUADAS2_D2",
         domainTitle = "Domain 2: Index Test",
-        judgment = if (prespecifiedCutoff && psychiatry.diagnosticAudit.diagnosticBlindingReported) RiskOfBiasJudgment.LOW_RISK else RiskOfBiasJudgment.SOME_CONCERNS,
+        judgment = if (prespecifiedCutoff && psychiatry.diagnosticAudit.diagnosticBlindingReported) RiskOfBiasJudgment.LOW_RISK else RiskOfBiasJudgment.INSUFFICIENT_INFORMATION,
         signalingQuestions = listOf(
           SignalingQuestionResponse("2.1", "Were the index test results interpreted without knowledge of the results of the reference standard?", if (psychiatry.diagnosticAudit.diagnosticBlindingReported) "YES" else "NO_INFORMATION", "Blinding check."),
           SignalingQuestionResponse("2.2", "If a threshold was used, was it pre-specified?", if (prespecifiedCutoff) "YES" else "NO_INFORMATION", "Threshold prespecification check.")
@@ -327,32 +426,27 @@ object Quadas2FrameworkAdapter {
       FrameworkDomainResult(
         domainCode = "QUADAS2_D3",
         domainTitle = "Domain 3: Reference Standard",
-        judgment = if (psychiatry.diagnosticAudit.structuredInterviewUsed) RiskOfBiasJudgment.LOW_RISK else RiskOfBiasJudgment.SOME_CONCERNS,
+        judgment = if (psychiatry.diagnosticAudit.structuredInterviewUsed) RiskOfBiasJudgment.LOW_RISK else RiskOfBiasJudgment.INSUFFICIENT_INFORMATION,
         signalingQuestions = listOf(
-          SignalingQuestionResponse("3.1", "Is the reference standard likely to correctly classify the target condition (independent of index test)?", if (psychiatry.diagnosticAudit.structuredInterviewUsed) "YES" else "PROBABLE_NO", "Reference standard SCID/MINI check.")
+          SignalingQuestionResponse("3.1", "Is the reference standard likely to correctly classify the target condition (independent of index test)?", if (psychiatry.diagnosticAudit.structuredInterviewUsed) "YES" else "NO_INFORMATION", "Reference standard SCID/MINI check.")
         ),
         rationale = "Evaluated reference standard diagnostic validity and incorporation bias."
       ),
       FrameworkDomainResult(
         domainCode = "QUADAS2_D4",
         domainTitle = "Domain 4: Flow and Timing",
-        judgment = RiskOfBiasJudgment.SOME_CONCERNS,
+        judgment = RiskOfBiasJudgment.INSUFFICIENT_INFORMATION,
         signalingQuestions = listOf(
           SignalingQuestionResponse("4.2", "Did all patients receive the same reference standard?", "NO_INFORMATION", "Partial/differential verification check.")
         ),
         rationale = "Verify that all index-test participants received the reference standard without differential verification."
       )
     )
-    val overall = when {
-      domains.any { it.judgment == RiskOfBiasJudgment.HIGH_RISK } -> RiskOfBiasJudgment.HIGH_RISK
-      domains.any { it.judgment == RiskOfBiasJudgment.SOME_CONCERNS } -> RiskOfBiasJudgment.SOME_CONCERNS
-      else -> RiskOfBiasJudgment.LOW_RISK
-    }
     return FrameworkRiskOfBiasAdapterResult(
       frameworkId = "QUADAS_2",
       frameworkTitle = "QUADAS-2 for Diagnostic Accuracy Studies",
       officialDomains = domains,
-      overallJudgment = overall
+      overallJudgment = aggregateFrameworkRoBJudgment(domains)
     )
   }
 }
@@ -362,16 +456,18 @@ object Quadas2FrameworkAdapter {
  */
 object Amstar2GradeFrameworkAdapter {
   fun evaluate(manuscriptText: String): FrameworkRiskOfBiasAdapterResult {
-    val prospero = Regex("\\b(?:prospero|crd\\d+)\\b", RegexOption.IGNORE_CASE).containsMatchIn(manuscriptText)
-    val robExtracted = Regex("\\b(?:rob\\s*2|robins[\\s-]?i|newcastle[\\s-]?ottawa|quadas)\\b", RegexOption.IGNORE_CASE).containsMatchIn(manuscriptText)
-    val hetAssessed = Regex("\\b(?:i2\\s*=|i\\^2|tau2|tau\\^2|prediction\\s+interval)\\b", RegexOption.IGNORE_CASE).containsMatchIn(manuscriptText)
-    val pubBias = Regex("\\b(?:funnel\\s+plot|egger'?s\\s+test|trim[\\s-]?and[\\s-]?fill)\\b", RegexOption.IGNORE_CASE).containsMatchIn(manuscriptText)
+    val execText = PsychiatrySpecialtyAuditEngine.splitManuscriptSections(manuscriptText)
+      .executionSegments.joinToString("\n") { it.body }
+    val prospero = Regex("\\b(?:prospero|crd\\d+)\\b", RegexOption.IGNORE_CASE).containsMatchIn(execText)
+    val robExtracted = Regex("\\b(?:rob\\s*2|robins[\\s-]?i|newcastle[\\s-]?ottawa|quadas)\\b", RegexOption.IGNORE_CASE).containsMatchIn(execText)
+    val hetAssessed = Regex("\\b(?:i2\\s*=|i\\^2|tau2|tau\\^2|prediction\\s+interval)\\b", RegexOption.IGNORE_CASE).containsMatchIn(execText)
+    val pubBias = Regex("\\b(?:funnel\\s+plot|egger'?s\\s+test|trim[\\s-]?and[\\s-]?fill)\\b", RegexOption.IGNORE_CASE).containsMatchIn(execText)
 
     val domains = listOf(
       FrameworkDomainResult(
         domainCode = "AMSTAR2_ITEM2",
         domainTitle = "AMSTAR-2 Item 2: Protocol registered before commencement (PROSPERO)",
-        judgment = if (prospero) RiskOfBiasJudgment.LOW_RISK else RiskOfBiasJudgment.SOME_CONCERNS,
+        judgment = if (prospero) RiskOfBiasJudgment.LOW_RISK else RiskOfBiasJudgment.INSUFFICIENT_INFORMATION,
         signalingQuestions = listOf(SignalingQuestionResponse("A2.2", "Did the report contain an explicit statement that the review methods were established prior to conduct?", if (prospero) "YES" else "NO_INFORMATION", "PROSPERO registration check.")),
         rationale = if (prospero) "PROSPERO/protocol registration detected." else "Protocol registration not located."
       ),
@@ -385,28 +481,23 @@ object Amstar2GradeFrameworkAdapter {
       FrameworkDomainResult(
         domainCode = "AMSTAR2_ITEM11_14",
         domainTitle = "AMSTAR-2 Items 11 & 14: Appropriate statistical combination and heterogeneity investigation",
-        judgment = if (hetAssessed) RiskOfBiasJudgment.LOW_RISK else RiskOfBiasJudgment.SOME_CONCERNS,
-        signalingQuestions = listOf(SignalingQuestionResponse("A2.14", "Were I², τ², and heterogeneity sources investigated?", if (hetAssessed) "YES" else "NO", "Heterogeneity metrics check.")),
+        judgment = if (hetAssessed) RiskOfBiasJudgment.LOW_RISK else RiskOfBiasJudgment.INSUFFICIENT_INFORMATION,
+        signalingQuestions = listOf(SignalingQuestionResponse("A2.14", "Were I², τ², and heterogeneity sources investigated?", if (hetAssessed) "YES" else "NO_INFORMATION", "Heterogeneity metrics check.")),
         rationale = if (hetAssessed) "Heterogeneity statistics reported." else "Heterogeneity variance (I²/τ²) not fully reported."
       ),
       FrameworkDomainResult(
         domainCode = "AMSTAR2_ITEM15",
         domainTitle = "AMSTAR-2 Item 15: Small-study effects and publication bias assessment",
-        judgment = if (pubBias) RiskOfBiasJudgment.LOW_RISK else RiskOfBiasJudgment.SOME_CONCERNS,
+        judgment = if (pubBias) RiskOfBiasJudgment.LOW_RISK else RiskOfBiasJudgment.INSUFFICIENT_INFORMATION,
         signalingQuestions = listOf(SignalingQuestionResponse("A2.15", "Did the authors carry out an adequate investigation of publication bias?", if (pubBias) "YES" else "NO_INFORMATION", "Funnel/Egger check.")),
         rationale = if (pubBias) "Publication bias assessment reported." else "Small-study/publication bias test not located."
       )
     )
-    val overall = when {
-      domains.any { it.judgment == RiskOfBiasJudgment.HIGH_RISK } -> RiskOfBiasJudgment.HIGH_RISK
-      domains.any { it.judgment == RiskOfBiasJudgment.SOME_CONCERNS } -> RiskOfBiasJudgment.SOME_CONCERNS
-      else -> RiskOfBiasJudgment.LOW_RISK
-    }
     return FrameworkRiskOfBiasAdapterResult(
       frameworkId = "AMSTAR_2_GRADE",
       frameworkTitle = "AMSTAR-2 & GRADE Evidence Synthesis Appraisal",
       officialDomains = domains,
-      overallJudgment = overall
+      overallJudgment = aggregateFrameworkRoBJudgment(domains)
     )
   }
 }
@@ -415,13 +506,15 @@ data class DomainRiskOfBiasAssessment(
   val domain: RiskOfBiasDomain,
   val judgment: RiskOfBiasJudgment,
   val rationale: String,
-  val supportingAnchors: List<EvidenceAnchor> = emptyList()
+  val supportingAnchors: List<EvidenceAnchor> = emptyList(),
+  val humanConfirmationRequired: Boolean = true
 ) {
   fun toJson(): JSONObject = JSONObject().apply {
     put("domain", domain.name)
     put("displayLabel", domain.displayLabel)
     put("frameworkOrigin", domain.frameworkOrigin)
     put("judgment", judgment.name)
+    put("humanConfirmationRequired", humanConfirmationRequired)
     put("rationale", rationale)
   }
 }
@@ -431,12 +524,14 @@ data class RiskOfBiasProfile(
   val domainAssessments: List<DomainRiskOfBiasAssessment>,
   val overallQualitativeJudgment: RiskOfBiasJudgment,
   val frameworkAdapterResult: FrameworkRiskOfBiasAdapterResult? = null,
+  val humanConfirmationRequired: Boolean = true,
   val singleNumberScoreProhibitedDisclosure: String =
-    "Per Cochrane RoB 2, ROBINS-I, QUADAS-2, and GRADE methodology, risk of bias is reported as a domain-specific profile and never collapsed into an opaque composite number."
+    "Per Cochrane RoB 2, ROBINS-I, QUADAS-2, and GRADE methodology, risk of bias is reported as a domain-specific profile (preserving INSUFFICIENT_INFORMATION uncertainty) and requires human confirmation."
 ) {
   fun toJson(): JSONObject = JSONObject().apply {
     put("primaryFramework", primaryFramework)
     put("overallQualitativeJudgment", overallQualitativeJudgment.name)
+    put("humanConfirmationRequired", humanConfirmationRequired)
     put("singleNumberScoreProhibitedDisclosure", singleNumberScoreProhibitedDisclosure)
     if (frameworkAdapterResult != null) {
       put("frameworkAdapterResult", frameworkAdapterResult.toJson())
@@ -453,6 +548,7 @@ enum class ClinicalApplicabilityCategory(val displayBadge: String) {
   PARTIALLY_APPLICABLE("PARTIALLY APPLICABLE"),
   INDIRECT_EVIDENCE("INDIRECT EVIDENCE"),
   NOT_APPLICABLE("NOT APPLICABLE"),
+  APPLICABILITY_UNDETERMINED("APPLICABILITY UNDETERMINED"),
   APPLICABILITY_UNCERTAIN("APPLICABILITY UNCERTAIN")
 }
 
@@ -470,7 +566,9 @@ data class ClinicalApplicabilityAssessment(
   val resourceRequirementsFeasible: Boolean,
   val culturalAndHealthSystemTransferable: Boolean,
   val applicabilityToPsychiatricPractice: String,
-  val limitingFactors: List<String>
+  val limitingFactors: List<String>,
+  val humanTransportabilityApproved: Boolean = false,
+  val missingDimensions: List<String> = emptyList()
 ) {
   fun toJson(): JSONObject = JSONObject().apply {
     put("category", category.name)
@@ -485,6 +583,8 @@ data class ClinicalApplicabilityAssessment(
     put("harmsAcceptableForSetting", harmsAcceptableForSetting)
     put("resourceRequirementsFeasible", resourceRequirementsFeasible)
     put("culturalAndHealthSystemTransferable", culturalAndHealthSystemTransferable)
+    put("humanTransportabilityApproved", humanTransportabilityApproved)
+    put("missingDimensions", JSONArray(missingDimensions))
     put("applicabilityToPsychiatricPractice", applicabilityToPsychiatricPractice)
     put("limitingFactors", JSONArray(limitingFactors))
   }
@@ -600,7 +700,7 @@ data class HumanAdjudicationAppealRecord(
 
 object HumanAdjudicationWorkflowEngine {
 
-  const val HUMAN_GATE_VERSION = "ServerEnforcedHumanAdjudicationGate-v2.0"
+  const val HUMAN_GATE_VERSION = "ServerEnforcedHumanAdjudicationGate-v3.0"
 
   /**
    * Enforces Section 12: Automated output may identify and explain a possible flaw,
@@ -751,7 +851,7 @@ data class EngineManifest(
   val equatorRegistryVersion: String = "EQUATOR-Registry-2026.2",
   val psychiatryEngineVersion: String = PsychiatrySpecialtyAuditEngine.PSYCHIATRY_ENGINE_VERSION,
   val dsmIcdPolicyId: String = DsmIcdLicensingComplianceGuard.COMPLIANCE_POLICY_ID,
-  val statisticalEngineVersion: String = "TypedStatisticalEngine-v2.1-MultiPass",
+  val statisticalEngineVersion: String = TypedStatisticalExtractionAndReconstructionEngine.STATISTICAL_ENGINE_VERSION,
   val statisticalEngineClassification: String = TypedStatisticalExtractionAndReconstructionEngine.ENGINE_CLASSIFICATION,
   val riskOfBiasEngineVersion: String = BoundedMedicalAuditorOrchestrator.ROB_ENGINE_VERSION,
   val benchmarkVersion: String = BoundedMedicalAuditorOrchestrator.BENCHMARK_VERSION,
@@ -870,8 +970,8 @@ data class BoundedMedicalAuditDossier(
  */
 object BoundedMedicalAuditorOrchestrator {
 
-  const val ENGINE_VERSION = "PaperCritic-BoundedMedicalAuditor-v1.1"
-  const val ROB_ENGINE_VERSION = "FrameworkSpecificRoBAdapters-v2.0"
+  const val ENGINE_VERSION = "PaperCritic-BoundedMedicalAuditor-v1.2"
+  const val ROB_ENGINE_VERSION = "FrameworkSpecificRoBAdapters-v2.1"
   const val RULE_VERSION = "EQUATOR-COSMIN-RoB2-ROBINSI-QUADAS2-AMSTAR2-FDA-Suicidality-2026.2"
   const val BENCHMARK_VERSION = "Phase1-EngineeringFixtures-v1 (Phase2-BlindedExpertCorpus-Pending)"
 
@@ -1052,13 +1152,16 @@ object BoundedMedicalAuditorOrchestrator {
         assessments.any { it.judgment == RiskOfBiasJudgment.HIGH_RISK } -> RiskOfBiasJudgment.HIGH_RISK
       frameworkAdapterResult.overallJudgment == RiskOfBiasJudgment.SOME_CONCERNS ||
         assessments.any { it.judgment == RiskOfBiasJudgment.SOME_CONCERNS } -> RiskOfBiasJudgment.SOME_CONCERNS
+      frameworkAdapterResult.overallJudgment == RiskOfBiasJudgment.INSUFFICIENT_INFORMATION ||
+        assessments.any { it.judgment == RiskOfBiasJudgment.INSUFFICIENT_INFORMATION } -> RiskOfBiasJudgment.INSUFFICIENT_INFORMATION
       else -> RiskOfBiasJudgment.LOW_RISK
     }
     return RiskOfBiasProfile(
       primaryFramework = frameworkAdapterResult.frameworkId,
       domainAssessments = assessments,
       overallQualitativeJudgment = overall,
-      frameworkAdapterResult = frameworkAdapterResult
+      frameworkAdapterResult = frameworkAdapterResult,
+      humanConfirmationRequired = true
     )
   }
 
@@ -1066,43 +1169,82 @@ object BoundedMedicalAuditorOrchestrator {
     manuscriptText: String,
     routing: StudyDesignRoutingResult,
     psychiatry: PsychiatrySpecialtyAuditResult,
-    stats: MultiPassStatisticalAuditReport
+    stats: MultiPassStatisticalAuditReport,
+    humanTransportabilityApproved: Boolean = false
   ): ClinicalApplicabilityAssessment {
-    val body = manuscriptText
+    val execText = PsychiatrySpecialtyAuditEngine.splitManuscriptSections(manuscriptText)
+      .executionSegments.joinToString("\n") { it.body }
     val elderlyOrComorbidExcluded = psychiatry.diagnosticAudit.complexOrHighRiskPatientsExcluded ||
-      Regex("\\b(?:excluded.*?(?:older\\s+adults|elderly|age\\s*>\\s*65|comorbid|suicid\\w*|substance\\s+use)|(?:older\\s+adults|elderly|comorbid|substance\\s+use)[^.\\n]*?\\bwere\\s+excluded|exclusion\\s+criteria\\s+included\\s+.*?(?:comorbid|older|suicid))\\b", RegexOption.IGNORE_CASE).containsMatchIn(body)
+      Regex("\\b(?:excluded.*?(?:older\\s+adults|elderly|age\\s*>\\s*65|comorbid|suicid\\w*|substance\\s+use)|(?:older\\s+adults|elderly|comorbid|substance\\s+use)[^.\\n]*?\\bwere\\s+excluded|exclusion\\s+criteria\\s+included\\s+.*?(?:comorbid|older|suicid))\\b", RegexOption.IGNORE_CASE).containsMatchIn(execText)
     val complexExcluded = elderlyOrComorbidExcluded || psychiatry.suicideSafetyAudit.highRiskParticipantsExcludedAtBaseline
+
+    val populationReported = Regex("\\b(?:adult|adolescent|pediatric|outpatient|inpatient|aged\\s+\\d+|years\\s+old|n\\s*=\\s*\\d+)\\b", RegexOption.IGNORE_CASE).containsMatchIn(execText)
+    val settingReported = Regex("\\b(?:inpatient|outpatient|primary\\s+care|community\\s+clinic|multicenter|university\\s+hospital|registry)\\b", RegexOption.IGNORE_CASE).containsMatchIn(execText)
+    val interventionReported = Regex("\\b(?:mg/day|dose|weekly\\s+sessions|cognitive\\s+behavioral|escitalopram|sertraline|placebo|intervention|treatment)\\b", RegexOption.IGNORE_CASE).containsMatchIn(execText)
+    val comparatorReported = Regex("\\b(?:placebo|control\\s+group|treatment\\s+as\\s+usual|tau|active\\s+comparator|standard\\s+of\\s+care)\\b", RegexOption.IGNORE_CASE).containsMatchIn(execText)
+    val outcomesReported = Regex("\\b(?:primary\\s+outcome|endpoint|mortality|remission|response|score|odds\\s+ratio|hazard\\s+ratio)\\b", RegexOption.IGNORE_CASE).containsMatchIn(execText)
+    val followUpReported = Regex("\\b(?:week\\s+\\d+|weeks|months|years|follow[\\s-]?up)\\b", RegexOption.IGNORE_CASE).containsMatchIn(execText)
+    val exclusionsReported = Regex("\\b(?:exclu(?:ded|sion)|inclusion\\s+criteria)\\b", RegexOption.IGNORE_CASE).containsMatchIn(execText)
+
+    val missingDimensions = buildList {
+      if (!populationReported) add("populationReported")
+      if (!settingReported) add("settingReported")
+      if (!interventionReported) add("interventionReported")
+      if (!comparatorReported) add("comparatorReported")
+      if (!outcomesReported) add("outcomesReported")
+      if (!followUpReported) add("followUpReported")
+      if (!exclusionsReported) add("exclusionsReported")
+    }
+
     val limitingFactors = buildList {
       if (elderlyOrComorbidExcluded) add("Older adults and/or patients with significant psychiatric or medical comorbidity were excluded.")
       if (psychiatry.suicideSafetyAudit.highRiskParticipantsExcludedAtBaseline) add("Acutely suicidal or high-risk psychiatric patients were excluded at baseline.")
       if (stats.clinicalImportance.isSurrogateOutcome) add("Primary endpoint relies on a surrogate or biomarker rather than a patient-important clinical outcome.")
-      if (!stats.clinicalImportance.durabilityReported) add("Short-term follow-up limits durability assessment for chronic or relapsing psychiatric illness.")
+      if (!stats.clinicalImportance.durabilityReported) add("Long-term follow-up durability beyond acute trial window was not established.")
     }
-    val category = when {
-      stats.clinicalImportance.isSurrogateOutcome -> ClinicalApplicabilityCategory.INDIRECT_EVIDENCE
-      limitingFactors.isNotEmpty() -> ClinicalApplicabilityCategory.PARTIALLY_APPLICABLE
-      routing.confidence < 0.6 -> ClinicalApplicabilityCategory.APPLICABILITY_UNCERTAIN
-      else -> ClinicalApplicabilityCategory.DIRECTLY_APPLICABLE
+
+    val category: ClinicalApplicabilityCategory
+    val rationale: String
+    when {
+      stats.clinicalImportance.isSurrogateOutcome -> {
+        category = ClinicalApplicabilityCategory.INDIRECT_EVIDENCE
+        rationale = "Applicability is limited because ${limitingFactors.joinToString(" ")}"
+      }
+      complexExcluded -> {
+        category = ClinicalApplicabilityCategory.PARTIALLY_APPLICABLE
+        rationale = "Applicability is limited because ${limitingFactors.joinToString(" ")}"
+      }
+      missingDimensions.isNotEmpty() || routing.confidence < 0.6 || routing.designUncertaintyAbstention || !humanTransportabilityApproved -> {
+        category = ClinicalApplicabilityCategory.APPLICABILITY_UNDETERMINED
+        rationale = if (missingDimensions.isNotEmpty()) {
+          "Clinical applicability is UNDETERMINED because structured transportability evidence is incomplete (${missingDimensions.joinToString(", ")})."
+        } else {
+          "Clinical applicability remains APPLICABILITY_UNDETERMINED pending human transportability checklist sign-off (population, setting, intervention, comparator, outcomes, follow-up, exclusions)."
+        }
+      }
+      else -> {
+        category = ClinicalApplicabilityCategory.DIRECTLY_APPLICABLE
+        rationale = "All 7 structured transportability dimensions verified and human-confirmed."
+      }
     }
+
     return ClinicalApplicabilityAssessment(
       category = category,
-      representativenessAssessed = true,
+      representativenessAssessed = populationReported && exclusionsReported,
       complexPatientsExcluded = complexExcluded,
       elderlyOrComorbidExcluded = elderlyOrComorbidExcluded,
-      realWorldFeasibilityAdequate = true,
-      interventionAvailableInRoutinePractice = true,
-      comparatorRealistic = psychiatry.treatmentTrialAudit.tauControlExplicitlyDefined,
+      realWorldFeasibilityAdequate = settingReported && !elderlyOrComorbidExcluded,
+      interventionAvailableInRoutinePractice = interventionReported,
+      comparatorRealistic = psychiatry.treatmentTrialAudit.tauControlExplicitlyDefined || comparatorReported,
       outcomePatientImportant = stats.clinicalImportance.isPatientImportantOutcome,
       followUpDurationAdequate = stats.clinicalImportance.durabilityReported,
       harmsAcceptableForSetting = psychiatry.suicideSafetyAudit.safetyStatus == "PROSPECTIVELY_ASCERTAINED",
-      resourceRequirementsFeasible = true,
-      culturalAndHealthSystemTransferable = !Regex("\\bsingle[\\s-]?center\\b", RegexOption.IGNORE_CASE).containsMatchIn(body),
-      applicabilityToPsychiatricPractice = if (limitingFactors.isEmpty()) {
-        "Broadly applicable to outpatient/inpatient psychiatric practice subject to local formulary and supervision."
-      } else {
-        "Applicability is limited because ${limitingFactors.joinToString(" ")}"
-      },
-      limitingFactors = limitingFactors
+      resourceRequirementsFeasible = settingReported,
+      culturalAndHealthSystemTransferable = !Regex("\\bsingle[\\s-]?center\\b", RegexOption.IGNORE_CASE).containsMatchIn(execText),
+      applicabilityToPsychiatricPractice = rationale,
+      limitingFactors = limitingFactors,
+      humanTransportabilityApproved = humanTransportabilityApproved,
+      missingDimensions = missingDimensions
     )
   }
 
@@ -1246,7 +1388,8 @@ object BoundedMedicalAuditorOrchestrator {
     psychiatry: PsychiatrySpecialtyAuditResult,
     stats: MultiPassStatisticalAuditReport,
     rob: RiskOfBiasProfile,
-    applicability: ClinicalApplicabilityAssessment
+    applicability: ClinicalApplicabilityAssessment,
+    manuscriptText: String = ""
   ): String {
     val statsClause = when {
       stats.crossPassDisagreements.isNotEmpty() ->
@@ -1263,6 +1406,10 @@ object BoundedMedicalAuditorOrchestrator {
     }
 
     val psychometricClause = if (
+      psychiatry.conflictingPropositionsCount > 0
+    ) {
+      "Conflicting diagnostic or blinding statements were detected across manuscript sections (${psychiatry.conflictingPropositionsCount} contradiction(s))."
+    } else if (
       psychiatry.psychometricInstruments.any { it.cosminCompletenessStatus != "ADEQUATE" } ||
       !psychiatry.diagnosticAudit.structuredInterviewUsed ||
       !psychiatry.diagnosticAudit.interRaterReliabilityReported
@@ -1282,16 +1429,27 @@ object BoundedMedicalAuditorOrchestrator {
       "Risk-of-bias domains were profiled across selection, blinding, attrition, and measurement without collapsing into an opaque score."
     }
 
-    val mcidClause = if (stats.clinicalImportance.confidenceIntervalIncludesTrivialBenefit) {
-      "The clinical effect may exceed the reported minimal important difference, but confidence intervals include clinically trivial benefit."
+    val mcidMatch = Regex(
+      "\\b(?:mcid|minimal(?:ly)?\\s+(?:clinically\\s+)?important\\s+difference)\\s*(?:=|is|of|was|:)?\\s*(?:>=|≥|<=|≤|~|approximately)?\\s*(\\d+(?:\\.\\d+)?)\\s*(?:points?|units?|%)?",
+      RegexOption.IGNORE_CASE
+    ).find(manuscriptText)
+    val numericMcidVal = mcidMatch?.groupValues?.getOrNull(1)?.toDoubleOrNull()
+    val primaryContinuous = stats.extractedContinuousEffects.firstOrNull { !it.isRatioScale }
+    val mcidClause = if (numericMcidVal != null && primaryContinuous != null) {
+      val spansMcid = primaryContinuous.lowerCi < numericMcidVal && primaryContinuous.upperCi >= numericMcidVal
+      if (spansMcid) {
+        "Anchored MCID comparison: point estimate (${primaryContinuous.estimate}) vs. reported MCID ($numericMcidVal), with 95% CI [${primaryContinuous.lowerCi}, ${primaryContinuous.upperCi}] spanning below MCID."
+      } else {
+        "Anchored MCID comparison: 95% CI [${primaryContinuous.lowerCi}, ${primaryContinuous.upperCi}] evaluated against reported MCID ($numericMcidVal)."
+      }
     } else {
-      "The point estimate and confidence interval were evaluated against minimal clinically important difference thresholds."
+      "MCID_NOT_ASSESSABLE_FROM_SUPPLIED_MATERIAL: Both an anchored numeric MCID value and a scale-compatible effect/CI trace were not jointly extracted from the supplied material."
     }
 
     val applicabilityClause = if (applicability.elderlyOrComorbidExcluded || applicability.complexPatientsExcluded) {
       "Applicability is limited because older adults and patients with significant comorbidity were excluded."
     } else {
-      "Applicability to routine psychiatric practice requires consideration of real-world patient comorbidity and follow-up duration."
+      applicability.applicabilityToPsychiatricPractice
     }
 
     val provenanceAndGateClause =
@@ -1312,12 +1470,13 @@ object BoundedMedicalAuditorOrchestrator {
     documentSha256: String = "",
     replicationCodeText: String = "",
     featureFlags: MedicalAuditorFeatureFlags = MedicalAuditorFeatureFlags.DEFAULT,
-    userDesignOverride: StudyDesignCategory? = null
+    userDesignOverride: StudyDesignCategory? = null,
+    humanTransportabilityApproved: Boolean = false
   ): BoundedMedicalAuditDossier {
     val docSha = documentSha256.ifBlank { TamperEvidentAuditLog.sha256Hex(manuscriptText) }
     val codeReproState = CodeReproducibilityEvaluator.evaluate(
       replicationCodeText = replicationCodeText,
-      performStaticParse = replicationCodeText.isNotBlank()
+      performTokenScreen = replicationCodeText.isNotBlank()
     )
     val routing = StudyDesignRouter.route(
       manuscriptText = manuscriptText,
@@ -1335,9 +1494,15 @@ object BoundedMedicalAuditorOrchestrator {
       isRandomizedTrial = routing.effectiveClassification.isRandomizedTrial
     )
     val rob = evaluateRiskOfBias(manuscriptText, routing, psychiatry, stats)
-    val applicability = evaluateClinicalApplicability(manuscriptText, routing, psychiatry, stats)
+    val applicability = evaluateClinicalApplicability(
+      manuscriptText = manuscriptText,
+      routing = routing,
+      psychiatry = psychiatry,
+      stats = stats,
+      humanTransportabilityApproved = humanTransportabilityApproved
+    )
     val synthesis = evaluateEvidenceSynthesis(manuscriptText, routing, rob, stats, applicability)
-    val seniorSummary = synthesizeSeniorClinicianSummary(psychiatry, stats, rob, applicability)
+    val seniorSummary = synthesizeSeniorClinicianSummary(psychiatry, stats, rob, applicability, manuscriptText)
     val teaching = generateTeachingDossier(routing, psychiatry, stats, rob, applicability, seniorSummary)
 
     val manifest = EngineManifest()

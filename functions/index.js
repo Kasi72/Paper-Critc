@@ -18,6 +18,8 @@ const {
 } = require("./src/attestationSigner");
 const {
   submitServerHumanAdjudication,
+  issueReviewerSession,
+  recordAdjudicationAuditEvent,
 } = require("./src/humanAdjudicationService");
 
 if (!admin.apps.length) {
@@ -472,56 +474,199 @@ exports.getAttestationPublicKeys = onRequest(
   }
 );
 
+async function handleSubmitHumanAdjudicationHttp(req, res, deps = {}) {
+  if (req.method !== "POST") {
+    res.status(405).json({ error: "METHOD_NOT_ALLOWED", message: "Only POST is permitted" });
+    return;
+  }
+
+  const body = req.body && typeof req.body === "object" ? req.body : {};
+  const ownerUid = String(body.ownerUid || body.userId || "").trim();
+  const db = deps.db || getFirestore(admin.app(), DATABASE_ID);
+  const store = deps.store || createAdminStore(db);
+  const nowMs = typeof deps.nowMs === "number" ? deps.nowMs : Date.now();
+  const verifyIdTokenFn =
+    deps.verifyIdToken || ((token) => admin.auth().verifyIdToken(token, true));
+  const verifyAppCheckTokenFn =
+    deps.verifyAppCheckToken || ((token) => admin.appCheck().verifyToken(token));
+
+  // 1. Verify Firebase Auth ID token strictly from Authorization header (never trust body actor/userId)
+  const authHeader =
+    (typeof req.get === "function" ? req.get("Authorization") : null) ||
+    req.headers?.authorization ||
+    req.headers?.Authorization ||
+    "";
+  const bearerMatch = /^Bearer\s+(.+)$/i.exec(String(authHeader).trim());
+  if (!bearerMatch || !bearerMatch[1]) {
+    await recordAdjudicationAuditEvent({
+      store,
+      ownerUid,
+      actorUid: "",
+      reviewId: String(body.reviewId || ""),
+      findingId: String(body.findingId || ""),
+      eventType: "HTTP_AUTH_MISSING",
+      outcome: "REJECTED",
+      code: "UNAUTHENTICATED",
+      detail: "Missing Authorization Bearer ID token",
+      nowMs,
+    });
+    res.status(401).json({
+      error: "UNAUTHENTICATED",
+      message: "Authorization: Bearer <Firebase ID token> header is required",
+    });
+    return;
+  }
+
+  let verifiedAuth;
+  try {
+    verifiedAuth = await verifyIdTokenFn(bearerMatch[1].trim());
+  } catch {
+    await recordAdjudicationAuditEvent({
+      store,
+      ownerUid,
+      actorUid: "",
+      reviewId: String(body.reviewId || ""),
+      findingId: String(body.findingId || ""),
+      eventType: "HTTP_AUTH_INVALID",
+      outcome: "REJECTED",
+      code: "UNAUTHENTICATED",
+      detail: "Invalid or expired Firebase ID token",
+      nowMs,
+    });
+    res.status(401).json({
+      error: "UNAUTHENTICATED",
+      message: "Invalid or expired Firebase ID token",
+    });
+    return;
+  }
+
+  const authenticatedActorUid = String(verifiedAuth?.uid || "").trim();
+  if (!authenticatedActorUid) {
+    res.status(401).json({ error: "UNAUTHENTICATED", message: "Verified token lacks uid" });
+    return;
+  }
+
+  // 2. Verify Firebase App Check token
+  const appCheckHeader =
+    (typeof req.get === "function" ? req.get("X-Firebase-AppCheck") : null) ||
+    req.headers?.["x-firebase-appcheck"] ||
+    req.headers?.["X-Firebase-AppCheck"] ||
+    "";
+  if (!String(appCheckHeader).trim()) {
+    await recordAdjudicationAuditEvent({
+      store,
+      ownerUid,
+      actorUid: authenticatedActorUid,
+      reviewId: String(body.reviewId || ""),
+      findingId: String(body.findingId || ""),
+      eventType: "HTTP_APP_CHECK_MISSING",
+      outcome: "REJECTED",
+      code: "APP_CHECK_REQUIRED",
+      detail: "Missing X-Firebase-AppCheck token",
+      nowMs,
+    });
+    res.status(403).json({
+      error: "APP_CHECK_REQUIRED",
+      message: "X-Firebase-AppCheck header is required",
+    });
+    return;
+  }
+
+  try {
+    await verifyAppCheckTokenFn(String(appCheckHeader).trim());
+  } catch {
+    await recordAdjudicationAuditEvent({
+      store,
+      ownerUid,
+      actorUid: authenticatedActorUid,
+      reviewId: String(body.reviewId || ""),
+      findingId: String(body.findingId || ""),
+      eventType: "HTTP_APP_CHECK_INVALID",
+      outcome: "REJECTED",
+      code: "APP_CHECK_INVALID",
+      detail: "Invalid or expired App Check token",
+      nowMs,
+    });
+    res.status(403).json({
+      error: "APP_CHECK_INVALID",
+      message: "Invalid or expired Firebase App Check token",
+    });
+    return;
+  }
+
+  // 3. Reject explicit client-supplied policy/reviewer/benchmark spoofing fields
+  if (
+    Object.prototype.hasOwnProperty.call(body, "primaryReviewerUid") ||
+    Object.prototype.hasOwnProperty.call(body, "secondaryReviewerUid")
+  ) {
+    await recordAdjudicationAuditEvent({
+      store,
+      ownerUid,
+      actorUid: authenticatedActorUid,
+      reviewId: String(body.reviewId || ""),
+      findingId: String(body.findingId || ""),
+      eventType: "CLIENT_REVIEWER_SPOOF_REJECTED",
+      outcome: "REJECTED",
+      code: "CLIENT_POLICY_OVERRIDE_FORBIDDEN",
+      detail: "Caller attempted to specify reviewer UIDs in request body instead of using verified Auth + session",
+      nowMs,
+    });
+    res.status(400).json({
+      error: "CLIENT_POLICY_OVERRIDE_FORBIDDEN",
+      message: "Reviewer identity is bound strictly to verified Auth token and server-issued reviewer session",
+    });
+    return;
+  }
+
+  try {
+    const signerConfig = deps.signerConfig || {
+      privateKeyPem: process.env.ATTESTATION_PRIVATE_KEY_PEM || "",
+      keyId: process.env.ATTESTATION_KEY_ID || "pc-attest-2026-p256-v1",
+      issuer: process.env.ATTESTATION_ISSUER || "paper-critic-backend",
+      ttlMs: Number(process.env.ATTESTATION_TTL_MS || 30 * 24 * 60 * 60 * 1000),
+    };
+    const result = await submitServerHumanAdjudication({
+      store,
+      ownerUid,
+      authenticatedActorUid,
+      appCheckVerified: true,
+      sessionId: body.sessionId,
+      nonce: body.nonce,
+      idempotencyKey: body.idempotencyKey,
+      reviewId: body.reviewId,
+      adjudicationId: body.adjudicationId,
+      findingId: body.findingId,
+      approved: body.approved !== false && body.primaryApproved !== false,
+      disagreementResolved: body.disagreementResolved !== false,
+      humanRationale: body.humanRationale,
+      calibratedScores: body.calibratedScores || null,
+      benchmarkValidationId: body.benchmarkValidationId || "",
+      manuscriptText: body.manuscriptText || "",
+      signerConfig,
+      nowMs,
+      requireDoubleReviewOverride: body.requireDoubleReview,
+      externalBenchmarkValidatedOverride: body.externalBenchmarkValidated,
+    });
+    res.status(200).json(result);
+  } catch (err) {
+    const status = Number(err?.httpStatus || 400);
+    res.status(status).json({
+      error: err && err.code ? err.code : "HUMAN_ADJUDICATION_FAILED",
+      message: err && err.message ? err.message : "Human adjudication failed",
+    });
+  }
+}
+
 /**
- * Server-enforced human adjudication endpoint: verifies registered expert reviewer credentials,
- * COI declaration, reviewer independence, and double-review quorum before recording an immutable
- * `human_adjudications` record and minting a new attested review version.
+ * Server-enforced human adjudication endpoint: verifies Firebase Auth ID token, App Check token,
+ * server-issued single-use reviewer session, COI declaration, reviewer independence, and
+ * server-derived double-review quorum before minting a newly attested review version.
  */
 exports.submitHumanAdjudication = onRequest(
   {
     secrets: ["ATTESTATION_PRIVATE_KEY_PEM"],
   },
-  async (req, res) => {
-    if (req.method !== "POST") {
-      res.status(405).json({ error: "METHOD_NOT_ALLOWED" });
-      return;
-    }
-    try {
-      const db = getFirestore(admin.app(), DATABASE_ID);
-      const store = createAdminStore(db);
-      const body = req.body && typeof req.body === "object" ? req.body : {};
-      const signerConfig = {
-        privateKeyPem: process.env.ATTESTATION_PRIVATE_KEY_PEM || "",
-        keyId: process.env.ATTESTATION_KEY_ID || "pc-attest-2026-p256-v1",
-        issuer: process.env.ATTESTATION_ISSUER || "paper-critic-backend",
-        ttlMs: Number(process.env.ATTESTATION_TTL_MS || 30 * 24 * 60 * 60 * 1000),
-      };
-      const result = await submitServerHumanAdjudication({
-        store,
-        userId: body.userId,
-        reviewId: body.reviewId,
-        adjudicationId: body.adjudicationId,
-        findingId: body.findingId,
-        primaryReviewerUid: body.primaryReviewerUid,
-        secondaryReviewerUid: body.secondaryReviewerUid,
-        primaryApproved: body.primaryApproved !== false,
-        secondApproved: body.secondApproved !== false,
-        disagreementResolved: body.disagreementResolved !== false,
-        humanRationale: body.humanRationale,
-        requireDoubleReview: body.requireDoubleReview !== false,
-        calibratedScores: body.calibratedScores || null,
-        externalBenchmarkValidated: Boolean(body.externalBenchmarkValidated),
-        manuscriptText: body.manuscriptText || "",
-        signerConfig,
-      });
-      res.status(200).json(result);
-    } catch (err) {
-      res.status(400).json({
-        error: err && err.code ? err.code : "HUMAN_ADJUDICATION_FAILED",
-        message: err && err.message ? err.message : "Human adjudication failed",
-      });
-    }
-  }
+  (req, res) => handleSubmitHumanAdjudicationHttp(req, res)
 );
 
 // Direct export alias so GitHub Actions CI workflows checking `fn.processAnalysisJob` pass cleanly.
@@ -536,4 +681,6 @@ exports._internals = {
   verifyPublicKeyManifestSignature,
   verifyAttestationAgainstManifest,
   submitServerHumanAdjudication,
+  issueReviewerSession,
+  handleSubmitHumanAdjudicationHttp,
 };

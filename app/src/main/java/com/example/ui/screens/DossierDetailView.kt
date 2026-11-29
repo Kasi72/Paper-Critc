@@ -107,7 +107,9 @@ import com.example.data.ai.referee.TamperEvidentAuditLog
 import com.example.data.model.FindingStatus
 import com.example.data.model.LedgerLoadState
 import com.example.data.model.PaperReview
+import com.example.data.model.PaperReviewRubric
 import com.example.data.model.ReviewFinding
+import com.example.data.model.ScoreStatus
 import com.example.ui.components.IosCredibilityArcGauge
 import com.example.ui.components.IosGroupedCard
 import com.example.ui.components.IosInsetDivider
@@ -828,6 +830,38 @@ fun DossierDetailView(
           }
         }
 
+        val hasVerifiedHumanAdjudication =
+          attestationResult.state == AttestationVerificationState.VERIFIED_ACTIVE &&
+            review.validationStatus.uppercase(Locale.US) in setOf("VERIFIED", "ADJUDICATED_WITH_CAVEATS")
+        if (!hasVerifiedHumanAdjudication) {
+          Spacer(modifier = Modifier.height(6.dp))
+          Column(
+            modifier = Modifier
+              .fillMaxWidth()
+              .clip(attShape)
+              .background(CupertinoRed.copy(alpha = 0.09f))
+              .border(0.85.dp, CupertinoRed.copy(alpha = 0.45f), attShape)
+              .padding(horizontal = 10.dp, vertical = 7.dp)
+              .testTag("dossier_human_review_required_banner"),
+            verticalArrangement = Arrangement.spacedBy(2.dp)
+          ) {
+            Text(
+              text = "NOT PEER REVIEWED BY A HUMAN — AUTOMATED SCREENING ONLY",
+              style = MaterialTheme.typography.labelSmall,
+              fontFamily = JetBrainsMonoFamily,
+              fontSize = 9.5.sp,
+              fontWeight = FontWeight.Bold,
+              color = CupertinoRed
+            )
+            Text(
+              text = "Automated screening and bounded verification checks only. Calibrated numeric scores (1-10 and 0-100) are withheld until authenticated human expert adjudication is verified on the server.",
+              style = MaterialTheme.typography.labelSmall,
+              fontSize = 10.sp,
+              color = MaterialTheme.colorScheme.onSurface
+            )
+          }
+        }
+
         if (review.coverageDisclosure.isNotBlank() || review.validationStatus.isNotBlank()) {
           Spacer(modifier = Modifier.height(6.dp))
           val valColor = when (review.validationStatus.uppercase(Locale.US)) {
@@ -1188,7 +1222,7 @@ fun DossierDetailView(
 
         Spacer(modifier = Modifier.height(10.dp))
 
-        val rubric = remember(review.id, review.editorNote, review.credibilityScore, review.verdict) {
+        val rubric = remember(review.id, review.editorNote, review.credibilityScore, review.verdict, review.scoreStatus) {
           review.toRubric()
         }
         Row(
@@ -1410,6 +1444,31 @@ fun DossierDetailView(
           0 -> {
             item {
               RefereeDimensionBreakdownCard(review = review)
+            }
+            if (review.seniorClinicianSummary.isNotBlank() || review.codeReproducibilityState.isNotBlank()) {
+              item {
+                IosGroupedCard(
+                  header = "Clinician & Reproducibility Screening Summary",
+                  modifier = Modifier.testTag("dossier_senior_clinician_card")
+                ) {
+                  val codeState = review.codeReproducibilityState.ifBlank { "CODE_NOT_SUPPLIED" }
+                  Text(
+                    text = "CODE REPRODUCIBILITY: ${codeState.replace('_', ' ')}",
+                    style = MaterialTheme.typography.labelSmall,
+                    fontFamily = JetBrainsMonoFamily,
+                    fontWeight = FontWeight.Bold,
+                    color = CupertinoIndigo
+                  )
+                  if (review.seniorClinicianSummary.isNotBlank()) {
+                    Spacer(modifier = Modifier.height(6.dp))
+                    Text(
+                      text = review.seniorClinicianSummary.trim(),
+                      style = MaterialTheme.typography.bodySmall,
+                      color = MaterialTheme.colorScheme.onSurface
+                    )
+                  }
+                }
+              }
             }
             item {
               val structuredFindings = remember(review.id, review.structuredFindingsJson) {
@@ -2331,11 +2390,15 @@ private fun RefereeDimensionBreakdownCard(review: PaperReview) {
     review.methodologyScore,
     review.mathRigorScore,
     review.reproducibilityScore,
-    review.verdict
+    review.verdict,
+    review.scoreStatus
   ) {
     review.toRubric()
   }
   val criteria = remember(rubric) { rubric.criteriaList() }
+  val resolvedScoreStatus = remember(review.id, review.scoreStatus, review.verdict, review.credibilityScore) {
+    PaperReviewRubric.resolveScoreStatus(review)
+  }
 
   IosGroupedCard(
     header = "Structured Appraisal Rubric (6-Axis Weighted Composite)"
@@ -2345,12 +2408,18 @@ private fun RefereeDimensionBreakdownCard(review: PaperReview) {
       horizontalArrangement = Arrangement.SpaceBetween,
       verticalAlignment = Alignment.CenterVertically
     ) {
+      val rubricStatusLabel = when {
+        rubric.isAssessed -> "WEIGHTED ${rubric.overallCredibilityScore}/100"
+        resolvedScoreStatus == ScoreStatus.SCREENING_SIGNAL -> "SCREENING SIGNAL (SCORE WITHHELD)"
+        else -> "NOT ASSESSED (READINESS BLOCKED)"
+      }
       Text(
-        text = if (rubric.isAssessed) "WEIGHTED ${rubric.overallCredibilityScore}/100" else "NOT ASSESSED (READINESS BLOCKED)",
+        text = rubricStatusLabel,
         style = MaterialTheme.typography.labelSmall,
         fontFamily = JetBrainsMonoFamily,
         fontWeight = FontWeight.Bold,
-        color = if (rubric.isAssessed) CupertinoBlue else CupertinoAmber
+        color = if (rubric.isAssessed) CupertinoBlue else CupertinoAmber,
+        modifier = Modifier.testTag("rubric_score_status_label")
       )
       Row(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
         Box(

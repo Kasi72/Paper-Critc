@@ -1,0 +1,92 @@
+{
+  "schema": "paper_critic_golden_medical_audit_fixtures_v1",
+  "fixtures": [
+    {
+      "id": "fixture_01_clean_psychiatry_rct",
+      "description": "Double-blind psychiatry RCT with SCID-5, C-SSRS, HAM-D reliability, anchored MCID, and consistent 2x2 OR + continuous MD",
+      "manuscriptText": "[PAGE 1]\nTitle: Sertraline Augmentation in Major Depressive Disorder\nAuthors: A. Patel, M. Gomez\nYear: 2025\nMethods\nWe conducted a double-blind randomized controlled trial (NCT01234567) in outpatient psychiatric clinics with central allocation concealment.\nParticipants were diagnosed using a structured clinical interview (SCID-5) administered by blinded outcome assessors (inter-rater reliability kappa = 0.84).\nPrimary outcome was HAM-D (test-retest reliability ICC = 0.88; minimal clinically important difference MCID = 3.0 points). Suicidal ideation was monitored systematically with C-SSRS and structured adverse event monitoring per CONSORT-Harms, with sensitivity analysis for missing data using multiple imputation.\n[PAGE 2]\nResults\nMean change on HAM-D showed MD = -3.80 (95% CI -5.10 to -2.50). Remission occurred in 40/100 vs 20/100 patients (OR = 2.67, 95% CI 1.40 to 5.10, p = 0.003).",
+      "replicationCodeText": "",
+      "expected": {
+        "primaryStudyDesign": "PARALLEL_RANDOMIZED_TRIAL",
+        "primaryFramework": "RoB_2",
+        "structuredInterviewUsed": true,
+        "diagnosticBlindingReported": true,
+        "conflictingPropositionsCount": 0,
+        "mcidAssessable": true,
+        "expectedApplicability": "APPLICABILITY_UNDETERMINED",
+        "codeReproducibilityState": "CODE_NOT_SUPPLIED"
+      }
+    },
+    {
+      "id": "fixture_02_methods_negation",
+      "description": "Explicit negation in Methods for structured clinical interview and blinding",
+      "manuscriptText": "[PAGE 1]\nTitle: Open-Label Screening Trial of Mood Stabilization\nMethods\nIn this randomized controlled trial of adults with bipolar spectrum symptoms, patients were enrolled using self-report only; no structured clinical interview was administered, and we did not assess blinding of outcome assessors.\nResults\nSymptom reduction occurred in 28/100 vs 20/100 patients (OR = 1.56, 95% CI 0.81 to 3.01, p = 0.18).",
+      "replicationCodeText": "",
+      "expected": {
+        "structuredInterviewUsed": false,
+        "diagnosticBlindingReported": false,
+        "structuredInterviewStatus": "EXPLICITLY_REPORTED_NOT_DONE",
+        "blindingStatus": "EXPLICITLY_REPORTED_NOT_DONE"
+      }
+    },
+    {
+      "id": "fixture_03_intro_discussion_only_scid",
+      "description": "Background-only mention of SCID-5 and blinding in Introduction must not be attributed as study execution",
+      "manuscriptText": "[PAGE 1]\nTitle: Pragmatic Mood Clinic Evaluation\nIntroduction\nUnlike prior SCID-5 trials that used blinded outcome adjudication, routine clinics rarely deploy structured interviews.\nMethods\nWe conducted a randomized controlled trial using routine clinical chart review only.\nResults\nResponse occurred in 30/100 vs 22/100 patients (OR = 1.52, 95% CI 0.80 to 2.88, p = 0.20).",
+      "replicationCodeText": "",
+      "expected": {
+        "structuredInterviewUsed": false,
+        "diagnosticBlindingReported": false,
+        "structuredInterviewStatus": "NOT_REPORTED",
+        "structuredInterviewBackgroundMentionOnly": true
+      }
+    },
+    {
+      "id": "fixture_04_abstract_vs_methods_contradiction",
+      "description": "Abstract asserts SCID-5 and blinding while Methods negates both",
+      "manuscriptText": "[PAGE 1]\nTitle: Contradictory Trial of Anxiety Therapy\nAbstract\nThis randomized controlled trial diagnosed patients using a structured clinical interview (SCID-5) with blinded assessors.\nMethods\nParticipants were randomized to intervention or control, but no structured clinical interview was performed and assessors were unblinded.\nResults\nRemission occurred in 35/100 vs 25/100 patients (OR = 1.62, 95% CI 0.88 to 2.98, p = 0.12).",
+      "replicationCodeText": "",
+      "expected": {
+        "structuredInterviewUsed": false,
+        "minConflictingPropositionsCount": 1,
+        "structuredInterviewStatus": "CONTRADICTED"
+      }
+    },
+    {
+      "id": "fixture_05_observational_robins_i_missing_info",
+      "description": "Observational ROBINS-I cohort with missing domains preserved as INSUFFICIENT_INFORMATION / NO_INFORMATION and MCID unassessable",
+      "manuscriptText": "[PAGE 1]\nTitle: Observational Cohort of Antipsychotic Polypharmacy and Metabolic Outcomes\nMethods\nRetrospective cohort study of 1,200 outpatients followed for 12 months. Older adults and patients with significant comorbidity were excluded.\nResults\nMetabolic events occurred in 60/200 vs 120/1000 patients (OR = 3.14, 95% CI 2.20 to 4.48, p = 0.0001).",
+      "replicationCodeText": "",
+      "expected": {
+        "primaryStudyDesign": "COHORT_STUDY",
+        "primaryFramework": "ROBINS_I",
+        "requiresInsufficientInfoDomain": true,
+        "expectedApplicability": "PARTIALLY_APPLICABLE",
+        "mcidAssessable": false
+      }
+    },
+    {
+      "id": "fixture_06_code_token_screened_r",
+      "description": "Unverified R statistical snippet without AST/lockfile/execution stays CODE_TOKEN_SCREENED",
+      "manuscriptText": "[PAGE 1]\nTitle: Escitalopram Augmentation in Adolescent GAD\nMethods\nDouble-blind randomized controlled trial (NCT09876543). Older adults were excluded.\nResults\nResponse occurred in 52/100 vs 34/100 patients (OR = 2.10, 95% CI 1.19 to 3.71, p = 0.011).",
+      "replicationCodeText": "library(stats)\nglm(response ~ arm, family = binomial)",
+      "expected": {
+        "codeReproducibilityState": "CODE_TOKEN_SCREENED"
+      }
+    },
+    {
+      "id": "fixture_07_unsupported_statistical_methods",
+      "description": "Advanced regression models Cox PH, MMRM, and GEE must be explicitly disclosed as NOT_ASSESSED",
+      "manuscriptText": "[PAGE 1]\nTitle: Longitudinal Bipolar Relapse Time-to-Event Analysis\nMethods\nRandomized controlled trial analyzing time to relapse with a multivariable Cox proportional hazards model, longitudinal scores via mixed-effects model for repeated measures (MMRM), and sensitivity check via generalized estimating equations (GEE).\nResults\nTime to relapse hazard ratio was HR = 0.74 (95% CI 0.58 to 0.94, p = 0.014).",
+      "replicationCodeText": "",
+      "expected": {
+        "minNotAssessedMethodsCount": 3,
+        "requiredNotAssessedMethods": [
+          "Cox Proportional Hazards",
+          "MMRM / Mixed-Effects Model",
+          "Generalized Estimating Equations (GEE)"
+        ]
+      }
+    }
+  ]
+}

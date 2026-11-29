@@ -427,6 +427,7 @@ fun ArchiveScreen(
                       horizontalArrangement = Arrangement.spacedBy(4.dp)
                     ) {
                       val isItemUnassessed = itemReview.isUnassessed()
+                      val itemScoreStatus = com.example.data.model.PaperReviewRubric.resolveScoreStatus(itemReview)
                       Box(
                         modifier = Modifier
                           .neuRecessed(
@@ -437,7 +438,11 @@ fun ArchiveScreen(
                           .padding(horizontal = 9.dp, vertical = 4.5.dp)
                       ) {
                         Text(
-                          text = if (isItemUnassessed) "N/A" else "${itemReview.credibilityScore}/100",
+                          text = when {
+                            !isItemUnassessed -> "${itemReview.credibilityScore}/100"
+                            itemScoreStatus == com.example.data.model.ScoreStatus.SCREENING_SIGNAL -> "SIGNAL"
+                            else -> "N/A"
+                          },
                           fontFamily = JetBrainsMonoFamily,
                           style = MaterialTheme.typography.labelSmall,
                           fontWeight = FontWeight.ExtraBold,

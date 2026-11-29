@@ -1251,10 +1251,9 @@ async function runServerRefereeAdjudication({
 
   // 5. Explicit Code Artifact Binding vs. Code Auditing Separation (ZERO credit for unexecuted code)
   const codeTrimmed = String(replicationCodeText || "").trim();
-  const codeReproducibilityState =
-    codeTrimmed.length > 0
-      ? ALLOWED_CODE_REPRO_STATES.CODE_BOUND_NOT_EXECUTED
-      : ALLOWED_CODE_REPRO_STATES.CODE_NOT_SUPPLIED;
+  const codeReproducibilityState = codeTrimmed.length > 0
+    ? ALLOWED_CODE_REPRO_STATES.CODE_BOUND_NOT_EXECUTED
+    : ALLOWED_CODE_REPRO_STATES.CODE_NOT_SUPPLIED;
   const codeAuditState = {
     codeReproducibilityState,
     codeBound: codeTrimmed.length > 0,
@@ -1269,6 +1268,67 @@ async function runServerRefereeAdjudication({
       codeTrimmed.length > 0
         ? "Code artifact cryptographically bound (SHA-256 verified) but not parsed, statically audited, or executed."
         : "No replication code artifact supplied.",
+  };
+
+  // Extract continuous effect estimates (MD/SMD/Hedges' g) when explicitly anchored with 95% CI
+  const extractedContinuousEffects = [];
+  const contEffectRe =
+    /\b(?:mean\s+difference|md|smd|hedges['’]?\s*g|cohen['’]?\s*d)\b[^.\n]{0,45}?(?:=|is|of|was|:)?\s*(-?\d+(?:\.\d+)?)\s*(?:\(|,\s*)95%\s*CI\s*[:\[]?\s*(-?\d+(?:\.\d+)?)\s*(?:to|,|[-–])\s*(-?\d+(?:\.\d+)?)/gi;
+  for (const m of bodyText.matchAll(contEffectRe)) {
+    const estimate = Number(m[1]);
+    const lo = Number(m[2]);
+    const hi = Number(m[3]);
+    if (Number.isFinite(estimate) && Number.isFinite(lo) && Number.isFinite(hi)) {
+      extractedContinuousEffects.push({
+        label: m[0].slice(0, 60),
+        estimate,
+        lo: Math.min(lo, hi),
+        hi: Math.max(lo, hi),
+        isRatioScale: false,
+      });
+    }
+  }
+
+  // Statistical Method Coverage Accounting (explicit NOT_ASSESSED for unsupported advanced methods)
+  const supportedCheckedCount =
+    consistentArithmeticChecks + majorStatisticalDiscrepancies + indeterminateStatisticalChecks;
+  const unsupportedSpecs = [
+    { method: "Cox Proportional Hazards", pattern: /\b(?:cox\s+proportional|coxph|cox\s+regression|kaplan[\s-]?meier)\b/i },
+    { method: "MMRM / Mixed-Effects Model", pattern: /\b(?:mmrm|mixed[\s-]?effects?|linear\s+mixed\s+model|lmer|hierarchical\s+linear)\b/i },
+    { method: "Generalized Estimating Equations (GEE)", pattern: /\b(?:generalized\s+estimating\s+equations?|\bgee\b)\b/i },
+    { method: "Bayesian / MCMC Modeling", pattern: /\b(?:bayesian|mcmc|stan|brms|credible\s+interval|posterior\s+probability)\b/i },
+    { method: "Network Meta-Analysis", pattern: /\b(?:network\s+meta[\s-]?analysis|sucra)\b/i },
+    { method: "Structural Equation / CFA Modeling", pattern: /\b(?:structural\s+equation|\bsem\b|confirmatory\s+factor\s+analysis|\bcfa\b)\b/i },
+    { method: "Item Response Theory (IRT)", pattern: /\b(?:item\s+response\s+theory|\birt\b|rasch\s+model)\b/i },
+  ];
+  const perMethodStatus = [];
+  if (supportedCheckedCount > 0) {
+    perMethodStatus.push({
+      method: "Reported Ratios / 2x2 / Sample Flow Arithmetic",
+      status: "ASSESSED",
+      checksCount: supportedCheckedCount,
+    });
+  }
+  let unsupportedNotAssessedCount = 0;
+  for (const spec of unsupportedSpecs) {
+    if (spec.pattern.test(bodyText)) {
+      unsupportedNotAssessedCount++;
+      perMethodStatus.push({
+        method: spec.method,
+        status: "NOT_ASSESSED",
+        reason: "Model-dependent likelihood/covariance reconstruction requires full individual-level data or execution sandbox.",
+      });
+    }
+  }
+  const totalMethodsObserved = (supportedCheckedCount > 0 ? 1 : 0) + unsupportedNotAssessedCount;
+  const statisticalMethodCoverage = {
+    supportedCheckedCount,
+    unsupportedNotAssessedCount,
+    coverageRatio:
+      totalMethodsObserved === 0
+        ? 0.0
+        : Number((((supportedCheckedCount > 0 ? 1 : 0) / totalMethodsObserved)).toFixed(3)),
+    perMethodStatus,
   };
 
   // 6. Rule-Screened Methodological Signals (Explicitly labeled RULE_SCREENED, never EXPERT_VERIFIED)
@@ -1380,7 +1440,7 @@ async function runServerRefereeAdjudication({
   const shouldAbstain = readinessCode === "INCOMPLETE" || readinessCode === "EXTRACTION_FAILURE";
 
   let refereeDecision;
-  const validationStatus = "ADJUDICATED_WITH_CAVEATS";
+  const validationStatus = shouldAbstain ? "UNVERIFIED" : "AUTOMATED_SCREENING_ONLY";
   if (shouldAbstain) {
     refereeDecision = "INSUFFICIENT_EVIDENCE";
   } else if (criticalCount > 0 || majorStatisticalDiscrepancies >= 2) {
@@ -1581,11 +1641,16 @@ async function runServerRefereeAdjudication({
   const medicalAuditBundle = buildBoundedMedicalAuditDossierServer({
     manuscriptText,
     replicationCodeText,
+    documentSha256: recomputedManuscriptSha256,
     consistentArithmeticChecks,
     majorStatisticalDiscrepancies,
     indeterminateStatisticalChecks,
     hasMultiplicityAdjustment,
+    extractedContinuousEffects,
+    statisticalMethodCoverage,
   });
+  const finalCodeReproducibilityState = medicalAuditBundle.codeReproducibilityState;
+  codeAuditState.codeReproducibilityState = finalCodeReproducibilityState;
   const scoreStatus = shouldAbstain
     ? ALLOWED_SCORE_STATUSES.NOT_ASSESSED
     : ALLOWED_SCORE_STATUSES.SCREENING_SIGNAL;
@@ -1594,10 +1659,10 @@ async function runServerRefereeAdjudication({
     `# Automated Scientific Screening Dossier (Cryptographic Provenance): ${title}`,
     `Authors: ${authors} (confidence=${metadataExtraction.authors.confidence}) | Year: ${publicationYear || "Unconfirmed"} (confidence=${metadataExtraction.publicationYear.confidence})`,
     `Study Design: ${design} (${medicalAuditBundle.medicalAuditDossier.routingResult.effectiveClassification}) | Readiness: ${readinessCode} | Vision: ${pdfVisionState.state} | Decision: ${refereeDecision} | Verdict: ${verdict}`,
+    `Notice: NOT PEER REVIEWED BY A HUMAN — Automated screening output only (ValidationStatus=${validationStatus}).`,
     `Scoring Status: ${scoringStatus} / scoreStatus=${scoreStatus} (Calibrated 1-10 scores and composite credibilityScore withheld pending human adjudication)`,
     `Engine Manifest SHA-256: ${medicalAuditBundle.engineManifestSha256}`,
     `Manuscript SHA-256: ${recomputedManuscriptSha256}`,
-    `Notice: Manuscript-bound automated screening output only. No finding is EXPERT_VERIFIED; human scientific adjudication is required.`,
     "",
     "## Executive Summary",
     abstractSummary,
@@ -1607,9 +1672,10 @@ async function runServerRefereeAdjudication({
     "",
     "## Narrow Arithmetic & Quantitative Consistency Screening",
     mathAuditReport,
+    `Statistical Method Coverage: assessed=${statisticalMethodCoverage.supportedCheckedCount}, unsupported_NOT_ASSESSED=${statisticalMethodCoverage.unsupportedNotAssessedCount}, coverageRatio=${statisticalMethodCoverage.coverageRatio}`,
     "",
     "## Code Artifact Binding & Audit Status",
-    `${codeAuditReport} [${codeReproducibilityState}]`,
+    `${codeAuditReport} [${finalCodeReproducibilityState}]`,
     "",
     "## Source-Anchored Findings",
     ...findings.map((f) => `- [${f.severity}/${f.evidenceState}${f.outcome ? `/${f.outcome}` : ""}] ${f.id} ${f.title}: ${f.allegation}`),
@@ -1635,7 +1701,7 @@ async function runServerRefereeAdjudication({
     scoreStatus,
     scoreValue: null,
     compositeScore: null,
-    codeReproducibilityState,
+    codeReproducibilityState: finalCodeReproducibilityState,
     engineManifest: medicalAuditBundle.engineManifest,
     engineManifestJson: medicalAuditBundle.engineManifestJson,
     engineManifestSha256: medicalAuditBundle.engineManifestSha256,

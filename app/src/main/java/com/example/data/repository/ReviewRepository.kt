@@ -6,6 +6,7 @@ import com.example.data.model.NarrativeSectionCodec
 import com.example.data.model.PaperReview
 import com.example.data.model.ReviewFindingCodec
 import com.example.data.model.ReviewMode
+import com.example.data.model.ScoreStatus
 import com.example.util.OperationType
 import com.example.util.handleFirestoreError
 import com.google.firebase.Firebase
@@ -147,16 +148,33 @@ class ReviewRepository(
       ).getOrThrow()
     }
 
-    val clientSafeReview = if (review.validationStatus.uppercase(Locale.US) in setOf("VERIFIED", "ADJUDICATED_WITH_CAVEATS") ||
-      review.serverAttestationJson.isNotBlank()
-    ) {
-      review.copy(
-        validationStatus = "PROVISIONAL",
-        serverAttestationJson = ""
-      )
+    val normalizedStatus = review.validationStatus.uppercase(Locale.US)
+    val clientVerdict = normalizeVerdict(review.verdict, review.resolvedReviewMode())
+    val clientScoreStatus = if (clientVerdict == "INSUFFICIENT_EVIDENCE_FOR_ASSESSMENT") {
+      ScoreStatus.NOT_ASSESSED.name
     } else {
-      review
+      ScoreStatus.SCREENING_SIGNAL.name
     }
+    val clientSafeReview = review.copy(
+      validationStatus = if (normalizedStatus in setOf("VERIFIED", "ADJUDICATED_WITH_CAVEATS", "AUTOMATED_SCREENING_ONLY", "PROVISIONAL_UNADJUDICATED") ||
+        review.serverAttestationJson.isNotBlank()
+      ) {
+        "PROVISIONAL"
+      } else {
+        review.validationStatus
+      },
+      serverAttestationJson = "",
+      credibilityScore = 0L,
+      methodologyScore = 0,
+      significanceScore = 0,
+      clarityScore = 0,
+      originalityScore = 0,
+      mathRigorScore = 0,
+      reproducibilityScore = 0,
+      scoreStatus = clientScoreStatus,
+      scoreValue = null,
+      compositeScore = null
+    )
 
     val payload = buildFirestorePayload(
       review = clientSafeReview,
@@ -558,7 +576,8 @@ class ReviewRepository(
     )
 
     private val ALLOWED_VALIDATION_STATUSES = setOf(
-      "VERIFIED", "ADJUDICATED_WITH_CAVEATS", "PARTIALLY_VALIDATED", "PROVISIONAL",
+      "VERIFIED", "ADJUDICATED_WITH_CAVEATS", "AUTOMATED_SCREENING_ONLY",
+      "PROVISIONAL_UNADJUDICATED", "PARTIALLY_VALIDATED", "PROVISIONAL",
       "UNVERIFIED", "LEGACY_UNVALIDATED", "REQUIRES_REANALYSIS"
     )
 
@@ -718,16 +737,20 @@ class ReviewRepository(
     ): Map<String, Any?> {
       val resolvedMode = review.resolvedReviewMode()
       val rubric = review.toRubric()
+      val candidateVerdict = normalizeVerdict(review.verdict, resolvedMode)
       val isUnassessed = !rubric.isAssessed
-      val normalizedVerdict = if (isUnassessed) {
-        val candidate = normalizeVerdict(review.verdict, resolvedMode)
-        if (candidate == "PROVISIONAL_APPRAISAL" || candidate == "PROVISIONAL_APPRAISAL_DESIGN_UNCERTAIN") {
-          candidate
-        } else {
-          "INSUFFICIENT_EVIDENCE_FOR_ASSESSMENT"
+      val isNotAssessed = rubric.scoreStatus == ScoreStatus.NOT_ASSESSED.name ||
+        candidateVerdict == "INSUFFICIENT_EVIDENCE_FOR_ASSESSMENT"
+      val normalizedVerdict = when {
+        rubric.scoreStatus == ScoreStatus.NOT_ASSESSED.name -> "INSUFFICIENT_EVIDENCE_FOR_ASSESSMENT"
+        isNotAssessed -> {
+          if (candidateVerdict == "PROVISIONAL_APPRAISAL" || candidateVerdict == "PROVISIONAL_APPRAISAL_DESIGN_UNCERTAIN") {
+            candidateVerdict
+          } else {
+            "INSUFFICIENT_EVIDENCE_FOR_ASSESSMENT"
+          }
         }
-      } else {
-        normalizeVerdict(review.verdict, resolvedMode)
+        else -> candidateVerdict
       }
       val authoritativeComposite = if (isUnassessed) 0L else rubric.overallCredibilityScore.toLong().coerceIn(0L, 100L)
       val basePayload = mutableMapOf<String, Any?>(
@@ -813,10 +836,10 @@ class ReviewRepository(
         basePayload["engineManifestSha256"] = review.engineManifestSha256.trim().lowercase(Locale.US)
       }
       if (review.medicalAuditDossierJson.isNotBlank()) {
-        basePayload["medicalAuditDossierJson"] = review.medicalAuditDossierJson.trim().take(60000)
+        basePayload["medicalAuditDossierJson"] = review.medicalAuditDossierJson.trim().take(45000)
       }
       if (review.seniorClinicianSummary.isNotBlank()) {
-        basePayload["seniorClinicianSummary"] = review.seniorClinicianSummary.trim().take(6000)
+        basePayload["seniorClinicianSummary"] = review.seniorClinicianSummary.trim().take(4000)
       }
       if (review.codeReproducibilityState.isNotBlank()) {
         basePayload["codeReproducibilityState"] = review.codeReproducibilityState.trim()

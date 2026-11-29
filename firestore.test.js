@@ -60,21 +60,23 @@ function buildSampleAttestationJson() {
 }
 
 function buildFullV5ReviewPayload(userId, nowTimestamp, overrides = {}) {
-  // Weighted composite: (6*25 + 8*20 + 7*15 + 7*15 + 5*15 + 4*10) / 10.0 = 63.5 -> 64
   return {
     ...buildLegacyReviewPayload(userId, nowTimestamp),
     title: "Need Estimates of Psychiatric Beds: A Systematic Review and Meta-Analysis",
     authors: "Mundt et al.",
     publicationYear: "2022",
     venueOrCitation: "World Psychiatry",
-    credibilityScore: 64,
+    credibilityScore: 0,
     verdict: "REQUIRES_CORRECTION",
-    methodologyScore: 6,
-    significanceScore: 8,
-    clarityScore: 7,
-    originalityScore: 7,
-    mathRigorScore: 5,
-    reproducibilityScore: 4,
+    methodologyScore: 0,
+    significanceScore: 0,
+    clarityScore: 0,
+    originalityScore: 0,
+    mathRigorScore: 0,
+    reproducibilityScore: 0,
+    scoreStatus: "SCREENING_SIGNAL",
+    scoreValue: null,
+    compositeScore: null,
     methodologyJustification: "Random-effects meta-analyses and meta-regression were executed across 65 studies; quality checklist was unvalidated.",
     significanceJustification: "High policy relevance across HIC and LMIC health systems.",
     clarityJustification: "Clear PRISMA flow and stratified synthesis tables.",
@@ -363,6 +365,16 @@ test("Strict schema & attestation trust boundary: rejects unattested VERIFIED/AD
           reviewMode: "POST_PUBLICATION_APPRAISAL",
           refereeDecision: "VERIFIED_NO_MAJOR_CONCERNS",
           verdict: "HIGH_CREDIBILITY",
+          credibilityScore: 85,
+          methodologyScore: 9,
+          significanceScore: 9,
+          clarityScore: 8,
+          originalityScore: 8,
+          mathRigorScore: 9,
+          reproducibilityScore: 8,
+          scoreStatus: "EXPERT_CALIBRATED",
+          scoreValue: 85,
+          compositeScore: 85,
           validationStatus: "VERIFIED",
           serverAttestationJson: buildSampleAttestationJson(),
         })
@@ -375,12 +387,25 @@ test("Strict schema & attestation trust boundary: rejects unattested VERIFIED/AD
   await assertFails(attestedRef.update({ serverAttestationJson: "", updatedAt: new Date(Date.now() - 100) }));
   await assertFails(attestedRef.update({ validationStatus: "PROVISIONAL", updatedAt: new Date(Date.now() - 100) }));
 
-  // 1. Reject zero rubric score (requires 1..10 unless INSUFFICIENT_EVIDENCE_FOR_ASSESSMENT)
+  // 1. Reject non-zero client scores (client writes MUST withhold calibrated 1..10 and 0..100 numeric scores)
   await assertFails(
-    reviewsCol.doc("bad_zero_rubric").set(
+    reviewsCol.doc("bad_client_nonzero_rubric").set(
       buildFullV5ReviewPayload(ALICE_UID, created, {
-        methodologyScore: 0,
-        credibilityScore: 49,
+        methodologyScore: 6,
+        significanceScore: 8,
+        clarityScore: 7,
+        originalityScore: 7,
+        mathRigorScore: 5,
+        reproducibilityScore: 4,
+        credibilityScore: 64,
+      })
+    )
+  );
+  await assertFails(
+    reviewsCol.doc("bad_not_assessed_wrong_verdict").set(
+      buildFullV5ReviewPayload(ALICE_UID, created, {
+        scoreStatus: "NOT_ASSESSED",
+        verdict: "REQUIRES_CORRECTION",
       })
     )
   );
@@ -411,7 +436,7 @@ test("Strict schema & attestation trust boundary: rejects unattested VERIFIED/AD
     )
   );
 
-  // 3. Reject composite credibilityScore contradicting the 6 persisted dimensions
+  // 3. Reject non-zero credibilityScore on client write even when axes are zero
   await assertFails(
     reviewsCol.doc("bad_composite_mismatch").set(
       buildFullV5ReviewPayload(ALICE_UID, created, {
@@ -445,7 +470,7 @@ test("Strict schema & attestation trust boundary: rejects unattested VERIFIED/AD
   );
   await assertFails(
     reviewRef.update({
-      methodologyScore: 0,
+      methodologyScore: 8,
       updatedAt: new Date(Date.now() - 500),
     })
   );
@@ -1066,6 +1091,15 @@ test("Referee provenance, manifest, abstention, auditCommitment immutability, an
     )
   );
 
+  // Clients can store valid CODE_TOKEN_SCREENED or CODE_STATIC_CHECKED enum strings cleanly
+  await assertSucceeds(
+    aliceDb.collection("users").doc(ALICE_UID).collection("reviews").doc("rev_code_token_screened").set(
+      buildFullV5ReviewPayload(ALICE_UID, created, {
+        codeReproducibilityState: "CODE_TOKEN_SCREENED",
+      })
+    )
+  );
+
   // Server-only human_adjudications/{adjudicationId} and expert_reviewers/{reviewerUid} MUST deny all client writes
   const adjCol = boundedMedicalRef.collection("human_adjudications");
   await assertFails(
@@ -1082,6 +1116,84 @@ test("Referee provenance, manifest, abstention, auditCommitment immutability, an
     })
   );
 
+  // Server-only adjudication security collections: deny client writes (and private internal collections deny client reads too)
+  await assertFails(
+    boundedMedicalRef.collection("reviewer_sessions").doc("rsess_forged").set({
+      reviewerUid: ALICE_UID,
+      role: "PRIMARY",
+    })
+  );
+  await assertFails(
+    boundedMedicalRef.collection("adjudication_idempotency").doc("idem_forged").set({ ok: true })
+  );
+  await assertFails(
+    boundedMedicalRef.collection("adjudication_idempotency").doc("idem_forged").get()
+  );
+  await assertFails(
+    aliceDb.collection("benchmark_validations").doc("bench_forged").set({
+      active: true,
+      heldOutStatus: "BLINDED_HELD_OUT_VERIFIED",
+    })
+  );
+  await assertFails(
+    aliceDb.collection("internal_pilot_allowlist").doc(ALICE_UID).set({
+      active: true,
+      singleReviewAllowed: true,
+    })
+  );
+  await assertFails(
+    aliceDb.collection("internal_pilot_allowlist").doc(ALICE_UID).get()
+  );
+  await assertFails(
+    aliceDb.collection("rate_limits").doc(`human_adjudication_${ALICE_UID}`).set({ count: 0 })
+  );
+  await assertFails(
+    aliceDb.collection("rate_limits").doc(`human_adjudication_${ALICE_UID}`).get()
+  );
+  await assertFails(
+    aliceDb.collection("security_audit_events").doc("evt_forged").set({ outcome: "ALLOW" })
+  );
+  await assertFails(
+    aliceDb.collection("security_audit_events").doc("evt_forged").get()
+  );
+  await assertFails(
+    aliceDb.collection("users").doc(ALICE_UID).collection("adjudication_nonces").doc("nonce_forged").set({ used: true })
+  );
+  await assertFails(
+    aliceDb.collection("users").doc(ALICE_UID).collection("adjudication_nonces").doc("nonce_forged").get()
+  );
+  await assertFails(
+    aliceDb.collection("users").doc(ALICE_UID).collection("adjudication_audit_events").doc("evt_forged").set({ ok: true })
+  );
+  await testEnv.withSecurityRulesDisabled(async (ctx) => {
+    await ctx.firestore()
+      .collection("users").doc(ALICE_UID)
+      .collection("reviews").doc("rev_bounded_med_01")
+      .collection("reviewer_sessions").doc("rsess_srv_1")
+      .set({ sessionId: "rsess_srv_1", ownerUid: ALICE_UID });
+    await ctx.firestore()
+      .collection("users").doc(ALICE_UID)
+      .collection("adjudication_audit_events").doc("evt_srv_1")
+      .set({ eventId: "evt_srv_1", ownerUid: ALICE_UID });
+    await ctx.firestore()
+      .collection("benchmark_validations").doc("bench_srv_1")
+      .set({ active: true, domain: "psychiatry" });
+  });
+  await assertSucceeds(boundedMedicalRef.collection("reviewer_sessions").doc("rsess_srv_1").get());
+  await assertFails(
+    bobDb.collection("users").doc(ALICE_UID).collection("reviews").doc("rev_bounded_med_01").collection("reviewer_sessions").doc("rsess_srv_1").get()
+  );
+  await assertSucceeds(
+    aliceDb.collection("users").doc(ALICE_UID).collection("adjudication_audit_events").doc("evt_srv_1").get()
+  );
+  await assertFails(
+    bobDb.collection("users").doc(ALICE_UID).collection("adjudication_audit_events").doc("evt_srv_1").get()
+  );
+  await assertSucceeds(aliceDb.collection("benchmark_validations").doc("bench_srv_1").get());
+
+  await assertSucceeds(
+    aliceDb.collection("users").doc(ALICE_UID).collection("reviews").doc("rev_code_token_screened").delete()
+  );
   await assertSucceeds(boundedMedicalRef.delete());
   await assertSucceeds(sessionsCol.doc("sess_upload_obj_001_g1").delete());
   await assertSucceeds(blobsCol.doc("sess_upload_obj_001_g1_chunk_0").delete());

@@ -29,7 +29,9 @@ import com.example.data.ai.referee.TamperEvidentAuditLog
 import com.example.data.model.FindingStatus
 import com.example.data.model.LedgerLoadState
 import com.example.data.model.PaperReview
+import com.example.data.model.PaperReviewRubric
 import com.example.data.model.ReviewFinding
+import com.example.data.model.ScoreStatus
 import com.tom_roush.pdfbox.android.PDFBoxResourceLoader
 import com.tom_roush.pdfbox.cos.COSDictionary
 import com.tom_roush.pdfbox.pdmodel.PDDocument
@@ -702,10 +704,11 @@ object PdfReportExporter {
     val uri = createShareablePdfUri(context, review, scope)
     val normalizedTitle = DossierFormattingEngine.normalizeTitle(review.title)
     val rubric = review.toRubric()
-    val scoreSummary = if (rubric.isAssessed) {
-      "Weighted Score: ${rubric.overallCredibilityScore}/100"
-    } else {
-      "Score: Not Assessed"
+    val resolvedScoreStatus = PaperReviewRubric.resolveScoreStatus(review)
+    val scoreSummary = when {
+      rubric.isAssessed -> "Weighted Score: ${rubric.overallCredibilityScore}/100"
+      resolvedScoreStatus == ScoreStatus.SCREENING_SIGNAL -> "Score: Withheld (Automated Screening Only)"
+      else -> "Score: Not Assessed"
     }
     val shareIntent = Intent(Intent.ACTION_SEND).apply {
       type = "application/pdf"
@@ -1776,10 +1779,12 @@ object PdfReportExporter {
       scoreAccentPaint
     )
 
+    val resolvedScoreStatus = PaperReviewRubric.resolveScoreStatus(review)
     val scoreText = if (rubric.isAssessed) "$authoritativeScore" else "N/A"
     val scoreW = scoreBigPaint.measureText(scoreText)
     canvas.drawText(scoreText, scoreBoxLeft + (scoreBoxW - scoreW) / 2f, scoreBoxTop + 33f, scoreBigPaint)
     val subScoreText = when {
+      !rubric.isAssessed && resolvedScoreStatus == ScoreStatus.SCREENING_SIGNAL -> "SCREENING ONLY"
       !rubric.isAssessed -> "NOT ASSESSED"
       isProvisionalVerdict -> "/ 100 PROVISIONAL"
       else -> "/ 100 WEIGHTED"
@@ -1835,6 +1840,8 @@ object PdfReportExporter {
         "Evidence Ledger ${review.ledgerLoadState.name.replace('_', ' ')}"
       review.validationStatus.equals("VERIFIED", ignoreCase = true) -> "Source-Anchored & Entailed"
       review.validationStatus.equals("ADJUDICATED_WITH_CAVEATS", ignoreCase = true) -> "Adjudicated with Caveats"
+      review.validationStatus.equals("AUTOMATED_SCREENING_ONLY", ignoreCase = true) -> "Automated Screening Only (Human Review Required)"
+      review.validationStatus.equals("PROVISIONAL_UNADJUDICATED", ignoreCase = true) -> "Provisional Unadjudicated Screening"
       review.validationStatus.equals("PARTIALLY_VALIDATED", ignoreCase = true) -> "Partially Validated"
       review.validationStatus.equals("PROVISIONAL", ignoreCase = true) -> "Provisional / Incomplete Coverage"
       else -> "Legacy Unvalidated"
@@ -1932,6 +1939,18 @@ object PdfReportExporter {
           isCalloutTitle = true
         )
       }
+    }
+
+    val hasVerifiedHumanAdjudication =
+      attestationResult.state == AttestationVerificationState.VERIFIED_ACTIVE &&
+        review.validationStatus.uppercase(Locale.US) in setOf("VERIFIED", "ADJUDICATED_WITH_CAVEATS")
+    if (!hasVerifiedHumanAdjudication) {
+      drawBoxedCard(
+        badgeText = "NOT PEER REVIEWED BY A HUMAN — AUTOMATED SCREENING ONLY",
+        bodyText = "Manuscript-bound automated screening and bounded verification checks only. Numeric calibrated scores (1-10 and 0-100) are withheld until authenticated, server-verified human expert adjudication and benchmark validation are completed.",
+        palette = severityPalette(SeverityLevel.WARN),
+        isCalloutTitle = true
+      )
     }
 
     if (abstentionResult != null && abstentionResult.shouldAbstainFromVerifiedVerdict) {
@@ -2089,7 +2108,13 @@ object PdfReportExporter {
       rubricTop + 17.5f,
       subHeaderTitlePaint
     )
-    val confRight = "WEIGHTED: $authoritativeScore/100  •  SCI ${rubric.refereeConfidence}/5  •  EXT $authoritativeExtractionConf/5"
+    val confRight = if (rubric.isAssessed) {
+      "WEIGHTED: $authoritativeScore/100  •  SCI ${rubric.refereeConfidence}/5  •  EXT $authoritativeExtractionConf/5"
+    } else if (resolvedScoreStatus == ScoreStatus.SCREENING_SIGNAL) {
+      "SCORE WITHHELD (SCREENING)  •  SCI ${rubric.refereeConfidence}/5  •  EXT $authoritativeExtractionConf/5"
+    } else {
+      "NOT ASSESSED  •  SCI ${rubric.refereeConfidence}/5  •  EXT $authoritativeExtractionConf/5"
+    }
     recordText(confRight)
     val confRightW = sectionStagePaint.measureText(confRight)
     canvas.drawText(confRight, PAGE_WIDTH - MARGIN_H - confRightW - 12f, rubricTop + 17f, sectionStagePaint)
@@ -2108,7 +2133,8 @@ object PdfReportExporter {
 
       val rowBaseline = cursorY + 8f
       val rowHeaderLabel = "${item.criterion} (${item.weightPercent}%)"
-      recordText("$rowHeaderLabel: ${item.score}/${item.maxScore}")
+      val scoreLabel = if (rubric.isAssessed) "${item.score}/${item.maxScore}" else "N/A"
+      recordText("$rowHeaderLabel: $scoreLabel")
       canvas.drawText(rowHeaderLabel, MARGIN_H + 12f, rowBaseline, bodyBoldPaint)
 
       val barStartX = MARGIN_H + 168f
@@ -2119,16 +2145,17 @@ object PdfReportExporter {
         3f,
         trackBarBgPaint
       )
-      val fraction = (item.score.toFloat() / item.maxScore.toFloat()).coerceIn(0f, 1f)
-      val barFillPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply { color = axisScoreColor(item.score) }
-      canvas.drawRoundRect(
-        RectF(barStartX, rowBaseline - 7.5f, barStartX + (barW * fraction).coerceAtLeast(4f), rowBaseline - 1.5f),
-        3f,
-        3f,
-        barFillPaint
-      )
+      if (rubric.isAssessed) {
+        val fraction = (item.score.toFloat() / item.maxScore.toFloat()).coerceIn(0f, 1f)
+        val barFillPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply { color = axisScoreColor(item.score) }
+        canvas.drawRoundRect(
+          RectF(barStartX, rowBaseline - 7.5f, barStartX + (barW * fraction).coerceAtLeast(4f), rowBaseline - 1.5f),
+          3f,
+          3f,
+          barFillPaint
+        )
+      }
 
-      val scoreLabel = if (rubric.isAssessed) "${item.score}/${item.maxScore}" else "N/A"
       val scoreLabelPaint = TextPaint(monoPaint).apply {
         color = if (rubric.isAssessed) axisScoreColor(item.score) else Color.rgb(100, 116, 139)
         typeface = Typeface.create(Typeface.MONOSPACE, Typeface.BOLD)

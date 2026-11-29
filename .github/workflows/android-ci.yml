@@ -236,8 +236,11 @@ jobs:
             if (!Array.isArray(keyring.keys) || keyring.keys.length === 0) throw new Error("Empty attestation keyring");
             if (JSON.stringify(keyring).includes("PRIVATE KEY")) throw new Error("Private key leaked in Android keyring");
             const fn = require("./functions/index.js");
-            for (const name of ["onAnalysisJobCreated", "reapExpiredAnalysisJobs", "purgeExpiredArtifacts", "getAttestationPublicKeys"]) {
+            for (const name of ["onAnalysisJobCreated", "reapExpiredAnalysisJobs", "purgeExpiredArtifacts", "getAttestationPublicKeys", "submitHumanAdjudication"]) {
               if (!fn[name]) throw new Error("Missing Cloud Function export: " + name);
+            }
+            if (!fn._internals || typeof fn._internals.issueReviewerSession !== "function") {
+              throw new Error("Missing server-internal issueReviewerSession export");
             }
             const ep = fn.onAnalysisJobCreated.__endpoint;
             if (!ep || !Array.isArray(ep.secretEnvironmentVariables) || !ep.secretEnvironmentVariables.some(s => s.key === "ATTESTATION_PRIVATE_KEY_PEM")) {
@@ -246,9 +249,9 @@ jobs:
             console.log("Verified keyring (" + keyring.keys.length + " entries), Secret Manager binding, and Cloud Function exports.");
           '
 
-      - name: Run Cloud Functions unit, referee engine & canonical validator tests
+      - name: Run Cloud Functions unit, security, scientific hardening & canonical validator tests
         working-directory: functions
-        run: node --test --test-reporter=spec test/jobWorker.test.js
+        run: node --test --test-reporter=spec test/jobWorker.test.js test/reAuditSecurityAndScience.test.js
 
       - name: Run Cloud Functions live Firestore Emulator Admin SDK integration tests
         run: >

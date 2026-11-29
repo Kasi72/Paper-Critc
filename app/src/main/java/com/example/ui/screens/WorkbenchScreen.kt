@@ -1358,12 +1358,14 @@ fun WorkbenchScreen(
                 modifier = Modifier.padding(12.dp)
               ) {
                 Column(modifier = Modifier.weight(1f)) {
+                  val completedScoreStatus = com.example.data.model.PaperReviewRubric.resolveScoreStatus(pipelineState.review)
                   val isCompletedUnassessed = pipelineState.review.isUnassessed()
                   Text(
-                    text = if (isCompletedUnassessed) {
-                      "READINESS BLOCKED • NOT ASSESSED"
-                    } else {
-                      "OUTPUT READY • SCORE ${pipelineState.review.credibilityScore}/100"
+                    text = when {
+                      !isCompletedUnassessed -> "OUTPUT READY • SCORE ${pipelineState.review.credibilityScore}/100"
+                      completedScoreStatus == com.example.data.model.ScoreStatus.SCREENING_SIGNAL ->
+                        "SCREENING COMPLETE • SCORE WITHHELD"
+                      else -> "READINESS BLOCKED • NOT ASSESSED"
                     },
                     style = MaterialTheme.typography.labelSmall,
                     fontFamily = JetBrainsMonoFamily,

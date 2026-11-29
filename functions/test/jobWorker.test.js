@@ -411,12 +411,12 @@ test("Honest automated screening produces distinct verdicts/signals for clean RC
     "Qualitative screening signals must distinguish clean RCT from flawed study"
   );
 
-  // Honest automated screening labels: NEVER VERIFIED or EXPERT_VERIFIED without human gate
+  // Honest automated screening labels: NEVER VERIFIED, ADJUDICATED_WITH_CAVEATS, or EXPERT_VERIFIED without human gate
   assert.equal(docClean.refereeDecision, "PROVISIONAL_APPRAISAL");
   assert.equal(docClean.verdict, "PROVISIONAL_APPRAISAL");
-  assert.equal(docClean.validationStatus, "ADJUDICATED_WITH_CAVEATS");
+  assert.equal(docClean.validationStatus, "AUTOMATED_SCREENING_ONLY");
   assert.equal(docFlawed.refereeDecision, "MAJOR_UNRESOLVED_CONCERNS");
-  assert.equal(docFlawed.validationStatus, "ADJUDICATED_WITH_CAVEATS");
+  assert.equal(docFlawed.validationStatus, "AUTOMATED_SCREENING_ONLY");
 
   const allowedAutomatedStates = new Set([
     EVIDENCE_STATES.SOURCE_LOCATED,
@@ -662,7 +662,7 @@ test("Worker rejects canned callbacks, EXPERT_VERIFIED automated claims, non-zer
       analysisId: "srv-job-expert-spoof",
       refereeDecision: "PROVISIONAL_APPRAISAL",
       verdict: "PROVISIONAL_APPRAISAL",
-      validationStatus: "ADJUDICATED_WITH_CAVEATS",
+      validationStatus: "AUTOMATED_SCREENING_ONLY",
       humanAdjudicationVerified: false,
       externalBenchmarkValidated: false,
       structuredFindingsJson: JSON.stringify([

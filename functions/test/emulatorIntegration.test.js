@@ -207,7 +207,7 @@ References
     assert.equal(persistedJob.status, "COMPLETED");
     assert.ok(persistedReview, "Admin SDK worker must write attested review to Firestore");
     assert.equal(persistedReview.reviewMode, "JOURNAL_REFEREE");
-    assert.equal(persistedReview.validationStatus, "ADJUDICATED_WITH_CAVEATS");
+    assert.equal(persistedReview.validationStatus, "AUTOMATED_SCREENING_ONLY");
     assert.equal(persistedReview.refereeDecision, "PROVISIONAL_APPRAISAL");
     assert.equal(persistedReview.credibilityScore, 0, "Automated screening must emit 0 numeric score without human calibration gate");
     assert.equal(persistedReview.methodologyScore, 0);
@@ -401,8 +401,8 @@ References
     const parsedManifest = JSON.parse(streamReview.analysisManifestJson);
     assert.equal(parsedManifest.engineManifestSha256, streamReview.engineManifestSha256);
 
-    // Verify server-enforced human adjudication workflow (submitServerHumanAdjudication)
-    const { submitServerHumanAdjudication } = fnModule._internals;
+    // Verify server-enforced authenticated two-step human adjudication workflow
+    const { issueReviewerSession, submitServerHumanAdjudication } = fnModule._internals;
     await db.doc("expert_reviewers/dr_psych_1").set({
       reviewerUid: "dr_psych_1",
       fullName: "Dr. E. Vance",
@@ -427,49 +427,108 @@ References
     assert.ok(findingsList.length > 0);
     const targetFindingId = findingsList[0].id;
 
-    // 1. Self-approval or non-independent reviewers MUST fail
+    // 1. Issue server-bound single-use PRIMARY & SECONDARY sessions
+    const primarySession = await issueReviewerSession({
+      store,
+      ownerUid: userId,
+      reviewId: streamResult.reviewId,
+      findingId: targetFindingId,
+      reviewerUid: "dr_psych_1",
+      role: "PRIMARY",
+      issuedByUid: "server-coordinator",
+      nowMs,
+    });
+    const secondarySession = await issueReviewerSession({
+      store,
+      ownerUid: userId,
+      reviewId: streamResult.reviewId,
+      findingId: targetFindingId,
+      reviewerUid: "dr_biostat_2",
+      role: "SECONDARY",
+      issuedByUid: "server-coordinator",
+      nowMs,
+    });
+
+    // 2. Unauthenticated or client-override attempts MUST fail closed
     await assert.rejects(
       () =>
         submitServerHumanAdjudication({
           store,
-          userId,
+          ownerUid: userId,
+          authenticatedActorUid: "",
+          appCheckVerified: true,
+          sessionId: primarySession.sessionId,
+          nonce: `nonce_unauth_${nowMs}`,
+          idempotencyKey: `idem_unauth_${nowMs}`,
           reviewId: streamResult.reviewId,
           findingId: targetFindingId,
-          primaryReviewerUid: "dr_psych_1",
-          secondaryReviewerUid: "dr_psych_1",
-          primaryCoiStatement: "No competing interests.",
-          secondaryCoiStatement: "No competing interests.",
-          hasDisqualifyingCoi: false,
-          rationale: "Duplicate reviewer test must fail.",
-          targetState: "HUMAN_CONFIRMED",
-          promoteReviewToExpertCalibrated: false,
+          rationale: "Unauthenticated attempt must fail immediately.",
           signerConfig: { privateKeyPem: privateKey, keyId: "emu-key-v1" },
           nowMs,
         }),
-      /REVIEWER_INDEPENDENCE_VIOLATION/
+      /UNAUTHENTICATED/
+    );
+    await assert.rejects(
+      () =>
+        submitServerHumanAdjudication({
+          store,
+          ownerUid: userId,
+          authenticatedActorUid: "dr_psych_1",
+          appCheckVerified: true,
+          sessionId: primarySession.sessionId,
+          nonce: `nonce_override_${nowMs}`,
+          idempotencyKey: `idem_override_${nowMs}`,
+          reviewId: streamResult.reviewId,
+          findingId: targetFindingId,
+          rationale: "Attempting client policy override must fail.",
+          requireDoubleReviewOverride: false,
+          signerConfig: { privateKeyPem: privateKey, keyId: "emu-key-v1" },
+          nowMs,
+        }),
+      /CLIENT_POLICY_OVERRIDE_FORBIDDEN/
     );
 
-    // 2. Two independent verified expert reviewers with COI declarations succeed and create immutable v2 review
-    const adjResult = await submitServerHumanAdjudication({
+    // 3. Primary reviewer step -> AWAITING_SECOND_REVIEWER (not promoted yet)
+    const step1 = await submitServerHumanAdjudication({
       store,
-      userId,
+      ownerUid: userId,
+      authenticatedActorUid: "dr_psych_1",
+      appCheckVerified: true,
+      sessionId: primarySession.sessionId,
+      nonce: `nonce_step1_${nowMs}`,
+      idempotencyKey: `idem_step1_${nowMs}`,
       reviewId: streamResult.reviewId,
       findingId: targetFindingId,
-      primaryReviewerUid: "dr_psych_1",
-      secondaryReviewerUid: "dr_biostat_2",
-      primaryCoiStatement: "No competing financial or clinical trial allegiance interests.",
-      secondaryCoiStatement: "No competing financial or statistical consulting interests.",
-      hasDisqualifyingCoi: false,
-      rationale: "Independently verified primary outcome 2x2 counts, trial registry NCT09998888, and RoB 2 domains.",
-      targetState: "HUMAN_CONFIRMED",
-      promoteReviewToExpertCalibrated: false,
+      rationale: "Primary psychiatric verification of trial eligibility and outcome scale reporting.",
       signerConfig: { privateKeyPem: privateKey, keyId: "emu-key-v1" },
       nowMs,
     });
+    assert.equal(step1.status, "AWAITING_SECOND_REVIEWER");
+    assert.equal(step1.promotedEvidenceState, null);
+
+    // 4. Secondary independent biostatistician step -> completes quorum & creates immutable v2 review
+    const adjResult = await submitServerHumanAdjudication({
+      store,
+      ownerUid: userId,
+      authenticatedActorUid: "dr_biostat_2",
+      appCheckVerified: true,
+      sessionId: secondarySession.sessionId,
+      nonce: `nonce_step2_${nowMs}`,
+      idempotencyKey: `idem_step2_${nowMs}`,
+      reviewId: streamResult.reviewId,
+      findingId: targetFindingId,
+      approved: true,
+      disagreementResolved: true,
+      rationale: "Secondary independent biostatistical verification of 2x2 counts and RoB domains.",
+      signerConfig: { privateKeyPem: privateKey, keyId: "emu-key-v1" },
+      nowMs: nowMs + 100,
+    });
+    assert.equal(adjResult.status, "HUMAN_ADJUDICATION_RECORDED");
     assert.equal(adjResult.promotedEvidenceState, "HUMAN_CONFIRMED");
     assert.equal(adjResult.revisionVersion, 2);
     const v2Doc = await db.doc(`users/${userId}/reviews/${adjResult.newReviewVersionId}`).get();
     assert.equal(v2Doc.exists, true);
+    assert.equal(v2Doc.data().validationStatus, "ADJUDICATED_WITH_CAVEATS");
     const v2Findings = JSON.parse(v2Doc.data().structuredFindingsJson);
     const promotedFinding = v2Findings.find((f) => f.id === targetFindingId);
     assert.equal(promotedFinding.evidenceState, "HUMAN_CONFIRMED");

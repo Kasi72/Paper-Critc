@@ -118,9 +118,9 @@ object DossierFormattingEngine {
 
     if (stripInternalTags) {
       // Remove duplicate internal metadata lines parsed by PaperReviewRubric
-      text = text.replace(Regex("""(?m)^\[6-AXIS CALIBRATED SCORECARD:[^\n]*\]\s*\n?"""), "")
+      text = text.replace(Regex("""(?m)^\[6-AXIS (?:CALIBRATED|SCREENING|PROVISIONAL) SCORECARD:[^\n]*\]\s*\n?"""), "")
       text = text.replace(Regex("""(?m)^\[RUBRIC:[A-Za-z]+\][^\n]*\n?"""), "")
-      text = text.replace(Regex("""(?m)^\[CONFIDENCE:\d/5\]\s*\n?"""), "")
+      text = text.replace(Regex("""(?m)^\[CONFIDENCE:\d/5\][^\n]*\n?"""), "")
     }
 
     // Replace common LaTeX commands with clean Unicode mathematical symbols

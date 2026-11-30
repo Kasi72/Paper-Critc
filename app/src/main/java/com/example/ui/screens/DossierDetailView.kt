@@ -17,6 +17,8 @@ import androidx.compose.foundation.horizontalScroll
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.layout.ExperimentalLayoutApi
+import androidx.compose.foundation.layout.FlowRow
 import androidx.compose.foundation.layout.PaddingValues
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
@@ -277,6 +279,7 @@ fun OutputTabScreen(
   )
 }
 
+@OptIn(ExperimentalLayoutApi::class)
 @Composable
 fun DossierDetailView(
   review: PaperReview,
@@ -358,8 +361,22 @@ fun DossierDetailView(
     )
   }
 
+  val tabRubric = remember(
+    review.id,
+    review.credibilityScore,
+    review.methodologyScore,
+    review.significanceScore,
+    review.clarityScore,
+    review.originalityScore,
+    review.mathRigorScore,
+    review.reproducibilityScore,
+    review.verdict,
+    review.scoreStatus
+  ) {
+    review.toRubric()
+  }
   val sectionTabs = listOf(
-    IosSubTabEntry("Rubric", Icons.Default.Gavel, if (review.isUnassessed()) "N/A" else "${review.credibilityScore}%"),
+    IosSubTabEntry("Rubric", Icons.Default.Gavel, if (!tabRubric.isAssessed) "N/A" else "${tabRubric.overallCredibilityScore}%"),
     IosSubTabEntry("Red/Blue", Icons.Default.Security, "01a–03c"),
     IosSubTabEntry("Quant", Icons.Default.Functions, "01e/02a"),
     IosSubTabEntry("Editor", Icons.Default.EditNote, "08b/09c"),
@@ -432,19 +449,19 @@ fun DossierDetailView(
     // Top Dossier Verdict Card (Sharp iOS Squircle Card)
     item {
       IosGroupedCard {
-        Row(
+        Column(
           modifier = Modifier.fillMaxWidth(),
-          horizontalArrangement = Arrangement.SpaceBetween,
-          verticalAlignment = Alignment.CenterVertically
+          verticalArrangement = Arrangement.spacedBy(8.dp)
         ) {
           Row(
+            modifier = Modifier.fillMaxWidth(),
             verticalAlignment = Alignment.CenterVertically,
-            horizontalArrangement = Arrangement.spacedBy(7.dp)
+            horizontalArrangement = Arrangement.spacedBy(8.dp)
           ) {
             val backShape = SquircleShape(cornerRadius = 8.dp, smoothing = 0.88f)
             Box(
               modifier = Modifier
-                .size(34.dp)
+                .size(38.dp)
                 .clip(backShape)
                 .background(CupertinoBlue.copy(alpha = 0.12f))
                 .border(0.6.dp, CupertinoBlue.copy(alpha = 0.30f), backShape)
@@ -456,7 +473,7 @@ fun DossierDetailView(
                 imageVector = Icons.AutoMirrored.Filled.ArrowBack,
                 contentDescription = "New Analysis",
                 tint = CupertinoBlue,
-                modifier = Modifier.size(17.dp)
+                modifier = Modifier.size(18.dp)
               )
             }
             val headerRefereeDecision = remember(review.id, review.refereeDecision) {
@@ -475,11 +492,21 @@ fun DossierDetailView(
                 review.verdict
               }
             }
-            VerdictSquircleBadge(decision = effectiveHeaderVerdict)
-            TrackSquircleBadge(isEmpirical = review.isEmpirical)
+            FlowRow(
+              modifier = Modifier.weight(1f),
+              horizontalArrangement = Arrangement.spacedBy(6.dp),
+              verticalArrangement = Arrangement.spacedBy(4.dp)
+            ) {
+              VerdictSquircleBadge(decision = effectiveHeaderVerdict)
+              TrackSquircleBadge(isEmpirical = review.isEmpirical)
+            }
           }
 
-          Row(horizontalArrangement = Arrangement.spacedBy(0.dp)) {
+          Row(
+            modifier = Modifier.fillMaxWidth(),
+            horizontalArrangement = Arrangement.End,
+            verticalAlignment = Alignment.CenterVertically
+          ) {
             IconButton(
               onClick = { showDossierSearch = !showDossierSearch },
               modifier = Modifier.testTag("dossier_search_toggle_button")
@@ -853,8 +880,15 @@ fun DossierDetailView(
               fontWeight = FontWeight.Bold,
               color = CupertinoRed
             )
+            val bannerScoreStatus = remember(review.id, review.scoreStatus, review.verdict, review.credibilityScore) {
+              PaperReviewRubric.resolveScoreStatus(review)
+            }
             Text(
-              text = "Automated screening and bounded verification checks only. Calibrated numeric scores (1-10 and 0-100) are withheld until authenticated human expert adjudication is verified on the server.",
+              text = if (bannerScoreStatus == ScoreStatus.AI_PROVISIONAL) {
+                "Automated AI screening and deterministic forensic checks only. Numeric rubric scores below are AI-provisional estimates — independent human peer review is required for formal certification."
+              } else {
+                "Automated screening and bounded verification checks only. Calibrated numeric scores (1-10 and 0-100) are withheld until authenticated human expert adjudication is verified on the server."
+              },
               style = MaterialTheme.typography.labelSmall,
               fontSize = 10.sp,
               color = MaterialTheme.colorScheme.onSurface
@@ -1059,14 +1093,18 @@ fun DossierDetailView(
                 fontFamily = JetBrainsMonoFamily,
                 fontSize = 9.sp,
                 fontWeight = FontWeight.Bold,
-                color = auditHeaderColor
+                color = auditHeaderColor,
+                modifier = Modifier.weight(1f)
               )
+              Spacer(modifier = Modifier.width(8.dp))
               Text(
                 text = if (showProvenanceDetails) "Hide ▲" else "Inspect ▼",
                 style = MaterialTheme.typography.labelSmall,
                 fontSize = 10.sp,
                 fontWeight = FontWeight.Bold,
-                color = CupertinoBlue
+                color = CupertinoBlue,
+                maxLines = 1,
+                softWrap = false
               )
             }
             if (showProvenanceDetails) {
@@ -1222,22 +1260,112 @@ fun DossierDetailView(
 
         Spacer(modifier = Modifier.height(10.dp))
 
-        val rubric = remember(review.id, review.editorNote, review.credibilityScore, review.verdict, review.scoreStatus) {
+        val rubric = remember(
+          review.id,
+          review.editorNote,
+          review.credibilityScore,
+          review.methodologyScore,
+          review.significanceScore,
+          review.clarityScore,
+          review.originalityScore,
+          review.mathRigorScore,
+          review.reproducibilityScore,
+          review.verdict,
+          review.scoreStatus
+        ) {
           review.toRubric()
         }
-        Row(
+        val headerScoreStatus = remember(review.id, review.scoreStatus, review.verdict, review.credibilityScore) {
+          PaperReviewRubric.resolveScoreStatus(review)
+        }
+        Column(
           modifier = Modifier.fillMaxWidth(),
-          verticalAlignment = Alignment.CenterVertically,
-          horizontalArrangement = Arrangement.spacedBy(10.dp)
+          verticalArrangement = Arrangement.spacedBy(10.dp)
         ) {
-          IosCredibilityArcGauge(
-            score = rubric.overallCredibilityScore,
-            label = "CREDIBILITY",
-            size = 76.dp,
-            isAssessed = rubric.isAssessed
-          )
+          Row(
+            modifier = Modifier.fillMaxWidth(),
+            verticalAlignment = Alignment.CenterVertically,
+            horizontalArrangement = Arrangement.spacedBy(12.dp)
+          ) {
+            IosCredibilityArcGauge(
+              score = rubric.overallCredibilityScore,
+              label = if (headerScoreStatus == ScoreStatus.AI_PROVISIONAL) "PROVISIONAL" else "CREDIBILITY",
+              size = 78.dp,
+              isAssessed = rubric.isAssessed
+            )
+            Column(
+              modifier = Modifier.weight(1f),
+              verticalArrangement = Arrangement.spacedBy(6.dp)
+            ) {
+              Text(
+                text = when {
+                  rubric.isAssessed && headerScoreStatus == ScoreStatus.AI_PROVISIONAL ->
+                    "AI PROVISIONAL COMPOSITE"
+                  rubric.isAssessed -> "WEIGHTED CREDIBILITY SCORE"
+                  headerScoreStatus == ScoreStatus.SCREENING_SIGNAL -> "AUTOMATED SCREENING ONLY"
+                  else -> "NOT ASSESSED (READINESS BLOCKED)"
+                },
+                style = MaterialTheme.typography.labelSmall,
+                fontFamily = JetBrainsMonoFamily,
+                fontSize = 9.5.sp,
+                fontWeight = FontWeight.ExtraBold,
+                color = if (rubric.isAssessed) CupertinoBlue else CupertinoAmber
+              )
+              FlowRow(
+                horizontalArrangement = Arrangement.spacedBy(6.dp),
+                verticalArrangement = Arrangement.spacedBy(4.dp)
+              ) {
+                Box(
+                  modifier = Modifier
+                    .clip(SquircleShape(cornerRadius = 6.dp, smoothing = 0.88f))
+                    .background(CupertinoIndigo.copy(alpha = 0.12f))
+                    .padding(horizontal = 8.dp, vertical = 3.dp)
+                ) {
+                  Text(
+                    text = "SCI ${rubric.refereeConfidence}/5",
+                    style = MaterialTheme.typography.labelSmall,
+                    fontFamily = JetBrainsMonoFamily,
+                    fontWeight = FontWeight.Bold,
+                    color = CupertinoIndigo,
+                    maxLines = 1,
+                    softWrap = false
+                  )
+                }
+                Box(
+                  modifier = Modifier
+                    .clip(SquircleShape(cornerRadius = 6.dp, smoothing = 0.88f))
+                    .background(CupertinoGreen.copy(alpha = 0.12f))
+                    .padding(horizontal = 8.dp, vertical = 3.dp)
+                ) {
+                  Text(
+                    text = "EXT ${rubric.extractionConfidence}/5",
+                    style = MaterialTheme.typography.labelSmall,
+                    fontFamily = JetBrainsMonoFamily,
+                    fontWeight = FontWeight.Bold,
+                    color = CupertinoGreen,
+                    maxLines = 1,
+                    softWrap = false
+                  )
+                }
+              }
+              Text(
+                text = when {
+                  rubric.isAssessed && headerScoreStatus == ScoreStatus.AI_PROVISIONAL ->
+                    "Weighted 6-axis AI estimate (${rubric.overallCredibilityScore}/100)"
+                  rubric.isAssessed -> "Calibrated 6-axis composite (${rubric.overallCredibilityScore}/100)"
+                  headerScoreStatus == ScoreStatus.SCREENING_SIGNAL ->
+                    "Legacy screening record (re-run paper for scored rubric)"
+                  else -> "Insufficient readable text for quantitative rubric"
+                },
+                style = MaterialTheme.typography.labelSmall,
+                fontSize = 10.sp,
+                color = MaterialTheme.colorScheme.onSurfaceVariant
+              )
+            }
+          }
+
           Column(
-            modifier = Modifier.weight(1f),
+            modifier = Modifier.fillMaxWidth(),
             verticalArrangement = Arrangement.spacedBy(6.dp)
           ) {
             Row(
@@ -1285,7 +1413,7 @@ fun DossierDetailView(
                 modifier = Modifier.weight(1f)
               )
               IosScorePill(
-                label = "REPRODUCIBLE",
+                label = "REPRODUCIBILITY",
                 score = rubric.reproducibility,
                 max = 10,
                 isAssessed = rubric.isAssessed,
@@ -1394,14 +1522,20 @@ fun DossierDetailView(
                         text = hit.sectionTitle,
                         style = MaterialTheme.typography.labelMedium,
                         fontWeight = FontWeight.Bold,
-                        color = CupertinoBlue
+                        color = CupertinoBlue,
+                        modifier = Modifier.weight(1f),
+                        maxLines = 1,
+                        overflow = TextOverflow.Ellipsis
                       )
+                      Spacer(modifier = Modifier.width(8.dp))
                       Text(
                         text = "${hit.matchCount} hit${if (hit.matchCount == 1) "" else "s"}",
                         style = MaterialTheme.typography.labelSmall,
                         fontFamily = JetBrainsMonoFamily,
                         fontWeight = FontWeight.Bold,
-                        color = CupertinoIndigo
+                        color = CupertinoIndigo,
+                        maxLines = 1,
+                        softWrap = false
                       )
                     }
                     Text(
@@ -1985,6 +2119,7 @@ private fun MultiTurnGeminiChatbotCard(
       verticalAlignment = Alignment.CenterVertically
     ) {
       Row(
+        modifier = Modifier.weight(1f),
         verticalAlignment = Alignment.CenterVertically,
         horizontalArrangement = Arrangement.spacedBy(8.dp)
       ) {
@@ -2310,7 +2445,10 @@ fun VerdictSquircleBadge(decision: String) {
       style = MaterialTheme.typography.labelSmall,
       fontSize = 10.sp,
       fontWeight = FontWeight.ExtraBold,
-      color = textColor
+      color = textColor,
+      maxLines = 1,
+      softWrap = false,
+      overflow = TextOverflow.Ellipsis
     )
   }
 }
@@ -2332,7 +2470,9 @@ private fun TrackSquircleBadge(isEmpirical: Boolean) {
       style = MaterialTheme.typography.labelSmall,
       fontSize = 9.5.sp,
       fontWeight = FontWeight.Bold,
-      color = CupertinoIndigo
+      color = CupertinoIndigo,
+      maxLines = 1,
+      softWrap = false
     )
   }
 }
@@ -2354,17 +2494,19 @@ private fun IosScorePill(
         depth = 2.4.dp,
         cavityColor = palette.surfaceRecessed
       )
-      .padding(vertical = 8.dp, horizontal = 5.dp),
+      .padding(vertical = 8.dp, horizontal = 4.dp),
     horizontalAlignment = Alignment.CenterHorizontally
   ) {
     Text(
       text = label,
       style = MaterialTheme.typography.labelSmall,
-      fontSize = 8.5.sp,
-      letterSpacing = 0.35.sp,
+      fontSize = 8.sp,
+      letterSpacing = 0.15.sp,
       fontWeight = FontWeight.Bold,
       color = if (isPrimary) CupertinoBlue else MaterialTheme.colorScheme.onSurfaceVariant,
-      maxLines = 1
+      maxLines = 1,
+      softWrap = false,
+      overflow = TextOverflow.Ellipsis
     )
     Spacer(modifier = Modifier.height(2.dp))
     Text(
@@ -2372,6 +2514,8 @@ private fun IosScorePill(
       style = MaterialTheme.typography.titleSmall,
       fontFamily = JetBrainsMonoFamily,
       fontWeight = FontWeight.ExtraBold,
+      maxLines = 1,
+      softWrap = false,
       color = when {
         !isAssessed -> CupertinoAmber
         isPrimary -> CupertinoBlue
@@ -2409,6 +2553,8 @@ private fun RefereeDimensionBreakdownCard(review: PaperReview) {
       verticalAlignment = Alignment.CenterVertically
     ) {
       val rubricStatusLabel = when {
+        rubric.isAssessed && resolvedScoreStatus == ScoreStatus.AI_PROVISIONAL ->
+          "AI PROVISIONAL ${rubric.overallCredibilityScore}/100"
         rubric.isAssessed -> "WEIGHTED ${rubric.overallCredibilityScore}/100"
         resolvedScoreStatus == ScoreStatus.SCREENING_SIGNAL -> "SCREENING SIGNAL (SCORE WITHHELD)"
         else -> "NOT ASSESSED (READINESS BLOCKED)"
@@ -2419,8 +2565,11 @@ private fun RefereeDimensionBreakdownCard(review: PaperReview) {
         fontFamily = JetBrainsMonoFamily,
         fontWeight = FontWeight.Bold,
         color = if (rubric.isAssessed) CupertinoBlue else CupertinoAmber,
-        modifier = Modifier.testTag("rubric_score_status_label")
+        modifier = Modifier
+          .weight(1f)
+          .testTag("rubric_score_status_label")
       )
+      Spacer(modifier = Modifier.width(8.dp))
       Row(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
         Box(
           modifier = Modifier
@@ -2433,7 +2582,9 @@ private fun RefereeDimensionBreakdownCard(review: PaperReview) {
             style = MaterialTheme.typography.labelSmall,
             fontFamily = JetBrainsMonoFamily,
             fontWeight = FontWeight.Bold,
-            color = CupertinoIndigo
+            color = CupertinoIndigo,
+            maxLines = 1,
+            softWrap = false
           )
         }
         Box(
@@ -2447,7 +2598,9 @@ private fun RefereeDimensionBreakdownCard(review: PaperReview) {
             style = MaterialTheme.typography.labelSmall,
             fontFamily = JetBrainsMonoFamily,
             fontWeight = FontWeight.Bold,
-            color = CupertinoGreen
+            color = CupertinoGreen,
+            maxLines = 1,
+            softWrap = false
           )
         }
       }
@@ -2794,15 +2947,21 @@ private fun StructuredReportBlocksColumn(
                 fontFamily = JetBrainsMonoFamily,
                 fontSize = (9.5f * textScale).sp,
                 fontWeight = FontWeight.Bold,
-                color = CupertinoIndigo
+                color = CupertinoIndigo,
+                modifier = Modifier.weight(1f),
+                maxLines = 1,
+                overflow = TextOverflow.Ellipsis
               )
+              Spacer(modifier = Modifier.width(8.dp))
               Text(
                 text = "${block.rows.size} DIAGNOSTIC CHECKS",
                 style = MaterialTheme.typography.labelSmall,
                 fontFamily = JetBrainsMonoFamily,
                 fontSize = (9f * textScale).sp,
                 fontWeight = FontWeight.Bold,
-                color = MaterialTheme.colorScheme.onSurfaceVariant
+                color = MaterialTheme.colorScheme.onSurfaceVariant,
+                maxLines = 1,
+                softWrap = false
               )
             }
 
@@ -2857,6 +3016,7 @@ private fun StructuredReportBlocksColumn(
                     modifier = Modifier.weight(1f)
                   )
                   if (statusRaw.isNotBlank()) {
+                    Spacer(modifier = Modifier.width(8.dp))
                     val statusPill = SquircleShape(cornerRadius = 4.dp, smoothing = 0.88f)
                     Box(
                       modifier = Modifier
@@ -2870,7 +3030,9 @@ private fun StructuredReportBlocksColumn(
                         fontFamily = JetBrainsMonoFamily,
                         fontSize = (9f * textScale).sp,
                         fontWeight = FontWeight.Bold,
-                        color = Color.White
+                        color = Color.White,
+                        maxLines = 1,
+                        softWrap = false
                       )
                     }
                   }
@@ -2956,6 +3118,7 @@ private fun AuthorRevisionNotesCard(
   }
 }
 
+@OptIn(ExperimentalLayoutApi::class)
 @Composable
 private fun EvidenceLedgerCard(
   findings: List<ReviewFinding>,
@@ -3002,9 +3165,13 @@ private fun EvidenceLedgerCard(
           Row(
             modifier = Modifier.fillMaxWidth(),
             horizontalArrangement = Arrangement.SpaceBetween,
-            verticalAlignment = Alignment.CenterVertically
+            verticalAlignment = Alignment.Top
           ) {
-            Row(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+            FlowRow(
+              modifier = Modifier.weight(1f),
+              horizontalArrangement = Arrangement.spacedBy(6.dp),
+              verticalArrangement = Arrangement.spacedBy(4.dp)
+            ) {
               Box(
                 modifier = Modifier
                   .clip(SquircleShape(cornerRadius = 4.dp, smoothing = 0.88f))
@@ -3017,7 +3184,9 @@ private fun EvidenceLedgerCard(
                   fontFamily = JetBrainsMonoFamily,
                   fontSize = 9.sp,
                   fontWeight = FontWeight.Bold,
-                  color = Color.White
+                  color = Color.White,
+                  maxLines = 1,
+                  softWrap = false
                 )
               }
               Box(
@@ -3032,7 +3201,9 @@ private fun EvidenceLedgerCard(
                   fontFamily = JetBrainsMonoFamily,
                   fontSize = 9.sp,
                   fontWeight = FontWeight.Bold,
-                  color = Color.White
+                  color = Color.White,
+                  maxLines = 1,
+                  softWrap = false
                 )
               }
               if (finding.reportingStatus == "NOT_ASSESSABLE_FROM_SUPPLIED_MATERIAL") {
@@ -3049,13 +3220,16 @@ private fun EvidenceLedgerCard(
                     fontFamily = JetBrainsMonoFamily,
                     fontSize = 9.sp,
                     fontWeight = FontWeight.Bold,
-                    color = Color.White
+                    color = Color.White,
+                    maxLines = 1,
+                    softWrap = false
                   )
                 }
               }
             }
             val pageNum = finding.supportingEvidence.firstOrNull()?.pageNumber ?: 0
             if (pageNum > 0 || finding.supportingEvidence.isNotEmpty() || finding.counterEvidence.isNotEmpty()) {
+              Spacer(modifier = Modifier.width(6.dp))
               Box(
                 modifier = Modifier
                   .clip(SquircleShape(cornerRadius = 5.dp, smoothing = 0.88f))
@@ -3070,7 +3244,9 @@ private fun EvidenceLedgerCard(
                   fontFamily = JetBrainsMonoFamily,
                   fontSize = 9.5.sp,
                   fontWeight = FontWeight.Bold,
-                  color = CupertinoBlue
+                  color = CupertinoBlue,
+                  maxLines = 1,
+                  softWrap = false
                 )
               }
             }

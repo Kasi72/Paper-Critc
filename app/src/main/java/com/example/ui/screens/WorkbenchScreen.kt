@@ -1362,6 +1362,8 @@ fun WorkbenchScreen(
                   val isCompletedUnassessed = pipelineState.review.isUnassessed()
                   Text(
                     text = when {
+                      !isCompletedUnassessed && completedScoreStatus == com.example.data.model.ScoreStatus.AI_PROVISIONAL ->
+                        "OUTPUT READY • PROVISIONAL ${pipelineState.review.credibilityScore}/100"
                       !isCompletedUnassessed -> "OUTPUT READY • SCORE ${pipelineState.review.credibilityScore}/100"
                       completedScoreStatus == com.example.data.model.ScoreStatus.SCREENING_SIGNAL ->
                         "SCREENING COMPLETE • SCORE WITHHELD"

@@ -7,14 +7,18 @@ import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.layout.ExperimentalLayoutApi
+import androidx.compose.foundation.layout.FlowRow
 import androidx.compose.foundation.layout.PaddingValues
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
+import androidx.compose.foundation.layout.heightIn
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
+import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.items
 import androidx.compose.material.icons.Icons
@@ -47,6 +51,7 @@ import androidx.compose.material.icons.filled.Tune
 import androidx.compose.material.icons.filled.ViewCompact
 import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.CircularProgressIndicator
+import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
 import androidx.compose.material3.LinearProgressIndicator
@@ -105,6 +110,7 @@ import com.example.util.PdfReportExporter
 import kotlin.math.abs
 import kotlinx.coroutines.launch
 
+@OptIn(ExperimentalLayoutApi::class)
 @Composable
 fun ArchiveScreen(
   archiveState: ArchiveUiState,
@@ -363,11 +369,12 @@ fun ArchiveScreen(
                   Row(
                     modifier = Modifier.fillMaxWidth(),
                     horizontalArrangement = Arrangement.SpaceBetween,
-                    verticalAlignment = Alignment.CenterVertically
+                    verticalAlignment = Alignment.Top
                   ) {
-                    Row(
-                      verticalAlignment = Alignment.CenterVertically,
-                      horizontalArrangement = Arrangement.spacedBy(5.dp)
+                    FlowRow(
+                      modifier = Modifier.weight(1f),
+                      horizontalArrangement = Arrangement.spacedBy(5.dp),
+                      verticalArrangement = Arrangement.spacedBy(4.dp)
                     ) {
                       val cardRefereeDecision = com.example.data.ai.referee.RefereeDecision.fromNameOrNull(itemReview.refereeDecision)
                       val effectiveCardVerdict = if (cardRefereeDecision != null) {
@@ -397,7 +404,9 @@ fun ArchiveScreen(
                             fontFamily = JetBrainsMonoFamily,
                             fontSize = 8.5.sp,
                             fontWeight = FontWeight.Bold,
-                            color = CupertinoGreen
+                            color = CupertinoGreen,
+                            maxLines = 1,
+                            softWrap = false
                           )
                         }
                       }
@@ -416,86 +425,45 @@ fun ArchiveScreen(
                             fontFamily = JetBrainsMonoFamily,
                             fontSize = 8.5.sp,
                             fontWeight = FontWeight.Bold,
-                            color = CupertinoAmber
+                            color = CupertinoAmber,
+                            maxLines = 1,
+                            softWrap = false
                           )
                         }
                       }
                     }
 
-                    Row(
-                      verticalAlignment = Alignment.CenterVertically,
-                      horizontalArrangement = Arrangement.spacedBy(4.dp)
+                    Spacer(modifier = Modifier.width(8.dp))
+
+                    val itemRubric = itemReview.toRubric()
+                    val isItemUnassessed = !itemRubric.isAssessed
+                    val itemScoreStatus = com.example.data.model.PaperReviewRubric.resolveScoreStatus(itemReview)
+                    Box(
+                      modifier = Modifier
+                        .neuRecessed(
+                          cornerRadius = 10.dp,
+                          depth = 2.dp,
+                          cavityColor = LocalNeumorphicPalette.current.surfaceRecessed
+                        )
+                        .padding(horizontal = 9.dp, vertical = 4.5.dp)
                     ) {
-                      val isItemUnassessed = itemReview.isUnassessed()
-                      val itemScoreStatus = com.example.data.model.PaperReviewRubric.resolveScoreStatus(itemReview)
-                      Box(
-                        modifier = Modifier
-                          .neuRecessed(
-                            cornerRadius = 10.dp,
-                            depth = 2.dp,
-                            cavityColor = LocalNeumorphicPalette.current.surfaceRecessed
-                          )
-                          .padding(horizontal = 9.dp, vertical = 4.5.dp)
-                      ) {
-                        Text(
-                          text = when {
-                            !isItemUnassessed -> "${itemReview.credibilityScore}/100"
-                            itemScoreStatus == com.example.data.model.ScoreStatus.SCREENING_SIGNAL -> "SIGNAL"
-                            else -> "N/A"
-                          },
-                          fontFamily = JetBrainsMonoFamily,
-                          style = MaterialTheme.typography.labelSmall,
-                          fontWeight = FontWeight.ExtraBold,
-                          color = if (isItemUnassessed) CupertinoAmber else CupertinoBlue
-                        )
-                      }
-                      IconButton(
-                        onClick = {
-                          if (exportingReviewId == null) {
-                            exportingReviewId = itemReview.id
-                            scope.launch {
-                              val res = PdfReportExporter.exportAndSharePdf(context, itemReview)
-                              exportingReviewId = null
-                              res.onFailure { err ->
-                                Toast.makeText(
-                                  context,
-                                  "PDF export failed: ${err.localizedMessage}",
-                                  Toast.LENGTH_SHORT
-                                ).show()
-                              }
-                            }
-                          }
+                      Text(
+                        text = when {
+                          !isItemUnassessed -> "${itemRubric.overallCredibilityScore}/100"
+                          itemScoreStatus == com.example.data.model.ScoreStatus.SCREENING_SIGNAL -> "SIGNAL"
+                          else -> "N/A"
                         },
-                        enabled = exportingReviewId != itemReview.id,
-                        modifier = Modifier.testTag("archive_share_pdf_${itemReview.id}")
-                      ) {
-                        Icon(
-                          imageVector = Icons.Default.PictureAsPdf,
-                          contentDescription = "Share PDF Report",
-                          tint = CupertinoRed
-                        )
-                      }
-                      IconButton(onClick = { onToggleBookmark(itemReview) }) {
-                        Icon(
-                          imageVector = if (itemReview.bookmarked) Icons.Default.Bookmark else Icons.Default.BookmarkBorder,
-                          contentDescription = "Bookmark",
-                          tint = if (itemReview.bookmarked) CupertinoBlue else MaterialTheme.colorScheme.onSurfaceVariant
-                        )
-                      }
-                      IconButton(
-                        onClick = { pendingDeleteReview = itemReview },
-                        modifier = Modifier.testTag("archive_delete_${itemReview.id}")
-                      ) {
-                        Icon(
-                          imageVector = Icons.Default.DeleteOutline,
-                          contentDescription = "Delete",
-                          tint = CupertinoRed
-                        )
-                      }
+                        fontFamily = JetBrainsMonoFamily,
+                        style = MaterialTheme.typography.labelSmall,
+                        fontWeight = FontWeight.ExtraBold,
+                        color = if (isItemUnassessed) CupertinoAmber else CupertinoBlue,
+                        maxLines = 1,
+                        softWrap = false
+                      )
                     }
                   }
 
-                  Spacer(modifier = Modifier.height(6.dp))
+                  Spacer(modifier = Modifier.height(8.dp))
 
                   Text(
                     text = DossierFormattingEngine.normalizeTitle(itemReview.title),
@@ -514,7 +482,9 @@ fun ArchiveScreen(
                       venue = itemReview.venueOrCitation
                     ),
                     style = MaterialTheme.typography.labelSmall,
-                    color = MaterialTheme.colorScheme.onSurfaceVariant
+                    color = MaterialTheme.colorScheme.onSurfaceVariant,
+                    maxLines = 2,
+                    overflow = TextOverflow.Ellipsis
                   )
 
                   Spacer(modifier = Modifier.height(6.dp))
@@ -526,6 +496,132 @@ fun ArchiveScreen(
                     maxLines = 2,
                     overflow = TextOverflow.Ellipsis
                   )
+
+                  Spacer(modifier = Modifier.height(10.dp))
+                  HorizontalDivider(color = MaterialTheme.colorScheme.outlineVariant.copy(alpha = 0.35f))
+                  Spacer(modifier = Modifier.height(6.dp))
+
+                  Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    horizontalArrangement = Arrangement.SpaceBetween,
+                    verticalAlignment = Alignment.CenterVertically
+                  ) {
+                    Row(
+                      verticalAlignment = Alignment.CenterVertically,
+                      horizontalArrangement = Arrangement.spacedBy(8.dp)
+                    ) {
+                      val pdfPillShape = SquircleShape(cornerRadius = 9.dp, smoothing = 0.88f)
+                      Row(
+                        modifier = Modifier
+                          .heightIn(min = 40.dp)
+                          .clip(pdfPillShape)
+                          .background(CupertinoBlue.copy(alpha = 0.10f))
+                          .border(0.6.dp, CupertinoBlue.copy(alpha = 0.28f), pdfPillShape)
+                          .clickable(enabled = exportingReviewId != itemReview.id) {
+                            if (exportingReviewId == null) {
+                              exportingReviewId = itemReview.id
+                              scope.launch {
+                                val res = PdfReportExporter.exportAndSharePdf(context, itemReview)
+                                exportingReviewId = null
+                                res.onFailure { err ->
+                                  Toast.makeText(
+                                    context,
+                                    "PDF export failed: ${err.localizedMessage}",
+                                    Toast.LENGTH_SHORT
+                                  ).show()
+                                }
+                              }
+                            }
+                          }
+                          .padding(horizontal = 10.dp, vertical = 8.dp)
+                          .testTag("archive_share_pdf_${itemReview.id}"),
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.spacedBy(5.dp)
+                      ) {
+                        if (exportingReviewId == itemReview.id) {
+                          CircularProgressIndicator(
+                            modifier = Modifier.size(14.dp),
+                            strokeWidth = 2.dp,
+                            color = CupertinoBlue
+                          )
+                        } else {
+                          Icon(
+                            imageVector = Icons.Default.PictureAsPdf,
+                            contentDescription = "Share PDF Report",
+                            tint = CupertinoBlue,
+                            modifier = Modifier.size(16.dp)
+                          )
+                        }
+                        Text(
+                          text = "PDF",
+                          style = MaterialTheme.typography.labelSmall,
+                          fontWeight = FontWeight.Bold,
+                          color = CupertinoBlue,
+                          maxLines = 1,
+                          softWrap = false
+                        )
+                      }
+
+                      val starPillShape = SquircleShape(cornerRadius = 9.dp, smoothing = 0.88f)
+                      val starTint = if (itemReview.bookmarked) CupertinoBlue else MaterialTheme.colorScheme.onSurfaceVariant
+                      Row(
+                        modifier = Modifier
+                          .heightIn(min = 40.dp)
+                          .clip(starPillShape)
+                          .background(starTint.copy(alpha = 0.10f))
+                          .border(0.6.dp, starTint.copy(alpha = 0.28f), starPillShape)
+                          .clickable { onToggleBookmark(itemReview) }
+                          .padding(horizontal = 10.dp, vertical = 8.dp)
+                          .testTag("archive_bookmark_${itemReview.id}"),
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.spacedBy(5.dp)
+                      ) {
+                        Icon(
+                          imageVector = if (itemReview.bookmarked) Icons.Default.Bookmark else Icons.Default.BookmarkBorder,
+                          contentDescription = if (itemReview.bookmarked) "Remove Bookmark" else "Bookmark",
+                          tint = starTint,
+                          modifier = Modifier.size(16.dp)
+                        )
+                        Text(
+                          text = if (itemReview.bookmarked) "Starred" else "Star",
+                          style = MaterialTheme.typography.labelSmall,
+                          fontWeight = FontWeight.Bold,
+                          color = starTint,
+                          maxLines = 1,
+                          softWrap = false
+                        )
+                      }
+                    }
+
+                    val deletePillShape = SquircleShape(cornerRadius = 9.dp, smoothing = 0.88f)
+                    Row(
+                      modifier = Modifier
+                        .heightIn(min = 40.dp)
+                        .clip(deletePillShape)
+                        .background(CupertinoRed.copy(alpha = 0.12f))
+                        .border(0.7.dp, CupertinoRed.copy(alpha = 0.36f), deletePillShape)
+                        .clickable { pendingDeleteReview = itemReview }
+                        .padding(horizontal = 12.dp, vertical = 8.dp)
+                        .testTag("archive_delete_${itemReview.id}"),
+                      verticalAlignment = Alignment.CenterVertically,
+                      horizontalArrangement = Arrangement.spacedBy(5.dp)
+                    ) {
+                      Icon(
+                        imageVector = Icons.Default.DeleteOutline,
+                        contentDescription = "Delete analysis card",
+                        tint = CupertinoRed,
+                        modifier = Modifier.size(16.dp)
+                      )
+                      Text(
+                        text = "Delete",
+                        style = MaterialTheme.typography.labelSmall,
+                        fontWeight = FontWeight.Bold,
+                        color = CupertinoRed,
+                        maxLines = 1,
+                        softWrap = false
+                      )
+                    }
+                  }
                 }
               }
             }
@@ -700,6 +796,7 @@ fun ArchiveScreen(
                     )
                   }
                 }
+                Spacer(modifier = Modifier.width(8.dp))
                 IosSecondarySquircleButton(
                   text = if (isSyncingPortfolio) "Syncing..." else "Sync Now",
                   onClick = onSyncPortfolioNow,

@@ -387,7 +387,7 @@ test("Strict schema & attestation trust boundary: rejects unattested VERIFIED/AD
   await assertFails(attestedRef.update({ serverAttestationJson: "", updatedAt: new Date(Date.now() - 100) }));
   await assertFails(attestedRef.update({ validationStatus: "PROVISIONAL", updatedAt: new Date(Date.now() - 100) }));
 
-  // 1. Reject non-zero client scores (client writes MUST withhold calibrated 1..10 and 0..100 numeric scores)
+  // 1. Reject non-zero client scores when scoreStatus is SCREENING_SIGNAL (and allow valid AI_PROVISIONAL with exact weighted composite)
   await assertFails(
     reviewsCol.doc("bad_client_nonzero_rubric").set(
       buildFullV5ReviewPayload(ALICE_UID, created, {
@@ -401,6 +401,41 @@ test("Strict schema & attestation trust boundary: rejects unattested VERIFIED/AD
       })
     )
   );
+  await assertSucceeds(
+    reviewsCol.doc("ok_client_ai_provisional").set(
+      buildFullV5ReviewPayload(ALICE_UID, created, {
+        scoreStatus: "AI_PROVISIONAL",
+        methodologyScore: 6,
+        significanceScore: 8,
+        clarityScore: 7,
+        originalityScore: 7,
+        mathRigorScore: 5,
+        reproducibilityScore: 4,
+        credibilityScore: 64,
+        scoreValue: 64,
+        compositeScore: 64,
+      })
+    )
+  );
+  // Reject AI_PROVISIONAL when credibilityScore does not match weighted 6-axis composite
+  await assertFails(
+    reviewsCol.doc("bad_ai_provisional_wrong_composite").set(
+      buildFullV5ReviewPayload(ALICE_UID, created, {
+        scoreStatus: "AI_PROVISIONAL",
+        methodologyScore: 6,
+        significanceScore: 8,
+        clarityScore: 7,
+        originalityScore: 7,
+        mathRigorScore: 5,
+        reproducibilityScore: 4,
+        credibilityScore: 92,
+        scoreValue: 92,
+        compositeScore: 92,
+      })
+    )
+  );
+  // Owner can idempotently delete a non-existent/stale review ID without PERMISSION_DENIED
+  await assertSucceeds(reviewsCol.doc("non_existent_stale_review_id").delete());
   await assertFails(
     reviewsCol.doc("bad_not_assessed_wrong_verdict").set(
       buildFullV5ReviewPayload(ALICE_UID, created, {

@@ -706,6 +706,8 @@ object PdfReportExporter {
     val rubric = review.toRubric()
     val resolvedScoreStatus = PaperReviewRubric.resolveScoreStatus(review)
     val scoreSummary = when {
+      rubric.isAssessed && resolvedScoreStatus == ScoreStatus.AI_PROVISIONAL ->
+        "AI Provisional Score: ${rubric.overallCredibilityScore}/100"
       rubric.isAssessed -> "Weighted Score: ${rubric.overallCredibilityScore}/100"
       resolvedScoreStatus == ScoreStatus.SCREENING_SIGNAL -> "Score: Withheld (Automated Screening Only)"
       else -> "Score: Not Assessed"
@@ -1803,7 +1805,7 @@ object PdfReportExporter {
     val subScoreText = when {
       !rubric.isAssessed && resolvedScoreStatus == ScoreStatus.SCREENING_SIGNAL -> "SCREENING ONLY"
       !rubric.isAssessed -> "NOT ASSESSED"
-      isProvisionalVerdict -> "/ 100 PROVISIONAL"
+      resolvedScoreStatus == ScoreStatus.AI_PROVISIONAL || isProvisionalVerdict -> "/ 100 PROVISIONAL"
       else -> "/ 100 WEIGHTED"
     }
     val subW = scoreSubPaint.measureText(subScoreText)
@@ -2125,7 +2127,9 @@ object PdfReportExporter {
       rubricTop + 17.5f,
       subHeaderTitlePaint
     )
-    val confRight = if (rubric.isAssessed) {
+    val confRight = if (rubric.isAssessed && resolvedScoreStatus == ScoreStatus.AI_PROVISIONAL) {
+      "PROVISIONAL: $authoritativeScore/100  •  SCI ${rubric.refereeConfidence}/5  •  EXT $authoritativeExtractionConf/5"
+    } else if (rubric.isAssessed) {
       "WEIGHTED: $authoritativeScore/100  •  SCI ${rubric.refereeConfidence}/5  •  EXT $authoritativeExtractionConf/5"
     } else if (resolvedScoreStatus == ScoreStatus.SCREENING_SIGNAL) {
       "SCORE WITHHELD (SCREENING)  •  SCI ${rubric.refereeConfidence}/5  •  EXT $authoritativeExtractionConf/5"

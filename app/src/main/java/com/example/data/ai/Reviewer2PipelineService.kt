@@ -1118,9 +1118,14 @@ class Reviewer2PipelineService {
     val extractedDesign = pass1Json.optString("studyDesignType", "").trim()
       .ifBlank { forensicReport.studyDesign.displayName }
 
+    val titleLooksTruncated = title.trim().endsWith(":") ||
+      title.trim().endsWith("-") ||
+      title.trim().endsWith("–") ||
+      (extractedTitle.length > title.trim().length + 8 &&
+        extractedTitle.startsWith(title.trim().trimEnd(':', '-', '–'), ignoreCase = true))
     val resolvedTitle = com.example.util.DossierFormattingEngine.normalizeTitle(
       when {
-        extractedTitle.length in 10..220 && (title.isBlank() || title.lowercase(Locale.US) == title) -> extractedTitle
+        extractedTitle.length in 10..240 && (title.isBlank() || title.lowercase(Locale.US) == title || titleLooksTruncated) -> extractedTitle
         title.isNotBlank() -> title
         extractedTitle.isNotBlank() -> extractedTitle
         else -> "Untitled Academic Manuscript"
@@ -1725,14 +1730,34 @@ class Reviewer2PipelineService {
       appendLine(stage02cBlueTeamDefense.trim())
     }.trim()
 
+    val isNotAssessed = verdict == "INSUFFICIENT_EVIDENCE_FOR_ASSESSMENT"
+    val finalMethodologyScore = if (isNotAssessed) 0 else adjudicated.methodologyScore.coerceIn(1, 10)
+    val finalSignificanceScore = if (isNotAssessed) 0 else adjudicated.significanceScore.coerceIn(1, 10)
+    val finalClarityScore = if (isNotAssessed) 0 else adjudicated.clarityScore.coerceIn(1, 10)
+    val finalOriginalityScore = if (isNotAssessed) 0 else adjudicated.originalityScore.coerceIn(1, 10)
+    val finalMathRigorScore = if (isNotAssessed) 0 else adjudicated.mathRigorScore.coerceIn(1, 10)
+    val finalReproducibilityScore = if (isNotAssessed) 0 else adjudicated.reproducibilityScore.coerceIn(1, 10)
+    val finalCompositeScore = if (isNotAssessed) {
+      0
+    } else {
+      PaperReviewRubric.computeWeightedScore(
+        methodology = finalMethodologyScore,
+        significance = finalSignificanceScore,
+        clarity = finalClarityScore,
+        originality = finalOriginalityScore,
+        mathematicalRigor = finalMathRigorScore,
+        reproducibility = finalReproducibilityScore
+      )
+    }
+
     val mathAuditReport = if (options.enableMathAudit) {
       compileUltraDeepQuantitativeAudit(
         forensicReport = forensicReport,
         quantJson = quantJsonOrNull,
         fallbackMathAudit = stage01eTo01fdMathAudit,
         fallbackNumbersCheck = stage02aNumbersCheck,
-        calibratedQuantScore = 0,
-        scoreBreakdown = null,
+        calibratedQuantScore = finalMathRigorScore,
+        scoreBreakdown = if (isNotAssessed) null else adjudicated.scoreBreakdown,
         epistemicOverride = finalEpistemic
       )
     } else {
@@ -1762,16 +1787,25 @@ class Reviewer2PipelineService {
       "Reproducibility & Data Provenance Audit (Stages 01i–01n, 07b) skipped by user configuration."
     }
 
-    val resolvedScoreStatus = if (verdict == "INSUFFICIENT_EVIDENCE_FOR_ASSESSMENT") {
+    val resolvedScoreStatus = if (isNotAssessed) {
       ScoreStatus.NOT_ASSESSED.name
     } else {
-      ScoreStatus.SCREENING_SIGNAL.name
+      ScoreStatus.AI_PROVISIONAL.name
     }
     val compiledEditorAndReviewerNote = buildString {
-      appendLine(
-        "[6-AXIS SCREENING SCORECARD: Score Status=$resolvedScoreStatus — " +
-          "Calibrated 1-10 & 0-100 numeric scores WITHHELD (automated screening only; human adjudication required)]"
-      )
+      if (isNotAssessed) {
+        appendLine(
+          "[6-AXIS PROVISIONAL SCORECARD: Score Status=$resolvedScoreStatus — " +
+            "Not assessed due to document readiness or evidence insufficiency]"
+        )
+      } else {
+        appendLine(
+          "[6-AXIS PROVISIONAL SCORECARD: Score Status=$resolvedScoreStatus | Composite=$finalCompositeScore/100 | " +
+            "Methodology=$finalMethodologyScore/10 | Significance=$finalSignificanceScore/10 | Clarity=$finalClarityScore/10 | " +
+            "Originality=$finalOriginalityScore/10 | Math=$finalMathRigorScore/10 | Reproducibility=$finalReproducibilityScore/10 — " +
+            "Automated AI provisional scores; human peer review required for formal certification]"
+        )
+      }
       appendLine("[CONFIDENCE:$calibratedRefereeConfidence/5] [EXTRACTION_CONFIDENCE:$extractionConfidence/5] [MODE:${options.reviewMode.name}] [STATUS:$validationStatus]")
       appendLine("[RUBRIC:Methodology] $methodologyJustification")
       appendLine("[RUBRIC:Significance] $significanceJustification")
@@ -1813,12 +1847,12 @@ class Reviewer2PipelineService {
       year = resolvedYear,
       venueOrCitation = resolvedVenue,
       isEmpirical = options.isEmpirical,
-      credibilityScore = 0L,
-      noveltyScore = 0,
-      methodologyScore = 0,
-      mathRigorScore = 0,
-      reproducibilityScore = 0,
-      clarityScore = 0,
+      credibilityScore = finalCompositeScore.toLong(),
+      noveltyScore = finalOriginalityScore,
+      methodologyScore = finalMethodologyScore,
+      mathRigorScore = finalMathRigorScore,
+      reproducibilityScore = finalReproducibilityScore,
+      clarityScore = finalClarityScore,
       verdict = verdict,
       forensicReport = forensicReport,
       abstractSummary = abstractSummary,
@@ -1845,14 +1879,14 @@ class Reviewer2PipelineService {
       publicationYear = resolvedYear,
       venueOrCitation = resolvedVenue,
       isEmpirical = options.isEmpirical,
-      credibilityScore = 0L,
+      credibilityScore = finalCompositeScore.toLong(),
       verdict = verdict,
-      methodologyScore = 0,
-      significanceScore = 0,
-      clarityScore = 0,
-      originalityScore = 0,
-      mathRigorScore = 0,
-      reproducibilityScore = 0,
+      methodologyScore = finalMethodologyScore,
+      significanceScore = finalSignificanceScore,
+      clarityScore = finalClarityScore,
+      originalityScore = finalOriginalityScore,
+      mathRigorScore = finalMathRigorScore,
+      reproducibilityScore = finalReproducibilityScore,
       methodologyJustification = methodologyJustification,
       significanceJustification = significanceJustification,
       clarityJustification = clarityJustification,
@@ -1887,8 +1921,8 @@ class Reviewer2PipelineService {
       refereeCoverageJson = refereeOutput.coverageMetrics.toJson(),
       serverAttestationJson = "",
       scoreStatus = resolvedScoreStatus,
-      scoreValue = null,
-      compositeScore = null,
+      scoreValue = if (isNotAssessed) null else finalCompositeScore,
+      compositeScore = if (isNotAssessed) null else finalCompositeScore,
       engineManifestJson = boundedMedicalAudit.engineManifest.toJson().toString(),
       engineManifestSha256 = boundedMedicalAudit.engineManifestSha256,
       medicalAuditDossierJson = boundedMedicalAudit.toJson().toString(),

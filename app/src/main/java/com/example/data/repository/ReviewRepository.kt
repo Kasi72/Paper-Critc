@@ -150,10 +150,22 @@ class ReviewRepository(
 
     val normalizedStatus = review.validationStatus.uppercase(Locale.US)
     val clientVerdict = normalizeVerdict(review.verdict, review.resolvedReviewMode())
-    val clientScoreStatus = if (clientVerdict == "INSUFFICIENT_EVIDENCE_FOR_ASSESSMENT") {
-      ScoreStatus.NOT_ASSESSED.name
+    val incomingRubric = review.toRubric()
+    val clientIsNotAssessed = clientVerdict == "INSUFFICIENT_EVIDENCE_FOR_ASSESSMENT" ||
+      incomingRubric.scoreStatus == ScoreStatus.NOT_ASSESSED.name
+    val clientIsExplicitScreeningOnly = !clientIsNotAssessed &&
+      incomingRubric.scoreStatus == ScoreStatus.SCREENING_SIGNAL.name &&
+      !incomingRubric.isAssessed
+    val clientScoreStatus = when {
+      clientIsNotAssessed -> ScoreStatus.NOT_ASSESSED.name
+      clientIsExplicitScreeningOnly -> ScoreStatus.SCREENING_SIGNAL.name
+      else -> ScoreStatus.AI_PROVISIONAL.name
+    }
+    val preserveClientProvisionalScores = clientScoreStatus == ScoreStatus.AI_PROVISIONAL.name && incomingRubric.isAssessed
+    val provisionalComposite = if (preserveClientProvisionalScores) {
+      incomingRubric.overallCredibilityScore.coerceIn(10, 100)
     } else {
-      ScoreStatus.SCREENING_SIGNAL.name
+      0
     }
     val clientSafeReview = review.copy(
       validationStatus = if (normalizedStatus in setOf("VERIFIED", "ADJUDICATED_WITH_CAVEATS", "AUTOMATED_SCREENING_ONLY", "PROVISIONAL_UNADJUDICATED") ||
@@ -164,16 +176,16 @@ class ReviewRepository(
         review.validationStatus
       },
       serverAttestationJson = "",
-      credibilityScore = 0L,
-      methodologyScore = 0,
-      significanceScore = 0,
-      clarityScore = 0,
-      originalityScore = 0,
-      mathRigorScore = 0,
-      reproducibilityScore = 0,
+      credibilityScore = provisionalComposite.toLong(),
+      methodologyScore = if (preserveClientProvisionalScores) incomingRubric.methodology.coerceIn(1, 10) else 0,
+      significanceScore = if (preserveClientProvisionalScores) incomingRubric.significance.coerceIn(1, 10) else 0,
+      clarityScore = if (preserveClientProvisionalScores) incomingRubric.clarity.coerceIn(1, 10) else 0,
+      originalityScore = if (preserveClientProvisionalScores) incomingRubric.originality.coerceIn(1, 10) else 0,
+      mathRigorScore = if (preserveClientProvisionalScores) incomingRubric.mathematicalRigor.coerceIn(1, 10) else 0,
+      reproducibilityScore = if (preserveClientProvisionalScores) incomingRubric.reproducibility.coerceIn(1, 10) else 0,
       scoreStatus = clientScoreStatus,
-      scoreValue = null,
-      compositeScore = null
+      scoreValue = if (preserveClientProvisionalScores) provisionalComposite else null,
+      compositeScore = if (preserveClientProvisionalScores) provisionalComposite else null
     )
 
     val payload = buildFirestorePayload(
@@ -815,19 +827,26 @@ class ReviewRepository(
         "auditCommitment" to review.auditCommitment.trim().take(128),
         "refereeCoverageJson" to review.refereeCoverageJson.trim().take(4000).ifBlank { "{}" }
       )
-      if (isUnassessed ||
-        review.engineManifestSha256.isNotBlank() ||
-        review.medicalAuditDossierJson.isNotBlank() ||
-        review.seniorClinicianSummary.isNotBlank()
-      ) {
+      if (isUnassessed) {
         val resolvedScoreStatus = if (normalizedVerdict == "INSUFFICIENT_EVIDENCE_FOR_ASSESSMENT") {
-          "NOT_ASSESSED"
+          ScoreStatus.NOT_ASSESSED.name
         } else {
-          "SCREENING_SIGNAL"
+          ScoreStatus.SCREENING_SIGNAL.name
         }
         basePayload["scoreStatus"] = resolvedScoreStatus
         basePayload["scoreValue"] = null
         basePayload["compositeScore"] = null
+      } else {
+        val resolvedAssessedStatus = if (rubric.scoreStatus == ScoreStatus.EXPERT_CALIBRATED.name &&
+          review.serverAttestationJson.isNotBlank()
+        ) {
+          ScoreStatus.EXPERT_CALIBRATED.name
+        } else {
+          ScoreStatus.AI_PROVISIONAL.name
+        }
+        basePayload["scoreStatus"] = resolvedAssessedStatus
+        basePayload["scoreValue"] = authoritativeComposite.toInt()
+        basePayload["compositeScore"] = authoritativeComposite.toInt()
       }
       if (review.engineManifestJson.isNotBlank()) {
         basePayload["engineManifestJson"] = review.engineManifestJson.trim().take(8000)

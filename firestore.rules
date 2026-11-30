@@ -15,16 +15,37 @@ service cloud.firestore {
     }
 
     function isValidV5RubricAndMode(d) {
+      let weightedSum = (d.methodologyScore is int ? d.methodologyScore : 0) * 25 +
+        (d.significanceScore is int ? d.significanceScore : 0) * 20 +
+        (d.clarityScore is int ? d.clarityScore : 0) * 15 +
+        (d.originalityScore is int ? d.originalityScore : 0) * 15 +
+        (d.mathRigorScore is int ? d.mathRigorScore : 0) * 15 +
+        (d.reproducibilityScore is int ? d.reproducibilityScore : 0) * 10;
+      let isWithheldOrNotAssessed =
+        d.get('scoreValue', null) == null &&
+        d.get('compositeScore', null) == null &&
+        d.credibilityScore == 0 &&
+        d.methodologyScore == 0 && d.significanceScore == 0 && d.clarityScore == 0 &&
+        d.originalityScore == 0 && d.mathRigorScore == 0 && d.reproducibilityScore == 0 &&
+        d.get('scoreStatus', 'SCREENING_SIGNAL') in ['NOT_ASSESSED', 'SCREENING_SIGNAL'] &&
+        (d.get('scoreStatus', 'SCREENING_SIGNAL') != 'NOT_ASSESSED' || d.verdict == 'INSUFFICIENT_EVIDENCE_FOR_ASSESSMENT');
+      let isValidAiProvisional =
+        d.get('scoreStatus', '') == 'AI_PROVISIONAL' &&
+        d.verdict != 'INSUFFICIENT_EVIDENCE_FOR_ASSESSMENT' &&
+        d.methodologyScore is int && d.methodologyScore >= 1 && d.methodologyScore <= 10 &&
+        d.significanceScore is int && d.significanceScore >= 1 && d.significanceScore <= 10 &&
+        d.clarityScore is int && d.clarityScore >= 1 && d.clarityScore <= 10 &&
+        d.originalityScore is int && d.originalityScore >= 1 && d.originalityScore <= 10 &&
+        d.mathRigorScore is int && d.mathRigorScore >= 1 && d.mathRigorScore <= 10 &&
+        d.reproducibilityScore is int && d.reproducibilityScore >= 1 && d.reproducibilityScore <= 10 &&
+        d.credibilityScore is int && d.credibilityScore >= 10 && d.credibilityScore <= 100 &&
+        d.credibilityScore * 10 >= weightedSum - 5 && d.credibilityScore * 10 <= weightedSum + 5 &&
+        d.get('scoreValue', null) == d.credibilityScore &&
+        d.get('compositeScore', null) == d.credibilityScore;
       return (d.reviewMode + ':' + d.refereeDecision + ':' + d.verdict).matches(
                '^((POST_PUBLICATION_APPRAISAL|JOURNAL_REFEREE|CLINICAL_EVIDENCE_APPRAISAL):(INSUFFICIENT_EVIDENCE|OUT_OF_SCOPE):INSUFFICIENT_EVIDENCE_FOR_ASSESSMENT|(POST_PUBLICATION_APPRAISAL|JOURNAL_REFEREE|CLINICAL_EVIDENCE_APPRAISAL):PROVISIONAL_APPRAISAL:PROVISIONAL_APPRAISAL(_DESIGN_UNCERTAIN)?|POST_PUBLICATION_APPRAISAL:VERIFIED_NO_MAJOR_CONCERNS:(HIGH_CREDIBILITY|SOUND_WITH_CAVEATS)|POST_PUBLICATION_APPRAISAL:VERIFIED_WITH_MINOR_CONCERNS:SOUND_WITH_CAVEATS|POST_PUBLICATION_APPRAISAL:MATERIAL_CONCERNS:(SOUND_WITH_CAVEATS|REQUIRES_CORRECTION|MAJOR_CONCERNS|LOW_CREDIBILITY)|POST_PUBLICATION_APPRAISAL:MAJOR_UNRESOLVED_CONCERNS:(REQUIRES_CORRECTION|MAJOR_CONCERNS|LOW_CREDIBILITY)|JOURNAL_REFEREE:VERIFIED_NO_MAJOR_CONCERNS:(ACCEPT|MINOR_REVISION(_WITH_CAVEATS)?)|JOURNAL_REFEREE:VERIFIED_WITH_MINOR_CONCERNS:MINOR_REVISION(_WITH_CAVEATS)?|JOURNAL_REFEREE:MATERIAL_CONCERNS:(MINOR_REVISION_WITH_CAVEATS|MAJOR_REVISION|REJECT(_AND_RESUBMIT)?)|JOURNAL_REFEREE:MAJOR_UNRESOLVED_CONCERNS:(MAJOR_REVISION|REJECT(_AND_RESUBMIT)?)|CLINICAL_EVIDENCE_APPRAISAL:VERIFIED_NO_MAJOR_CONCERNS:(HIGH|MODERATE)_CERTAINTY|CLINICAL_EVIDENCE_APPRAISAL:VERIFIED_WITH_MINOR_CONCERNS:MODERATE_CERTAINTY|CLINICAL_EVIDENCE_APPRAISAL:MATERIAL_CONCERNS:(MODERATE|LOW|VERY_LOW)_CERTAINTY|CLINICAL_EVIDENCE_APPRAISAL:MAJOR_UNRESOLVED_CONCERNS:(LOW|VERY_LOW)_CERTAINTY)$'
              ) &&
-             d.get('scoreValue', null) == null &&
-             d.get('compositeScore', null) == null &&
-             d.credibilityScore == 0 &&
-             d.methodologyScore == 0 && d.significanceScore == 0 && d.clarityScore == 0 &&
-             d.originalityScore == 0 && d.mathRigorScore == 0 && d.reproducibilityScore == 0 &&
-             d.get('scoreStatus', 'SCREENING_SIGNAL') in ['NOT_ASSESSED', 'SCREENING_SIGNAL'] &&
-             (d.get('scoreStatus', 'SCREENING_SIGNAL') != 'NOT_ASSESSED' || d.verdict == 'INSUFFICIENT_EVIDENCE_FOR_ASSESSMENT');
+             (isWithheldOrNotAssessed || isValidAiProvisional);
     }
 
     // Strict Client-vs-Server Trust Boundary:
@@ -347,14 +368,14 @@ service cloud.firestore {
       allow list: if isOwner(userId);
       allow create: if isOwner(userId) && isValidId(reviewId) && isValidCreateReview(userId);
       allow update: if isOwner(userId) && isValidId(reviewId) && isValidReviewUpdate(userId);
-      allow delete: if isOwner(userId) && isValidId(reviewId) && resource.data.userId == request.auth.uid;
+      allow delete: if isOwner(userId) && isValidId(reviewId) && (resource == null || resource.data.userId == request.auth.uid);
 
       match /findings_chunks/{chunkId} {
         allow get: if isOwner(userId) && isValidId(reviewId) && isValidId(chunkId) && resource.data.userId == request.auth.uid;
         allow list: if isOwner(userId) && isValidId(reviewId);
         allow create: if isOwner(userId) && isValidId(reviewId) && isValidId(chunkId) && isValidFindingsChunk(request.resource.data);
         allow update: if false;
-        allow delete: if isOwner(userId) && isValidId(reviewId) && isValidId(chunkId) && resource.data.userId == request.auth.uid;
+        allow delete: if isOwner(userId) && isValidId(reviewId) && isValidId(chunkId) && (resource == null || resource.data.userId == request.auth.uid);
       }
 
       match /narrative_chunks/{chunkId} {
@@ -362,7 +383,7 @@ service cloud.firestore {
         allow list: if isOwner(userId) && isValidId(reviewId);
         allow create: if isOwner(userId) && isValidId(reviewId) && isValidId(chunkId) && isValidFindingsChunk(request.resource.data);
         allow update: if false;
-        allow delete: if isOwner(userId) && isValidId(reviewId) && isValidId(chunkId) && resource.data.userId == request.auth.uid;
+        allow delete: if isOwner(userId) && isValidId(reviewId) && isValidId(chunkId) && (resource == null || resource.data.userId == request.auth.uid);
       }
 
       // Server-only immutable human adjudication ledger:

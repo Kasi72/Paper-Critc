@@ -548,14 +548,16 @@ enum class LedgerLoadState(val displayLabel: String) {
 }
 
 /**
- * Explicit score calibration status (Gemini Implementation Review P1 Fix):
+ * Explicit score calibration status:
  * - [NOT_ASSESSED]: Manuscript blocked by readiness/abstention gate prior to scoring (`scoreValue = null`, `compositeScore = null`, legacy integer scores `0`).
- * - [SCREENING_SIGNAL]: Automated screening signals only; numeric 1..10 scores and composite score are withheld (`scoreValue = null`, `compositeScore = null`, legacy integer scores `0`).
- * - [EXPERT_CALIBRATED]: Human-adjudicated and externally benchmark-calibrated review (`scoreValue in 1..10`, `compositeScore in 1..100`).
+ * - [SCREENING_SIGNAL]: Automated screening signals only with numeric scores explicitly withheld (`scoreValue = null`, `compositeScore = null`, legacy integer scores `0`).
+ * - [AI_PROVISIONAL]: Automated AI + deterministic forensic rubric scores (`scoreValue in 1..100`, `compositeScore in 1..100`, 6 axes in `1..10`), clearly distinguished from human peer-reviewed scores.
+ * - [EXPERT_CALIBRATED]: Human-adjudicated and externally benchmark-calibrated review (`scoreValue in 1..100`, `compositeScore in 1..100`, 6 axes in `1..10`).
  */
 enum class ScoreStatus {
   NOT_ASSESSED,
   SCREENING_SIGNAL,
+  AI_PROVISIONAL,
   EXPERT_CALIBRATED;
 
   companion object {
@@ -616,8 +618,10 @@ data class PaperReviewRubric(
   }
 ) {
   fun criteriaList(): List<RubricCriterionEvaluation> {
-    fun scoreVal(raw: Int) = if (isAssessed && scoreStatus == ScoreStatus.EXPERT_CALIBRATED.name) raw.coerceIn(1, 10) else 0
-    fun nullableVal(raw: Int): Int? = if (isAssessed && scoreStatus == ScoreStatus.EXPERT_CALIBRATED.name) raw.coerceIn(1, 10) else null
+    val hasNumericStatus = scoreStatus == ScoreStatus.EXPERT_CALIBRATED.name ||
+      scoreStatus == ScoreStatus.AI_PROVISIONAL.name
+    fun scoreVal(raw: Int) = if (isAssessed && hasNumericStatus) raw.coerceIn(1, 10) else 0
+    fun nullableVal(raw: Int): Int? = if (isAssessed && hasNumericStatus) raw.coerceIn(1, 10) else null
     return listOf(
       RubricCriterionEvaluation(
         criterion = "Methodology",
@@ -727,6 +731,18 @@ data class PaperReviewRubric(
       if (allAxesZero && review.credibilityScore == 0L) {
         return ScoreStatus.SCREENING_SIGNAL
       }
+      val normalizedValStatus = review.validationStatus.trim().uppercase()
+      if (review.serverAttestationJson.isBlank() &&
+        normalizedValStatus in setOf(
+          "PROVISIONAL",
+          "PARTIALLY_VALIDATED",
+          "UNVERIFIED",
+          "PROVISIONAL_UNADJUDICATED",
+          "AUTOMATED_SCREENING_ONLY"
+        )
+      ) {
+        return ScoreStatus.AI_PROVISIONAL
+      }
       return ScoreStatus.EXPERT_CALIBRATED
     }
 
@@ -817,7 +833,11 @@ data class PaperReviewRubric(
           overallCredibilityScore = exactComposite,
           recommendedVerdict = review.verdict,
           isAssessed = true,
-          scoreStatus = ScoreStatus.EXPERT_CALIBRATED.name,
+          scoreStatus = if (resolvedStatus == ScoreStatus.AI_PROVISIONAL) {
+            ScoreStatus.AI_PROVISIONAL.name
+          } else {
+            ScoreStatus.EXPERT_CALIBRATED.name
+          },
           scoreValue = review.scoreValue ?: review.compositeScore ?: exactComposite,
           compositeScore = review.compositeScore ?: exactComposite,
           scoreValues = mapOf(
@@ -919,7 +939,11 @@ data class PaperReviewRubric(
         overallCredibilityScore = exactComposite,
         recommendedVerdict = review.verdict,
         isAssessed = true,
-        scoreStatus = ScoreStatus.EXPERT_CALIBRATED.name,
+        scoreStatus = if (resolvedStatus == ScoreStatus.AI_PROVISIONAL) {
+          ScoreStatus.AI_PROVISIONAL.name
+        } else {
+          ScoreStatus.EXPERT_CALIBRATED.name
+        },
         scoreValue = exactComposite,
         compositeScore = exactComposite,
         scoreValues = mapOf(

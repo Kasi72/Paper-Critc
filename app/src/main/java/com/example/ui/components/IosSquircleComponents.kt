@@ -964,14 +964,18 @@ fun IosCredibilityArcGauge(
         style = MaterialTheme.typography.titleMedium,
         fontFamily = JetBrainsMonoFamily,
         fontWeight = FontWeight.ExtraBold,
+        maxLines = 1,
+        softWrap = false,
         color = arcColor
       )
       Text(
         text = if (isAssessed) label else "UNASSESSED",
         style = MaterialTheme.typography.labelSmall,
-        fontSize = 7.sp,
-        letterSpacing = 0.5.sp,
+        fontSize = 6.5.sp,
+        letterSpacing = 0.25.sp,
         fontWeight = FontWeight.Bold,
+        maxLines = 1,
+        softWrap = false,
         color = MaterialTheme.colorScheme.onSurfaceVariant
       )
     }

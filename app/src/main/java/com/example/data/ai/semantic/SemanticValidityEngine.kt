@@ -166,17 +166,35 @@ object SemanticValidityEngine {
     """(?im)^\s*(?:\d+(?:\.\d+)*\.?\s+)?(references|bibliography|works\s+cited|literature\s+cited)\s*$"""
   )
   private val quotedPriorWorkRegex = Regex(
-    """(?i)(?:[A-Z][A-Za-z\-]+(?:\s+et\s+al\.?)?\s*\(\s*(?:19|20)\d{2}[a-z]?\s*\)(?:et\s+al\.|\.\d|[^.\n]){0,220}|(?:previous|prior|earlier|other)\s+(?:studies|trials|papers|work|authors|meta-analyses|benchmarks)(?:et\s+al\.|\.\d|[^.\n]){0,220}|"[^"\n]{10,160}")"""
+    """(?i)(?:[A-Z][A-Za-z\-]+(?:\s+et\s+al\.?)?\s*\(\s*(?:19|20)\d{2}[a-z]?\s*\)(?:et\s+al\.|\.\d|[^.\n]){0,220}|(?:previous|prior|earlier|other)\s+(?:studies|trials|clinical\s+trials|papers|work|authors|meta-analyses|benchmarks)(?:et\s+al\.|\.\d|[^.\n]){0,220}|based\s+on\s+a\s+(?:meta-?analysis|systematic\s+review|prior\s+study)[^.\n]{0,200}|a\s+recent\s+(?:study|meta-?analysis|review)\s+found[^.\n]{0,200}|in\s+(?:previous|prior|long-term|premarketing|pre-?approval)\s+(?:[\w-]+\s+){0,4}clinical\s+trials?[^.\n]{0,200}|controlled\s+[\w-]+\s+(?:registration\s+)?trials?[^.\n]{0,120}(?:are\s+lacking|were\s+not|have\s+not)|"[^"\n]{10,160}")"""
   )
 
   /**
    * Strips References/Bibliography sections and quoted/cited prior-work clauses so terms like
-   * "randomized", "benchmark", or "proof" in citations cannot contaminate study-design classification.
+   * "randomized", "meta-analysis", "benchmark", or "proof" in citations cannot contaminate
+   * study-design classification.
    */
   internal fun extractActiveDesignClassificationText(rawText: String): String {
     val refMatch = referencesHeaderRegex.find(rawText)
     val bodyOnly = if (refMatch != null) rawText.substring(0, refMatch.range.first) else rawText
     return quotedPriorWorkRegex.replace(bodyOnly, " ")
+  }
+
+  /**
+   * Extracts Title + Abstract + Methods (excluding Discussion background citations and References)
+   * for high-precision primary study-design classification.
+   */
+  internal fun extractPrimaryDesignScopeText(rawText: String): String {
+    val active = extractActiveDesignClassificationText(rawText)
+    val discOrResults = Regex(
+      """(?im)^\s*(?:\d+(?:\.\d+)*\.?\s+)?(?:discussion|references|bibliography|works\s+cited)\s*$"""
+    ).find(active)
+    val preDiscussion = if (discOrResults != null && discOrResults.range.first > 300) {
+      active.substring(0, discOrResults.range.first)
+    } else {
+      active
+    }
+    return preDiscussion
   }
 
   private const val CALIBRATION_TEMPERATURE = 1.65
@@ -187,7 +205,9 @@ object SemanticValidityEngine {
     parentArchetype: StudyDesignArchetype
   ): DesignClassificationResult {
     val activeBody = extractActiveDesignClassificationText(text)
+    val primaryScope = extractPrimaryDesignScopeText(text)
     val l = activeBody.lowercase(Locale.US)
+    val lp = primaryScope.lowercase(Locale.US)
     val scores = mutableMapOf<CalibratedStudyDesign, Pair<Double, MutableList<String>>>()
     fun addScore(design: CalibratedStudyDesign, weight: Double, term: String) {
       val entry = scores.getOrPut(design) { 0.0 to mutableListOf() }
@@ -197,15 +217,15 @@ object SemanticValidityEngine {
       }
     }
 
-    // 1. Quantitative Meta-Analysis vs. Qualitative Systematic Review
+    // 1. Quantitative Meta-Analysis vs. Qualitative Systematic Review (must appear in Title/Abstract/Methods/Results, NOT only Discussion citations)
     val metaTerms = listOf(
       "meta-analysis" to 3.6, "forest plot" to 2.2, "dersimonian" to 2.5, "reml" to 1.8,
       "paule-mandel" to 2.3, "tau-squared" to 1.8, "τ²" to 1.8, "pooled estimate" to 2.0,
       "pooled odds ratio" to 2.2, "random-effects model" to 2.0, "fixed-effect model" to 1.8,
       "hartung-knapp" to 2.0
     )
-    metaTerms.forEach { (k, w) -> if (l.contains(k)) addScore(CalibratedStudyDesign.META_ANALYSIS, w, k) }
-    if (Regex("""\bi(?:\^2|²|2)\s*[=<>]""").containsMatchIn(l)) {
+    metaTerms.forEach { (k, w) -> if (lp.contains(k)) addScore(CalibratedStudyDesign.META_ANALYSIS, w, k) }
+    if (Regex("""\bi(?:\^2|²|2)\s*[=<>]""").containsMatchIn(lp)) {
       addScore(CalibratedStudyDesign.META_ANALYSIS, 2.0, "I²")
     }
 
@@ -215,30 +235,30 @@ object SemanticValidityEngine {
     )
     val hasQuantPooling = scores[CalibratedStudyDesign.META_ANALYSIS]?.first ?: 0.0 >= 3.0
     srTerms.forEach { (k, w) ->
-      if (l.contains(k)) {
+      if (lp.contains(k)) {
         // Only credit qualitative systematic review when not primarily a quantitative meta-analysis
         val adjWeight = if (hasQuantPooling && k != "narrative synthesis") w * 0.35 else w
         addScore(CalibratedStudyDesign.SYSTEMATIC_REVIEW_NARRATIVE, adjWeight, k)
       }
     }
 
-    // 2. Randomized Controlled Trial (RCT)
+    // 2. Randomized Controlled Trial (RCT) (scoped to Title/Abstract/Methods/Results so Discussion citations of prior RCTs don't trigger!)
     val rctTerms = listOf(
       "randomized controlled" to 3.8, "randomised controlled" to 3.8, "randomly assigned" to 3.0,
       "double-blind" to 2.4, "placebo-controlled" to 2.4, "consort" to 2.4,
       "allocation concealment" to 2.4, "intention-to-treat" to 1.8, "cluster-randomized" to 3.2,
       "per-protocol" to 1.3
     )
-    rctTerms.forEach { (k, w) -> if (l.contains(k)) addScore(CalibratedStudyDesign.RCT, w, k) }
-    if (!l.contains("randomized controlled") && !l.contains("randomised controlled") &&
-      Regex("""(?<!non[- ])(?<!un)(?<!quasi[- ])\b(?:randomized|randomised)\b""").containsMatchIn(l)
+    rctTerms.forEach { (k, w) -> if (lp.contains(k)) addScore(CalibratedStudyDesign.RCT, w, k) }
+    if (!lp.contains("randomized controlled") && !lp.contains("randomised controlled") &&
+      Regex("""(?<!non[- ])(?<!un)(?<!quasi[- ])\b(?:randomized|randomised)\b""").containsMatchIn(lp)
     ) {
       addScore(CalibratedStudyDesign.RCT, 2.0, "randomized")
     }
 
-    // 3. Mutually exclusive Observational Designs: Case-Control, Cross-Sectional, Prospective Cohort, Retrospective Cohort
-    val isCaseControl = l.contains("case-control") || l.contains("case control") ||
-      (l.contains("matched controls") && l.contains("cases"))
+    // 3. Mutually exclusive Observational Designs: Case-Control, Cross-Sectional, Prospective Cohort, Retrospective Cohort / Pharmacovigilance Registry
+    val isCaseControl = lp.contains("case-control") || lp.contains("case control") ||
+      (lp.contains("matched controls") && lp.contains("cases"))
     if (isCaseControl) {
       addScore(CalibratedStudyDesign.CASE_CONTROL, 3.8, "case-control")
       if (l.contains("strobe")) addScore(CalibratedStudyDesign.CASE_CONTROL, 1.4, "strobe")
@@ -246,8 +266,8 @@ object SemanticValidityEngine {
       if (l.contains("odds ratio")) addScore(CalibratedStudyDesign.CASE_CONTROL, 1.0, "odds ratio")
     }
 
-    val isCrossSectional = l.contains("cross-sectional") || l.contains("cross sectional") ||
-      l.contains("prevalence survey") || l.contains("national health survey")
+    val isCrossSectional = lp.contains("cross-sectional") || lp.contains("cross sectional") ||
+      lp.contains("prevalence survey") || lp.contains("national health survey")
     if (isCrossSectional) {
       addScore(CalibratedStudyDesign.CROSS_SECTIONAL, 3.8, "cross-sectional")
       if (l.contains("survey")) addScore(CalibratedStudyDesign.CROSS_SECTIONAL, 1.5, "survey")
@@ -256,19 +276,38 @@ object SemanticValidityEngine {
       if (l.contains("strobe")) addScore(CalibratedStudyDesign.CROSS_SECTIONAL, 1.2, "strobe")
     }
 
-    if (l.contains("prospective cohort") || l.contains("longitudinal cohort")) {
+    if (lp.contains("prospective cohort") || lp.contains("longitudinal cohort")) {
       addScore(CalibratedStudyDesign.PROSPECTIVE_COHORT, 3.6, "prospective cohort")
       if (l.contains("strobe")) addScore(CalibratedStudyDesign.PROSPECTIVE_COHORT, 1.4, "strobe")
       if (l.contains("follow-up") || l.contains("followed")) addScore(CalibratedStudyDesign.PROSPECTIVE_COHORT, 1.2, "follow-up")
     }
-    if (l.contains("retrospective cohort")) {
+
+    val pharmacoSignals = listOf(
+      "postmarketing" to 2.6,
+      "postapproval" to 2.6,
+      "pharmacovigilance" to 3.2,
+      "risk evaluation and mitigation strategy" to 3.4,
+      "rems program" to 3.2,
+      "real-world safety" to 2.8,
+      "spontaneous reports" to 2.0,
+      "global medical safety" to 2.4,
+      "safety database" to 2.2,
+      "surveillance data" to 2.2,
+      "patient monitoring forms" to 2.2
+    )
+    pharmacoSignals.forEach { (k, w) ->
+      if (lp.contains(k)) addScore(CalibratedStudyDesign.RETROSPECTIVE_COHORT, w, k)
+    }
+
+    if (lp.contains("retrospective cohort")) {
       addScore(CalibratedStudyDesign.RETROSPECTIVE_COHORT, 3.6, "retrospective cohort")
       if (l.contains("strobe")) addScore(CalibratedStudyDesign.RETROSPECTIVE_COHORT, 1.4, "strobe")
       if (l.contains("propensity score")) addScore(CalibratedStudyDesign.RETROSPECTIVE_COHORT, 1.6, "propensity score")
-    } else if (!isCaseControl && !isCrossSectional && (l.contains("cohort study") || l.contains("observational study"))) {
-      val target = if (l.contains("prospective")) CalibratedStudyDesign.PROSPECTIVE_COHORT else CalibratedStudyDesign.RETROSPECTIVE_COHORT
-      if (l.contains("cohort study")) addScore(target, 3.0, "cohort study")
-      if (l.contains("observational study")) addScore(target, 2.2, "observational study")
+    } else if (!isCaseControl && !isCrossSectional && (lp.contains("cohort study") || lp.contains("observational study") || lp.contains("real-world"))) {
+      val target = if (lp.contains("prospective")) CalibratedStudyDesign.PROSPECTIVE_COHORT else CalibratedStudyDesign.RETROSPECTIVE_COHORT
+      if (lp.contains("cohort study")) addScore(target, 3.0, "cohort study")
+      if (lp.contains("observational study")) addScore(target, 2.2, "observational study")
+      if (lp.contains("real-world")) addScore(target, 1.6, "real-world")
       if (l.contains("propensity score")) addScore(target, 1.6, "propensity score")
       if (l.contains("strobe")) addScore(target, 1.6, "strobe")
     }

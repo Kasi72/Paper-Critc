@@ -680,8 +680,11 @@ object StudyDesignRouter {
     ),
     PatternRule(
       StudyDesignCategory.REGISTRY_OR_EHR_STUDY,
-      Regex("\\b(?:electronic\\s+health\\s+record\\w*|national\\s+patient\\s+registry|claims\\s+database|routinely\\s+collected\\s+health\\s+data)\\b", RegexOption.IGNORE_CASE),
-      0.86
+      Regex(
+        "\\b(?:electronic\\s+health\\s+record\\w*|national\\s+patient\\s+registry|claims\\s+database|routinely\\s+collected\\s+health\\s+data|postmarketing\\s+(?:safety|surveillance|data|experience|analysis|monitoring)|postapproval\\s+(?:safety|surveillance|data)|pharmacovigilance|risk\\s+evaluation\\s+and\\s+mitigation\\s+strategy|\\brems\\s+(?:program|database|data|registry)\\b|spontaneous(?:ly)?\\s+reported\\s+adverse|global\\s+medical\\s+safety\\s+database|patient\\s+monitoring\\s+forms?|real[\\s-]world\\s+safety\\s+(?:of|data|analysis))\\b",
+        RegexOption.IGNORE_CASE
+      ),
+      0.91
     ),
     PatternRule(
       StudyDesignCategory.CASE_CONTROL_STUDY,
@@ -780,23 +783,37 @@ object StudyDesignRouter {
     val body = manuscriptText.substring(0, refBoundary)
     val docSha = documentSha256.ifBlank { TamperEvidentAuditLog.sha256Hex(manuscriptText) }
 
+    // Restrict design routing to Title/Abstract/Methods/Results (excluding Discussion citations & References)
+    // and skip sentences that cite prior clinical trials or prior meta-analyses.
+    val primaryScopeRaw = com.example.data.ai.semantic.SemanticValidityEngine.extractPrimaryDesignScopeText(manuscriptText)
+    val priorWorkSentenceRegex = Regex(
+      "\\b(?:based\\s+on\\s+a\\s+meta[\\s-]?analysis|in\\s+(?:a\\s+)?(?:previous|prior|earlier|long[\\s-]term)\\s+(?:clinical\\s+)?(?:trials?|stud(?:y|ies)|meta[\\s-]?analys\\w*)|recent\\s+(?:study|meta[\\s-]?analysis|trial)\\s+(?:found|reported|estimated)|controlled\\s+(?:clinical\\s+)?trials?\\b[^.\\n]{0,60}\\b(?:lacking|limited|needed)|et\\s+al\\.?\\s*\\(?\\d{4}\\)?|\\(\\d{1,2}(?:[–,-]\\d{1,2})*\\)\\s*\\.?)\\b",
+      RegexOption.IGNORE_CASE
+    )
+
     val matchedCategories = mutableListOf<Pair<StudyDesignCategory, Double>>()
     val anchors = mutableListOf<EvidenceAnchor>()
 
     for (rule in RULES) {
-      val hit = rule.regex.find(body) ?: continue
+      val hit = rule.regex.findAll(primaryScopeRaw).firstOrNull { candidate ->
+        val sentBounds = expandToSentence(primaryScopeRaw, candidate.range.first, candidate.range.last + 1)
+        val sent = primaryScopeRaw.substring(sentBounds.first, sentBounds.last)
+        !priorWorkSentenceRegex.containsMatchIn(sent)
+      } ?: continue
       matchedCategories.add(rule.category to rule.weight)
-      val sentenceRange = expandToSentence(body, hit.range.first, hit.range.last + 1)
-      val quote = body.substring(sentenceRange.first, sentenceRange.last).trim()
+      val sentenceRange = expandToSentence(primaryScopeRaw, hit.range.first, hit.range.last + 1)
+      val quote = primaryScopeRaw.substring(sentenceRange.first, sentenceRange.last).trim()
       if (quote.length >= 8) {
-        val page = resolvePageNumber(body, sentenceRange.first)
+        val rawOffset = body.indexOf(quote).takeIf { it >= 0 } ?: sentenceRange.first.coerceAtMost(body.length)
+        val rawEnd = (rawOffset + quote.length).coerceAtMost(body.length)
+        val page = resolvePageNumber(body, rawOffset)
         val quoteSha = TamperEvidentAuditLog.sha256Hex(quote)
         val anchorId = TypedEvidenceAnchor.computeAnchorId(
           documentSha256 = docSha,
           pageNumber = page,
           section = "METHODS",
-          startOffset = sentenceRange.first,
-          endOffset = sentenceRange.last,
+          startOffset = rawOffset,
+          endOffset = rawEnd,
           exactQuoteSha256 = quoteSha
         )
         anchors.add(
@@ -805,8 +822,8 @@ object StudyDesignRouter {
             pageNumber = page,
             section = "METHODS",
             exactQuote = quote,
-            startOffset = sentenceRange.first,
-            endOffset = sentenceRange.last,
+            startOffset = rawOffset,
+            endOffset = rawEnd,
             extractionMethod = "StudyDesignRouterV2",
             sourceChecksum = quoteSha,
             anchorId = anchorId,

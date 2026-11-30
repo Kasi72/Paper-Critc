@@ -974,11 +974,44 @@ object StatisticalClaimParser {
     addMatches(flowEnrolledRegex, "ENROLLED")
     addMatches(flowAnalyzedRegex, "ANALYZED")
     addMatches(flowLostRegex, "MISSING_OR_LOST")
-    capper(totalNRegex.findAll(clean), 20, "sample_flow_total_n").forEach { m ->
+    val sessionUnitRegex = Regex(
+      """\b(?:treatment\s+sessions?|sessions?|administrations?|doses?|visits?|encounters?|monitoring\s+forms?|person[- ]years?|dispensings?)\b""",
+      RegexOption.IGNORE_CASE
+    )
+    val eventUnitRegex = Regex(
+      """\b(?:serious\s+adverse\s+events?|adverse\s+events?|safety\s+reports?|spontaneous\s+reports?|completed\s+suicides?|suicidal\s+ideation|suicide\s+attempts?|suicide[- ]related|fatal\s+events?|deaths?|overdoses?|hospitalizations?|cases?|reports?|events?|incidents?|sae[s]?|ae[s]?)\b""",
+      RegexOption.IGNORE_CASE
+    )
+    val excludedFootnoteRegex = Regex(
+      """\b(?:not\s+shown|not\s+included\s+in\s+(?:the\s+)?(?:graph|figure|table)|excluded\s+from|omitted\s+from|first\s+\d+\s+days?\s+of\s+20\d{2})\b""",
+      RegexOption.IGNORE_CASE
+    )
+    val participantUnitRegex = Regex(
+      """\b(?:patients?|participants?|subjects?|individuals?|adults?|enrollees?|cohort)\b""",
+      RegexOption.IGNORE_CASE
+    )
+
+    capper(totalNRegex.findAll(clean), 25, "sample_flow_total_n").forEach { m ->
       val n = m.groupValues[1].replace(",", "").toIntOrNull() ?: return@forEach
       val ctx = contextAt(m.range.first)
       if (!ctx.isReferenceOrCitation && n >= 10) {
-        out.add(SampleFlowRecord("TOTAL_N", "N = $n", n, ctx.page, ctx.section, ctx.tableFig, m.value.trim()))
+        val preWindow = clean.substring((m.range.first - 95).coerceAtLeast(0), m.range.first)
+        val postWindow = clean.substring((m.range.last + 1).coerceAtMost(clean.length), (m.range.last + 95).coerceAtMost(clean.length))
+        val nearWindow = "$preWindow ${m.value} $postWindow"
+        val immediateContext = "${preWindow.takeLast(55)} ${m.value} ${postWindow.take(55)}"
+        val stage = when {
+          excludedFootnoteRegex.containsMatchIn(nearWindow) -> "EXCLUDED_OR_FOOTNOTE"
+          sessionUnitRegex.containsMatchIn(immediateContext) && !participantUnitRegex.containsMatchIn(preWindow.takeLast(28)) -> "SESSION_DENOMINATOR"
+          eventUnitRegex.containsMatchIn(immediateContext) && !participantUnitRegex.containsMatchIn(preWindow.takeLast(28)) -> "EVENT_COUNT"
+          else -> "TOTAL_N"
+        }
+        val label = when (stage) {
+          "SESSION_DENOMINATOR" -> "Sessions N = $n"
+          "EVENT_COUNT" -> "Events N = $n"
+          "EXCLUDED_OR_FOOTNOTE" -> "Excluded/footnote N = $n"
+          else -> "N = $n"
+        }
+        out.add(SampleFlowRecord(stage, label, n, ctx.page, ctx.section, ctx.tableFig, m.value.trim()))
       }
     }
     capper(subgroupNRegex.findAll(clean), 20, "sample_flow_subgroup_n").forEach { m ->
@@ -1000,7 +1033,8 @@ object StatisticalClaimParser {
     var linkIdx = 1
     fun nextLinkId() = "XL-%02d".format(Locale.US, linkIdx++)
 
-    // 1. Denominator drift across sections / tables (e.g., Abstract/Table 1 N=420 vs Table 2/Results N=385 unexplained)
+    // 1. Denominator drift across sections / tables (strictly same-unit participant counts only;
+    //    never subtract sessions, adverse-event counts, or footnote exclusions from patient counts!)
     val totalRecords = flow.filter { it.stage in setOf("TOTAL_N", "ENROLLED", "ANALYZED") }
       .distinctBy { "${it.section}|${it.tableFigure}|${it.n}" }
     val enrolledN = flow.filter { it.stage == "ENROLLED" || it.stage == "TOTAL_N" }.maxOfOrNull { it.n }

@@ -1471,26 +1471,41 @@ object PdfReportExporter {
 
           is ReportBlock.AuditTable -> {
             val cols = block.headers.size.coerceAtLeast(1)
+            val normHeaders = block.headers.map { it.trim().lowercase(Locale.US) }
             val colRatios = when (cols) {
-              4 -> floatArrayOf(0.20f, 0.24f, 0.11f, 0.45f)
-              3 -> floatArrayOf(0.26f, 0.14f, 0.60f)
+              4 -> when {
+                normHeaders.getOrNull(1)?.contains("level") == true || normHeaders.getOrNull(2)?.contains("reporting") == true ->
+                  floatArrayOf(0.20f, 0.13f, 0.23f, 0.44f)
+                normHeaders.getOrNull(2)?.contains("status") == true ->
+                  floatArrayOf(0.21f, 0.27f, 0.12f, 0.40f)
+                else ->
+                  floatArrayOf(0.22f, 0.24f, 0.18f, 0.36f)
+              }
+              3 -> when {
+                normHeaders.getOrNull(1)?.contains("identity") == true || normHeaders.getOrNull(2)?.contains("reporting") == true ->
+                  floatArrayOf(0.23f, 0.49f, 0.28f)
+                normHeaders.getOrNull(1)?.contains("status") == true || normHeaders.getOrNull(1)?.contains("level") == true ->
+                  floatArrayOf(0.26f, 0.16f, 0.58f)
+                else ->
+                  floatArrayOf(0.25f, 0.35f, 0.40f)
+              }
               2 -> floatArrayOf(0.32f, 0.68f)
               else -> FloatArray(cols) { 1f / cols.toFloat() }
             }
             val colWidths = FloatArray(cols) { idx -> CONTENT_WIDTH * colRatios[idx] }
             val tableHeaderPaint = TextPaint(Paint.ANTI_ALIAS_FLAG).apply {
               color = Color.WHITE
-              textSize = 7.6f
+              textSize = 7.4f
               typeface = Typeface.create(Typeface.SANS_SERIF, Typeface.BOLD)
             }
             val tableCellPaint = TextPaint(Paint.ANTI_ALIAS_FLAG).apply {
               color = Color.rgb(30, 41, 59)
-              textSize = 8.0f
+              textSize = 7.9f
               typeface = Typeface.create(Typeface.SANS_SERIF, Typeface.NORMAL)
             }
             val tableCellBoldPaint = TextPaint(Paint.ANTI_ALIAS_FLAG).apply {
               color = Color.rgb(15, 23, 42)
-              textSize = 8.0f
+              textSize = 7.9f
               typeface = Typeface.create(Typeface.SANS_SERIF, Typeface.BOLD)
             }
             val zebraLightPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply { color = Color.WHITE }
@@ -1506,7 +1521,7 @@ object PdfReportExporter {
               val safeHeaders = block.headers.map { cleanReaderText(DossierFormattingEngine.sanitizeTableCell(it)) }
               recordText(safeHeaders.joinToString("  "))
               val headerLayouts = safeHeaders.mapIndexed { c, h ->
-                buildLayout(h.uppercase(Locale.US), tableHeaderPaint, (colWidths[c] - 8f).coerceAtLeast(24f), 1.2f)
+                buildLayout(h.uppercase(Locale.US), tableHeaderPaint, (colWidths[c] - 10f).coerceAtLeast(24f), 1.2f)
               }
               val headerH = (headerLayouts.maxOfOrNull { it.height } ?: 10).toFloat() + headerPadV * 2
               ensureSpace(headerH + 26f)
@@ -1520,7 +1535,8 @@ object PdfReportExporter {
               var x = MARGIN_H
               headerLayouts.forEachIndexed { c, layout ->
                 canvas.save()
-                canvas.translate(x + 4f, top + headerPadV)
+                canvas.clipRect(x + 2f, top, x + colWidths[c] - 2f, top + headerH)
+                canvas.translate(x + 5f, top + headerPadV)
                 layout.draw(canvas)
                 canvas.restore()
                 x += colWidths[c]
@@ -1539,7 +1555,7 @@ object PdfReportExporter {
               val padV = 4.5f
               val cellLayouts = rowCells.mapIndexed { c, cellText ->
                 val p = if (c == 0) tableCellBoldPaint else tableCellPaint
-                buildLayout(cellText, p, (colWidths[c] - 8f).coerceAtLeast(24f), 1.6f)
+                buildLayout(cellText, p, (colWidths[c] - 10f).coerceAtLeast(24f), 1.6f)
               }
               val rowH = maxOf(18f, (cellLayouts.maxOfOrNull { it.height } ?: 10).toFloat() + padV * 2)
 
@@ -1605,7 +1621,8 @@ object PdfReportExporter {
                     canvas.drawText(upperCell, x + 7.5f, pillTop + 8.8f, statusTextPaint)
                   } else {
                     canvas.save()
-                    canvas.translate(x + 4f, top + padV)
+                    canvas.clipRect(x + 2f, top, x + colWidths[c] - 2f, top + rowH)
+                    canvas.translate(x + 5f, top + padV)
                     cellLayouts[c].draw(canvas)
                     canvas.restore()
                   }

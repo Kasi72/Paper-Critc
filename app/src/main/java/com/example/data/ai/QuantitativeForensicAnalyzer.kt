@@ -669,8 +669,8 @@ object QuantitativeForensicAnalyzer {
       val pt = m.groupValues[2].toDoubleOrNull() ?: return
       val low = m.groupValues[3].toDoubleOrNull() ?: return
       val high = m.groupValues[4].toDoubleOrNull() ?: return
-      val start = (m.range.first - 55).coerceAtLeast(0)
-      val end = (m.range.last + 45).coerceAtMost(text.length)
+      val start = (m.range.first - 110).coerceAtLeast(0)
+      val end = (m.range.last + 110).coerceAtMost(text.length)
       val snippet = text.substring(start, end).replace(Regex("""\s+"""), " ").trim()
       candidates.add(
         RawCiCandidate(
@@ -692,11 +692,20 @@ object QuantitativeForensicAnalyzer {
     val deduped = candidates.distinctBy { "${it.point}|${it.lower}|${it.upper}|${it.pageNumber}" }
     val checks = mutableListOf<ConfidenceIntervalCheck>()
 
+    val rateOrRatioContextRegex = Regex(
+      """(?i)\b(?:rate|incidence|mortality|suicide|prevalence|per\s+100\s+patient|person-?years?|odds\s+ratio|risk\s+ratio|hazard\s+ratio|relative\s+risk|rate\s+ratio)\b"""
+    )
+    val citedBenchmarkContextRegex = Regex(
+      """(?i)(?:based\s+on\s+a\s+(?:meta-?analysis|systematic\s+review|prior\s+study)|a\s+recent\s+study\s+found|background\s+rate|historical\s+benchmark|\(\d{1,3}\)\s*\.?$|et\s+al\.)"""
+    )
+
     for (cand in deduped) {
       val pt = cand.point
       val low = cand.lower
       val high = cand.upper
       val label = cand.label
+      val isCitedBenchmark = citedBenchmarkContextRegex.containsMatchIn(cand.contextSnippet)
+      val citedPrefix = if (isCitedBenchmark) "[Cited External Benchmark — not primary study estimate] " else ""
 
       if (low > high) {
         checks.add(
@@ -708,7 +717,7 @@ object QuantitativeForensicAnalyzer {
             upper = high,
             impliedSe = null,
             status = QuantFindingStatus.FAIL,
-            note = "Inverted confidence interval: lower bound ($low) exceeds upper bound ($high).",
+            note = "${citedPrefix}Inverted confidence interval: lower bound ($low) exceeds upper bound ($high).",
             pageNumber = cand.pageNumber
           )
         )
@@ -741,7 +750,7 @@ object QuantitativeForensicAnalyzer {
             upper = high,
             impliedSe = null,
             status = QuantFindingStatus.FAIL,
-            note = "Impossible CI geometry: reported point estimate ($pt) falls OUTSIDE its own interval [$low, $high].",
+            note = "${citedPrefix}Impossible CI geometry: reported point estimate ($pt) falls OUTSIDE its own interval [$low, $high].",
             pageNumber = cand.pageNumber,
             crossReferenceNote = xrefNote,
             crossReferenceQuote = matchingAlternate?.raw.orEmpty(),
@@ -752,6 +761,10 @@ object QuantitativeForensicAnalyzer {
       }
 
       val isRatio = label.lowercase(Locale.US) in ratioMetrics
+      val isRateOrRatioContext = isRatio ||
+        label.equals("rate", ignoreCase = true) ||
+        rateOrRatioContextRegex.containsMatchIn(cand.contextSnippet)
+
       if (isRatio && low == 0.0 && pt > 0.0 && high >= pt) {
         val width = high - low
         val impliedSe = width / (2.0 * 1.95996)
@@ -764,14 +777,14 @@ object QuantitativeForensicAnalyzer {
             upper = high,
             impliedSe = impliedSe,
             status = QuantFindingStatus.WARN,
-            note = "Imprecision / high variance: geometrically valid interval spans 0.00 to $high around $pt (not a confirmed arithmetic error). Report prediction intervals, influence diagnostics, leave-one-out analysis, and sensitivity analyses under prespecified outlier rules.",
+            note = "${citedPrefix}Imprecision / high variance: geometrically valid interval spans 0.00 to $high around $pt (not a confirmed arithmetic error). Report prediction intervals, influence diagnostics, leave-one-out analysis, and sensitivity analyses under prespecified outlier rules.",
             pageNumber = cand.pageNumber
           )
         )
         continue
       }
 
-      if (isRatio && low > 0.0 && pt > 0.0 && high > 0.0) {
+      if (isRateOrRatioContext && low > 0.0 && pt > 0.0 && high > 0.0) {
         val lnPt = ln(pt)
         val lnLow = ln(low)
         val lnHigh = ln(high)
@@ -780,28 +793,38 @@ object QuantitativeForensicAnalyzer {
         val seLn = (lnHigh - lnLow) / (2.0 * 1.95996)
         val maxHalf = maxOf(halfLow, halfHigh, 1e-6)
         val asymRatio = abs(halfHigh - halfLow) / maxHalf
-        val isExtremeWide = (high / low >= 10.0) || (high / pt >= 2.0 && (high - low) >= 2.0)
+        val isExtremeWide = isRatio && ((high / low >= 10.0) || (high / pt >= 2.0 && (high - low) >= 2.0))
 
         val status = if (isExtremeWide || (asymRatio > 0.28 && (lnHigh - lnLow) > 0.05)) {
           QuantFindingStatus.WARN
         } else {
           QuantFindingStatus.PASS
         }
+        val metricDisplay = label.ifBlank { "rate/ratio" }.uppercase(Locale.US)
         val note = when {
           isExtremeWide -> String.format(
             Locale.US,
-            "Imprecision / high variance in %s 95%% CI [%.2f, %.2f] (not an arithmetic error). Report prediction intervals, influence diagnostics, leave-one-out analysis, and sensitivity analyses under prespecified outlier rules.",
-            label.uppercase(Locale.US),
+            "%sImprecision / high variance in %s 95%% CI [%.2f, %.2f] (not an arithmetic error). Report prediction intervals, influence diagnostics, leave-one-out analysis, and sensitivity analyses under prespecified outlier rules.",
+            citedPrefix,
+            metricDisplay,
             low,
             high
           )
           status == QuantFindingStatus.WARN -> String.format(
             Locale.US,
-            "Log-scale asymmetry (%.0f%%) in %s 95%% CI; verify exact profile-likelihood method or rounding.",
+            "%sLog-scale asymmetry (%.0f%%) in %s 95%% CI; verify exact profile-likelihood method or rounding.",
+            citedPrefix,
             asymRatio * 100.0,
-            label.uppercase(Locale.US)
+            metricDisplay
           )
-          else -> String.format(Locale.US, "Log-symmetric ratio CI (implied SE[ln]=%.3f).", seLn)
+          else -> String.format(
+            Locale.US,
+            "%sLog-symmetric %s CI (log-scale asymmetry %.1f%%, implied SE[ln]=%.3f).",
+            citedPrefix,
+            metricDisplay,
+            asymRatio * 100.0,
+            seLn
+          )
         }
         checks.add(ConfidenceIntervalCheck(cand.raw, label, pt, low, high, seLn, status, note, cand.pageNumber))
       } else {
@@ -811,19 +834,33 @@ object QuantitativeForensicAnalyzer {
         val impliedSe = width / (2.0 * 1.95996)
         val maxHalf = maxOf(halfLow, halfHigh, 1e-6)
         val asymRatio = abs(halfHigh - halfLow) / maxHalf
-        val status = if (asymRatio > 0.30 && width > 0.05 && !label.equals("median", ignoreCase = true)) {
+        // Even without explicit metric label, check if strictly positive interval is tightly log-symmetric (log-transformed scale)
+        val logSymmetricFallback = if (low > 0.0 && pt > 0.0 && high > 0.0 && asymRatio > 0.30) {
+          val lnHalfLow = ln(pt) - ln(low)
+          val lnHalfHigh = ln(high) - ln(pt)
+          val lnAsym = abs(lnHalfHigh - lnHalfLow) / maxOf(lnHalfLow, lnHalfHigh, 1e-6)
+          if (lnAsym <= 0.12) lnAsym else null
+        } else null
+
+        val status = if (logSymmetricFallback == null && asymRatio > 0.30 && width > 0.05 && !label.equals("median", ignoreCase = true)) {
           QuantFindingStatus.WARN
         } else {
           QuantFindingStatus.PASS
         }
-        val note = if (status == QuantFindingStatus.WARN) {
-          String.format(
+        val note = when {
+          logSymmetricFallback != null -> String.format(
             Locale.US,
-            "Asymmetric interval around point estimate (%.0f%% asymmetry); verify bootstrap/profile CI or transcription.",
+            "%sLog-symmetric interval (log-scale asymmetry %.1f%%; linear-scale skew expected for positive rate/ratio estimates).",
+            citedPrefix,
+            logSymmetricFallback * 100.0
+          )
+          status == QuantFindingStatus.WARN -> String.format(
+            Locale.US,
+            "%sAsymmetric interval around point estimate (%.0f%% asymmetry); verify bootstrap/profile CI or transcription.",
+            citedPrefix,
             asymRatio * 100.0
           )
-        } else {
-          String.format(Locale.US, "Consistent interval geometry (implied SE=%.3f).", impliedSe)
+          else -> String.format(Locale.US, "%sConsistent interval geometry (implied SE=%.3f).", citedPrefix, impliedSe)
         }
         checks.add(ConfidenceIntervalCheck(cand.raw, label, pt, low, high, impliedSe, status, note, cand.pageNumber))
       }

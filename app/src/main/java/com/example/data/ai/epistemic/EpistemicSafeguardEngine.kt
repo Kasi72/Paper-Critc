@@ -62,6 +62,7 @@ object EpistemicSafeguardEngine {
       effectiveCoverageStatus
     )
     val uncertaintyBudget = buildUncertaintyBudget(
+      clean,
       lower,
       subDesign,
       statAudit,
@@ -416,13 +417,26 @@ object EpistemicSafeguardEngine {
       else -> IdentityField("Comparator not reported", ReportingStatus.NOT_REPORTED)
     }
 
+    val explicitPrimaryOutcomeRegex = Regex(
+      """\b(?:primary\s+(?:outcome(?:\s+of\s+interest)?|endpoint(?:\s+of\s+interest)?)\s+(?:was|were|is|included)\s+[^.\n]{8,140}|(?:main|primary)\s+safety\s+outcomes?\s+(?:were|was|included)\s+[^.\n]{8,140})""",
+      RegexOption.IGNORE_CASE
+    )
+    val fallbackOutcomeRegex = Regex(
+      """\b(?:primary\s+(?:outcome|endpoint)|outcome\s+(?:was|measure)|psychiatric\s+bed\s+need|bed\s+need\s+per\s+[\d,]+|beds?\s+per\s+[\d,]+\s*(?:population|inhabitants)?|incidence\s+of\s+adverse\s+events?[^.,;\n]{0,70}|mortality|survival|stroke|readmission|hospitalization|auroc|accuracy|sensitivity|prevalence|employment|wage|convergence|uniqueness)[^.,;\n]{0,60}""",
+      RegexOption.IGNORE_CASE
+    )
     val outExtracted = extractRankedCandidate(
       corpus = corpus,
       fullRawText = text,
-      regex = Regex(
-        """\b(?:primary\s+(?:outcome|endpoint)|outcome\s+(?:was|measure)|psychiatric\s+bed\s+need|bed\s+need\s+per\s+[\d,]+|beds?\s+per\s+[\d,]+\s*(?:population|inhabitants)?|mortality|survival|stroke|readmission|hospitalization|auroc|accuracy|sensitivity|prevalence|employment|wage|convergence|uniqueness)[^.,;\n]{0,60}""",
-        RegexOption.IGNORE_CASE
-      )
+      regex = explicitPrimaryOutcomeRegex
+    ).takeIf { it.value != null } ?: extractRankedCandidate(
+      corpus = corpus,
+      fullRawText = text,
+      regex = fallbackOutcomeRegex,
+      validator = { cand ->
+        // Reject stray table rows like "Hospitalization 200" where a metric name is followed only by a raw table count
+        !Regex("""^[A-Za-z\s/-]{3,35}\s+\d[\d,.]*(?:\s+\d[\d,.%()]*)*$""").matches(cand.trim())
+      }
     )
     extractedMap["outcome"] = outExtracted
     val outcome = if (outExtracted.value != null) {
@@ -431,18 +445,25 @@ object EpistemicSafeguardEngine {
       IdentityField("Primary outcome uncertain / not reported", ReportingStatus.NOT_REPORTED)
     }
 
-    // Time Horizon / Search Window: prefer explicit year range (e.g. 2000–2023) for systematic reviews, NOT earliest random duration like "7 years"
+    // Time Horizon / Search Window: prefer explicit full calendar date ranges (e.g. "March 5, 2019, to January 5, 2024")
+    // or explicit follow-up/study-period durations over stray year spans in citations.
+    val fullDateRangeRegex = Regex(
+      """\b(?:(?:Jan(?:uary)?|Feb(?:ruary)?|Mar(?:ch)?|Apr(?:il)?|May|Jun(?:e)?|Jul(?:y)?|Aug(?:ust)?|Sep(?:tember)?|Oct(?:ober)?|Nov(?:ember)?|Dec(?:ember)?)\s+\d{1,2},?\s+(?:19|20)\d{2},?\s*(?:to|through|until|–|—|-)\s*(?:Jan(?:uary)?|Feb(?:ruary)?|Mar(?:ch)?|Apr(?:il)?|May|Jun(?:e)?|Jul(?:y)?|Aug(?:ust)?|Sep(?:tember)?|Oct(?:ober)?|Nov(?:ember)?|Dec(?:ember)?)\s+\d{1,2},?\s+(?:19|20)\d{2}|(?:Jan(?:uary)?|Feb(?:ruary)?|Mar(?:ch)?|Apr(?:il)?|May|Jun(?:e)?|Jul(?:y)?|Aug(?:ust)?|Sep(?:tember)?|Oct(?:ober)?|Nov(?:ember)?|Dec(?:ember)?)\s+(?:19|20)\d{2}\s*(?:to|through|until|–|—|-)\s*(?:Jan(?:uary)?|Feb(?:ruary)?|Mar(?:ch)?|Apr(?:il)?|May|Jun(?:e)?|Jul(?:y)?|Aug(?:ust)?|Sep(?:tember)?|Oct(?:ober)?|Nov(?:ember)?|Dec(?:ember)?)\s+(?:19|20)\d{2})\b""",
+      RegexOption.IGNORE_CASE
+    )
     val yearRangeRegex = Regex("""\b(?:from\s+)?(19\d{2}|20\d{2})\s*(?:to|–|—|-|through)\s*(19\d{2}|20\d{2}|present)\b""", RegexOption.IGNORE_CASE)
-    val followUpRegex = Regex("""(?:\bmedian\s+follow-?up[^.,;\n]{0,35}|\bfollow-?up\s+(?:of|period\s+of)?\s*\d+(?:\.\d+)?[- ]?(?:day|week|month|year)s?\b|\b\d+(?:\.\d+)?[- ]?(?:day|week|month|year)s?\s+follow-?up\b)""", RegexOption.IGNORE_CASE)
+    val followUpRegex = Regex("""(?:\bmedian\s+follow-?up[^.,;\n]{0,35}|\bfollow-?up\s+(?:of|period\s+of)?\s*\d+(?:\.\d+)?[- ]?(?:day|week|month|year)s?\b|\b\d+(?:\.\d+)?[- ]?(?:day|week|month|year)s?\s+follow-?up\b|\b(?:over\s+(?:a\s+)?|spanning\s+|during\s+the\s+first\s+)(?:almost\s+)?\d+(?:\.\d+)?[- ]?(?:day|week|month|year)s?\b)""", RegexOption.IGNORE_CASE)
     val genericDurationRegex = Regex("""\b\d+(?:\.\d+)?[- ]?(?:day|week|month|year)s?\b""", RegexOption.IGNORE_CASE)
 
     val horizonExtracted = if (isReviewOrMeta) {
-      extractRankedCandidate(corpus, text, yearRangeRegex).takeIf { it.value != null }
+      extractRankedCandidate(corpus, text, fullDateRangeRegex).takeIf { it.value != null }
+        ?: extractRankedCandidate(corpus, text, yearRangeRegex).takeIf { it.value != null }
         ?: extractRankedCandidate(corpus, text, Regex("""\b(?:searched\s+(?:from|up\s+to|until)|inception\s+(?:to|through|until)|published\s+(?:between|from))[^.,;\n]{4,55}""", RegexOption.IGNORE_CASE)).takeIf { it.value != null }
         ?: extractRankedCandidate(corpus, text, followUpRegex).takeIf { it.value != null }
         ?: extractRankedCandidate(corpus, text, Regex("""\bover\s+\d+(?:\.\d+)?[- ]?(?:day|week|month|year)s?\b""", RegexOption.IGNORE_CASE))
     } else {
-      extractRankedCandidate(corpus, text, followUpRegex).takeIf { it.value != null }
+      extractRankedCandidate(corpus, text, fullDateRangeRegex).takeIf { it.value != null }
+        ?: extractRankedCandidate(corpus, text, followUpRegex).takeIf { it.value != null }
         ?: extractRankedCandidate(corpus, text, yearRangeRegex).takeIf { it.value != null }
         ?: extractRankedCandidate(corpus, text, genericDurationRegex)
     }
@@ -628,9 +649,12 @@ object EpistemicSafeguardEngine {
     val entries = mutableListOf<DenominatorEntry>()
     val discrepancies = mutableListOf<DenominatorDiscrepancy>()
 
-    // Map SampleFlowRecords from StatisticalClaimParser into strict DenominatorCategories
+    // Map SampleFlowRecords from StatisticalClaimParser into strict unit-aware DenominatorCategories
     statAudit.sampleFlowRecords.forEach { rec ->
       val cat = when {
+        rec.stage == "EXCLUDED_OR_FOOTNOTE" -> null
+        rec.stage == "SESSION_DENOMINATOR" -> DenominatorCategory.SESSION_OR_EXPOSURE
+        rec.stage == "EVENT_COUNT" -> DenominatorCategory.EVENT_COUNT
         rec.label.contains("randomiz", true) || rec.label.contains("randomis", true) -> DenominatorCategory.RANDOMIZED
         rec.stage == "ENROLLED" -> DenominatorCategory.ENROLLED
         rec.stage == "ANALYZED" -> DenominatorCategory.ANALYZED
@@ -979,17 +1003,29 @@ object EpistemicSafeguardEngine {
       }
     }
 
-    // 2. Sample size differing between Methods and Results
+    // 2. Sample size differing between Methods and Results (participant-level denominators only!)
+    val nonParticipantUnits = setOf(
+      DenominatorCategory.SUBGROUP,
+      DenominatorCategory.SESSION_OR_EXPOSURE,
+      DenominatorCategory.EVENT_COUNT
+    )
+    val nonParticipantCtxRegex = Regex(
+      """\b(?:subgroup|sessions?|administrations?|events?|reports?|suicides?|deaths?|cases?|not\s+shown|excluded\s+from)\b""",
+      RegexOption.IGNORE_CASE
+    )
     val sectionNRegex = Regex("""\bN\s*=\s*(\d{1,3}(?:,\d{3})*|\d{2,6})\b""")
     val methodsNs = (
-      ledger.entries.filter { it.section.equals("Methods", true) && it.category != DenominatorCategory.SUBGROUP }.map { it.n } +
-        sectionNRegex.findAll(methodsBlock).mapNotNull { it.groupValues[1].replace(",", "").toIntOrNull() }
+      ledger.entries.filter { it.section.equals("Methods", true) && it.category !in nonParticipantUnits }.map { it.n } +
+        sectionNRegex.findAll(methodsBlock).mapNotNull { m ->
+          val ctx = methodsBlock.substring((m.range.first - 50).coerceAtLeast(0), (m.range.last + 50).coerceAtMost(methodsBlock.length))
+          if (nonParticipantCtxRegex.containsMatchIn(ctx)) null else m.groupValues[1].replace(",", "").toIntOrNull()
+        }
       ).distinct()
     val resultsNs = (
-      ledger.entries.filter { it.section in setOf("Results", "Tables") && it.category != DenominatorCategory.SUBGROUP }.map { it.n } +
+      ledger.entries.filter { it.section in setOf("Results", "Tables") && it.category !in nonParticipantUnits }.map { it.n } +
         sectionNRegex.findAll(resultsBlock).mapNotNull { m ->
-          val ctx = resultsBlock.substring((m.range.first - 35).coerceAtLeast(0), m.range.last)
-          if (ctx.contains("subgroup", ignoreCase = true)) null else m.groupValues[1].replace(",", "").toIntOrNull()
+          val ctx = resultsBlock.substring((m.range.first - 50).coerceAtLeast(0), (m.range.last + 50).coerceAtMost(resultsBlock.length))
+          if (nonParticipantCtxRegex.containsMatchIn(ctx)) null else m.groupValues[1].replace(",", "").toIntOrNull()
         }
       ).distinct()
     if (methodsNs.isNotEmpty() && resultsNs.isNotEmpty()) {
@@ -1414,8 +1450,19 @@ object EpistemicSafeguardEngine {
     }
 
     // 2. Image-only / scanned / unreadable tables
+    // PDFBox extracts vector PDF tables as space-separated text (without Markdown '|' or '\t'),
+    // and manuscripts routinely say "see Table S3" for supplementary tables while main Tables 1–3
+    // are fully searchable. Only flag IMAGE_ONLY_TABLES when coverage warnings indicate scanned/OCR
+    // imagery OR when main-text tables are referenced yet no searchable numeric table rows exist.
+    val hasSearchableNumericTables = Regex(
+      """(?i)\bTable\s+\d+\b[^\n]{0,120}\n(?:[^\n]*\d+(?:\.\d+)?%[^\n]*\n?|\s*[^\n]*\b\d{1,3}(?:,\d{3})+\b)"""
+    ).containsMatchIn(text) ||
+      Regex("""\b\d{1,3}(?:,\d{3})+\s+\d{1,3}(?:\.\d+)?%?\b""").findAll(text).take(5).count() >= 4 ||
+      text.contains("|") ||
+      text.contains("\t")
+    val referencesMainTable = Regex("""(?i)\bsee\s+table\s+\d+\b""").containsMatchIn(text)
     val hasScannedOrImageOnlyTables = (coverage != null && coverage.warnings.any { it.contains("scanned", true) || it.contains("image", true) || it.contains("ocr", true) }) ||
-      (l.contains("see table") && !text.contains("|") && !text.contains("\t") && statAudit.claims.none { !it.isFromReferenceOrCitation && it.pointEstimate != null })
+      (referencesMainTable && !hasSearchableNumericTables && extractionConfidence <= 3 && statAudit.claims.none { !it.isFromReferenceOrCitation && it.pointEstimate != null })
     if (hasScannedOrImageOnlyTables) {
       triggers.add(
         StopAndAskTrigger(
@@ -1526,6 +1573,7 @@ object EpistemicSafeguardEngine {
   // #11. EXPLICIT 8-SOURCE UNCERTAINTY BUDGET
   // ============================================================================
   private fun buildUncertaintyBudget(
+    rawText: String,
     l: String,
     subDesign: AuditSubDesign,
     statAudit: StatisticalAuditReport,
@@ -1535,11 +1583,17 @@ object EpistemicSafeguardEngine {
     coverageStatus: CoverageStatus,
     stopAndAsk: StopAndAskAssessment
   ): UncertaintyBudget {
+    val cleanBodyLower = buildCleanIdentityCorpus(rawText).cleanBodyText.lowercase(Locale.US).ifBlank { l }
     val active = statAudit.claims.filter { !it.isFromReferenceOrCitation }
     val hasCIs = active.any { it.ciLower != null && it.ciUpper != null }
     val hasModelFail = statAudit.verifiedModelMismatchCount > 0
     val hasMissingFail = ledger.discrepancies.any { it.discrepancyType in setOf("IMPOSSIBLE_ATTRITION", "TABLE_DENOMINATOR_DRIFT", "PROTOCOL_POPULATION_MISMATCH") }
-    val hasProtocol = l.contains("preregist") || l.contains("pre-regist") || l.contains("protocol") || l.contains("prospero") || l.contains("nct")
+    // Strictly match true preregistration / clinical trial IDs (e.g. NCT01234567) or statistical analysis plan;
+    // NEVER match raw substring "nct" (which falsely matched "distinct" and "conjunction"!).
+    val hasProtocol = Regex(
+      """\b(?:preregist\w*|pre-regist\w*|prospero|crd4\d{7,}|nct\d{8}|isrctn\d+|statistical\s+analysis\s+plan|study\s+protocol\s+(?:was\s+)?(?:registered|published|prespecified|approved))\b""",
+      RegexOption.IGNORE_CASE
+    ).containsMatchIn(cleanBodyLower)
     val isUnknownCoverage = coverageStatus == CoverageStatus.UNKNOWN ||
       extractionConfidence == DocumentCoverageReport.EXTRACTION_CONFIDENCE_UNKNOWN
 
@@ -1552,8 +1606,8 @@ object EpistemicSafeguardEngine {
       ),
       UncertaintyBudgetItem(
         UncertaintySource.MEASUREMENT,
-        level = if (l.contains("validated") || l.contains("blinded")) "LOW" else "MODERATE",
-        reportingStatus = if (l.contains("validated") || l.contains("reliability") || l.contains("blinded")) ReportingStatus.REPORTED_AND_ADEQUATE else ReportingStatus.NOT_REPORTED,
+        level = if (cleanBodyLower.contains("validated") || cleanBodyLower.contains("blinded")) "LOW" else "MODERATE",
+        reportingStatus = if (cleanBodyLower.contains("validated") || cleanBodyLower.contains("reliability") || cleanBodyLower.contains("blinded")) ReportingStatus.REPORTED_AND_ADEQUATE else ReportingStatus.NOT_REPORTED,
         note = "Instrument reliability, adjudication blinding, and misclassification bounds."
       ),
       UncertaintyBudgetItem(
@@ -1564,22 +1618,22 @@ object EpistemicSafeguardEngine {
       ),
       UncertaintyBudgetItem(
         UncertaintySource.MISSING_DATA,
-        level = if (hasMissingFail || l.contains("complete-case")) "HIGH" else if (l.contains("multiple imputation")) "LOW" else "MODERATE",
-        reportingStatus = if (hasMissingFail) ReportingStatus.REPORTED_BUT_INADEQUATE else if (l.contains("missing")) ReportingStatus.REPORTED_AND_ADEQUATE else ReportingStatus.NOT_REPORTED,
+        level = if (hasMissingFail || cleanBodyLower.contains("complete-case")) "HIGH" else if (cleanBodyLower.contains("multiple imputation")) "LOW" else "MODERATE",
+        reportingStatus = if (hasMissingFail) ReportingStatus.REPORTED_BUT_INADEQUATE else if (cleanBodyLower.contains("missing")) ReportingStatus.REPORTED_AND_ADEQUATE else ReportingStatus.NOT_REPORTED,
         note = if (hasMissingFail) "Unreconciled denominator/attrition shifts create high missingness uncertainty." else "Check missing-data mechanism (MCAR/MAR/MNAR)."
       ),
       UncertaintyBudgetItem(
         UncertaintySource.SELECTION,
-        level = if (subDesign == AuditSubDesign.RCT && !l.contains("per-protocol")) "LOW" else "MODERATE",
-        reportingStatus = if (l.contains("inclusion") || l.contains("eligibility") || l.contains("consort")) ReportingStatus.REPORTED_AND_ADEQUATE else ReportingStatus.NOT_REPORTED,
+        level = if (subDesign == AuditSubDesign.RCT && !cleanBodyLower.contains("per-protocol")) "LOW" else "MODERATE",
+        reportingStatus = if (cleanBodyLower.contains("inclusion") || cleanBodyLower.contains("eligibility") || cleanBodyLower.contains("consort")) ReportingStatus.REPORTED_AND_ADEQUATE else ReportingStatus.NOT_REPORTED,
         note = "Cohort eligibility, non-response, and post-baseline selection."
       ),
       UncertaintyBudgetItem(
         UncertaintySource.EXTRACTION_QUALITY,
         level = when {
           isUnknownCoverage -> "UNASSESSABLE"
-          stopAndAsk.shouldStopAndAsk || extractionConfidence in 1..2 -> "HIGH"
-          extractionConfidence == 3 || statAudit.unsupportedDisclosures.isNotEmpty() || (coverage?.omittedPages?.isNotEmpty() == true) -> "MODERATE"
+          extractionConfidence in 1..2 || stopAndAsk.triggers.any { it.triggerCode in setOf("MISSING_PAGES", "IMAGE_ONLY_TABLES", "TRUNCATED_EQUATIONS") } -> "HIGH"
+          extractionConfidence == 3 || statAudit.unsupportedDisclosures.isNotEmpty() || (coverage?.omittedPages?.isNotEmpty() == true) || stopAndAsk.shouldStopAndAsk -> "MODERATE"
           else -> "LOW"
         },
         reportingStatus = if (isUnknownCoverage || stopAndAsk.shouldStopAndAsk) ReportingStatus.NOT_ASSESSABLE_FROM_SUPPLIED_MATERIAL else ReportingStatus.REPORTED_AND_ADEQUATE,
@@ -1591,8 +1645,8 @@ object EpistemicSafeguardEngine {
       ),
       UncertaintyBudgetItem(
         UncertaintySource.EXTERNAL_VALIDITY,
-        level = if (l.contains("external validation") || l.contains("multicenter") || l.contains("multi-center")) "MODERATE" else "HIGH",
-        reportingStatus = if (l.contains("generaliz") || l.contains("external validation")) ReportingStatus.REPORTED_AND_ADEQUATE else ReportingStatus.NOT_REPORTED,
+        level = if (cleanBodyLower.contains("external validation") || cleanBodyLower.contains("multicenter") || cleanBodyLower.contains("multi-center") || cleanBodyLower.contains("national") || cleanBodyLower.contains("u.s. rems")) "MODERATE" else "HIGH",
+        reportingStatus = if (cleanBodyLower.contains("generaliz") || cleanBodyLower.contains("external validation")) ReportingStatus.REPORTED_AND_ADEQUATE else ReportingStatus.NOT_REPORTED,
         note = "Transportability across settings, demographics, and time periods."
       ),
       UncertaintyBudgetItem(

@@ -588,22 +588,29 @@ object PsychiatrySpecialtyAuditEngine {
       )
     }
 
-    fun anchorForMatch(match: MatchResult?, fallbackSection: String = "METHODS"): List<EvidenceAnchor> {
-      val target = match ?: Regex("\\S+.{15,160}").find(body) ?: return emptyList()
-      val sentenceRange = StudyDesignRouter.expandToSentence(body, target.range.first, target.range.last + 1)
-      val quote = body.substring(sentenceRange.first, sentenceRange.last).trim()
+    fun anchorForMatch(
+      match: MatchResult?,
+      fallbackSection: String = "METHODS",
+      sourceText: String = body
+    ): List<EvidenceAnchor> {
+      val target = match ?: return emptyList()
+      val sentenceRange = StudyDesignRouter.expandToSentence(sourceText, target.range.first, target.range.last + 1)
+      val quote = sourceText.substring(sentenceRange.first, sentenceRange.last).trim()
       if (quote.length < 8) return emptyList()
-      val page = StudyDesignRouter.resolvePageNumber(body, sentenceRange.first)
+      val rawOffset = manuscriptText.indexOf(quote).takeIf { it >= 0 }
+        ?: sentenceRange.first.coerceAtMost(manuscriptText.length)
+      val rawEnd = (rawOffset + quote.length).coerceAtMost(manuscriptText.length)
+      val page = StudyDesignRouter.resolvePageNumber(manuscriptText, rawOffset)
       val quoteSha = TamperEvidentAuditLog.sha256Hex(quote)
-      val anchorId = TypedEvidenceAnchor.computeAnchorId(docSha, page, fallbackSection, sentenceRange.first, sentenceRange.last, quoteSha)
+      val anchorId = TypedEvidenceAnchor.computeAnchorId(docSha, page, fallbackSection, rawOffset, rawEnd, quoteSha)
       return listOf(
         EvidenceAnchor(
           documentId = docSha.take(16),
           pageNumber = page,
           section = fallbackSection,
           exactQuote = quote,
-          startOffset = sentenceRange.first,
-          endOffset = sentenceRange.last,
+          startOffset = rawOffset,
+          endOffset = rawEnd,
           extractionMethod = "PsychiatrySpecialtyAuditV2",
           sourceChecksum = quoteSha,
           anchorId = anchorId,
@@ -702,28 +709,62 @@ object PsychiatrySpecialtyAuditEngine {
     val dxTimingAndDrift = Regex("\\b(?:diagnostic\\s+stability|longitudinal\\s+re[\\s-]?assessment|rater\\s+drift)\\b", RegexOption.IGNORE_CASE).containsMatchIn(body)
     val complexHighRiskExcluded = Regex("\\b(?:excluded\\s+.*?(?:suicid\\w*|comorbid\\w*|psychos\\w*|substance|older\\s+adults|elderly)|(?:older\\s+adults|elderly|patients\\s+with\\s+comorbid|comorbid\\w*|suicid\\w*)[^.\\n]*?\\bwere\\s+excluded|active\\s+suicidal\\s+ideation\\s+was\\s+an\\s+exclusion)\\b", RegexOption.IGNORE_CASE).containsMatchIn(body)
 
+    val isPharmacovigilanceRegistry = routingResult.effectiveClassification == StudyDesignCategory.REGISTRY_OR_EHR_STUDY ||
+      Regex(
+        "\\b(?:postmarketing|postapproval|pharmacovigilance|\\brems\\b|risk\\s+evaluation\\s+and\\s+mitigation\\s+strategy|spontaneous\\s+reports?|global\\s+medical\\s+safety|real[\\s-]world\\s+safety)\\b",
+        RegexOption.IGNORE_CASE
+      ).containsMatchIn(body)
+
     val diagnosticConcerns = mutableListOf<String>()
     if (routingResult.isPsychiatryFocused && !structuredInterviewUsed) {
-      diagnosticConcerns.add("Case ascertainment lacks a reported structured diagnostic interview (${structuredInterviewProp.clarification}) or relies on unstructured clinical impression / self-report cut-off.")
-      findings.add(
-        ReviewFinding(
-          id = nextFindingId(),
-          title = "Diagnostic Ascertainment Lacks Structured Clinical Interview or Inter-Rater Reliability",
-          allegation = "Psychiatric case definition (${structuredInterviewProp.clarification}) does not confirm a validated structured diagnostic interview (DSM-5-TR/ICD-11 CDDR aligned) in Methods/Results and/or omits rater qualifications and inter-rater reliability (kappa/ICC).",
-          severity = "MAJOR",
-          status = FindingStatus.PARTIALLY_SUPPORTED,
-          supportingEvidence = (structuredInterviewProp.sourceAnchors + anchorForMatch(dsm5 ?: icd11 ?: icd10, "METHODS")).distinctBy { it.anchorId }.take(2),
-          methodologicalJustification = "Unstructured diagnostic ascertainment increases diagnostic misclassification and heterogeneity across study sites.",
-          recommendedCorrection = "Report exact DSM-5-TR or WHO ICD-11 CDDR diagnostic criteria, structured interview instrument, rater training, and inter-rater reliability.",
-          reportingStatus = structuredInterviewProp.status.name,
-          flawTier = "MATERIALLY_WEAKENS_CONFIDENCE",
-          evidenceState = FindingEvidenceState.POTENTIAL_BIAS.name,
-          category = "PSYCHIATRY_DIAGNOSTIC_AUDIT",
-          assumptions = listOf("Clinical psychiatric diagnostic claim requires formal criteria and structured assessment"),
-          uncertainty = "Moderate — unstructured diagnosis may be acceptable only for pragmatic screening cohorts if explicitly framed as symptom screening",
-          recommendedHumanAction = "Verify whether case definition represents formal DSM/ICD syndrome diagnosis or symptom-scale screening positivity."
+      val dxContextMatch = dsm5Tr ?: dsm5 ?: icd11 ?: icd10 ?: Regex(
+        "\\b(?:treatment[\\s-]resistant\\s+depression|major\\s+depressive\\s+disorder|psychiatric\\s+diagnos\\w*|approved\\s+indications?)\\b",
+        RegexOption.IGNORE_CASE
+      ).find(body)
+      val dxAnchors = (structuredInterviewProp.sourceAnchors + anchorForMatch(dxContextMatch, "METHODS")).distinctBy { it.anchorId }.take(2)
+      if (isPharmacovigilanceRegistry) {
+        diagnosticConcerns.add("Real-world registry/pharmacovigilance cohort relies on routine prescriber clinical diagnosis rather than standardized structured interviews (expected for REMS/EHR surveillance, but introduces diagnostic heterogeneity).")
+        findings.add(
+          ReviewFinding(
+            id = nextFindingId(),
+            title = "Real-World Registry Diagnostic Heterogeneity (No Standardized Clinical Interview)",
+            allegation = "As a real-world pharmacovigilance/REMS surveillance cohort, psychiatric diagnoses (e.g., TRD vs. MDSI) reflect routine prescriber attestation rather than standardized structured clinical interviews; diagnostic misclassification and off-label indication drift cannot be quantified.",
+            severity = "MINOR",
+            status = if (dxAnchors.isNotEmpty()) FindingStatus.VERIFIED else FindingStatus.PARTIALLY_SUPPORTED,
+            supportingEvidence = dxAnchors,
+            methodologicalJustification = "Structured interviews (e.g., SCID-5) are not expected in national REMS/pharmacovigilance registries, but unverified prescriber-level diagnoses still limit subgroup specificity and comparability to clinical trial populations.",
+            recommendedCorrection = "Explicitly stratify safety outcomes by recorded indication (e.g., TRD vs. MDSI vs. off-label) and report missing/unverified indication rates.",
+            reportingStatus = structuredInterviewProp.status.name,
+            flawTier = "REQUIRES_REPORTING_CORRECTION",
+            evidenceState = FindingEvidenceState.POTENTIAL_BIAS.name,
+            category = "PSYCHIATRY_DIAGNOSTIC_AUDIT",
+            assumptions = listOf("National postmarketing REMS/EHR registries capture routine clinical diagnoses rather than research-grade structured interviews"),
+            uncertainty = "Low — expected structural limitation of real-world surveillance cohorts",
+            recommendedHumanAction = "Verify whether indication-stratified safety rates and off-label prescribing counts are disclosed."
+          )
         )
-      )
+      } else {
+        diagnosticConcerns.add("Case ascertainment lacks a reported structured diagnostic interview (${structuredInterviewProp.clarification}) or relies on unstructured clinical impression / self-report cut-off.")
+        findings.add(
+          ReviewFinding(
+            id = nextFindingId(),
+            title = "Diagnostic Ascertainment Lacks Structured Clinical Interview or Inter-Rater Reliability",
+            allegation = "Psychiatric case definition (${structuredInterviewProp.clarification}) does not confirm a validated structured diagnostic interview (DSM-5-TR/ICD-11 CDDR aligned) in Methods/Results and/or omits rater qualifications and inter-rater reliability (kappa/ICC).",
+            severity = "MAJOR",
+            status = FindingStatus.PARTIALLY_SUPPORTED,
+            supportingEvidence = dxAnchors,
+            methodologicalJustification = "Unstructured diagnostic ascertainment increases diagnostic misclassification and heterogeneity across study sites.",
+            recommendedCorrection = "Report exact DSM-5-TR or WHO ICD-11 CDDR diagnostic criteria, structured interview instrument, rater training, and inter-rater reliability.",
+            reportingStatus = structuredInterviewProp.status.name,
+            flawTier = "MATERIALLY_WEAKENS_CONFIDENCE",
+            evidenceState = FindingEvidenceState.POTENTIAL_BIAS.name,
+            category = "PSYCHIATRY_DIAGNOSTIC_AUDIT",
+            assumptions = listOf("Clinical psychiatric diagnostic claim requires formal criteria and structured assessment"),
+            uncertainty = "Moderate — unstructured diagnosis may be acceptable only for pragmatic screening cohorts if explicitly framed as symptom screening",
+            recommendedHumanAction = "Verify whether case definition represents formal DSM/ICD syndrome diagnosis or symptom-scale screening positivity."
+          )
+        )
+      }
     } else if (routingResult.isPsychiatryFocused && !interRaterReliability) {
       diagnosticConcerns.add("Inter-rater reliability (Cohen's kappa or ICC) for psychiatric diagnostic/clinical raters is not reported.")
     }
@@ -1037,6 +1078,130 @@ object PsychiatrySpecialtyAuditEngine {
       benefitsAndHarmsAnalyzedTogether = benefitHarmTogether,
       vulnerableSubgroupsAssessed = vulnerableSubgroups
     )
+
+    // 7.7 Pharmacovigilance & Real-World Psychiatric Safety Audit (COI/Internal Causality, Passive Mortality Under-Ascertainment, Exposure-Window & Pediatric Off-Label)
+    val fullBodyNoRefs = manuscriptText.substring(0, refBoundary)
+    if (isPharmacovigilanceRegistry && routingResult.isPsychiatryFocused) {
+      // (a) Passive spontaneous mortality/suicide under-ascertainment vs. linked national registries
+      val passiveMortalityMatch = Regex(
+        "\\b(?:completed\\s+suicides?|all[\\s-]cause\\s+mortality|mortality\\s+rate|suicide\\s+rate|fatal\\s+events?|deaths?)\\b[^.]{0,180}\\b(?:(?:patient|person)[\\s-]years?|spontaneous\\w*|us[\\s-]?gms|\\bgms\\b|safety\\s+database|postmarketing|\\brems\\b)\\b|\\b(?:spontaneous(?:ly)?\\s+reported|global\\s+medical\\s+safety|us[\\s-]?gms)\\b[^.]{0,180}\\b(?:deaths?|suicid\\w*|fatal|mortality)\\b",
+        RegexOption.IGNORE_CASE
+      ).find(fullBodyNoRefs)
+      val hasVitalRegistryLinkage = Regex(
+        "\\b(?:national\\s+death\\s+index|\\bndi\\b|vital\\s+statistics\\s+linkage|social\\s+security\\s+death\\s+master|death\\s+certificate\\s+linkage|linked\\s+mortality\\s+registry)\\b",
+        RegexOption.IGNORE_CASE
+      ).containsMatchIn(fullBodyNoRefs)
+      if (passiveMortalityMatch != null && !hasVitalRegistryLinkage) {
+        findings.add(
+          ReviewFinding(
+            id = nextFindingId(),
+            title = "Passive Spontaneous Mortality & Suicide Under-Ascertainment Bias (No Vital-Registry Linkage)",
+            allegation = "Mortality and completed-suicide incidence rates rely on passive/spontaneous postmarketing safety reports without National Death Index (NDI) or vital-statistics linkage, creating severe downward under-ascertainment bias—especially when contrasted against linked historical registry benchmarks.",
+            severity = "MAJOR",
+            status = FindingStatus.VERIFIED,
+            supportingEvidence = anchorForMatch(passiveMortalityMatch, "RESULTS", fullBodyNoRefs),
+            methodologicalJustification = "Spontaneous pharmacovigilance databases systematically under-capture out-of-clinic deaths and post-discontinuation suicides compared with actively linked national death registries, making direct rate comparisons non-equivalent.",
+            recommendedCorrection = "Link the REMS cohort to the National Death Index (or report sensitivity bounds under 2×–5× under-reporting) and avoid equating passive spontaneous rates with actively linked cohort mortality benchmarks.",
+            reportingStatus = "REPORTED_BUT_INADEQUATE",
+            flawTier = "MATERIALLY_WEAKENS_CONFIDENCE",
+            evidenceState = FindingEvidenceState.CLINICALLY_RELEVANT_CONCERN.name,
+            category = "PHARMACOVIGILANCE_ASCERTAINMENT_BIAS",
+            assumptions = listOf("Passive spontaneous safety reporting captures only an unknown fraction of community deaths"),
+            uncertainty = "Low — absence of vital-registry linkage is verifiable directly from Methods",
+            recommendedHumanAction = "Treat spontaneous mortality/suicide rates as strict lower bounds rather than population incidence estimates."
+          )
+        )
+      }
+
+      // (b) Internal manufacturer causality adjudication & sponsor COI without independent external committee
+      val internalCausalityMatch = Regex(
+        "\\b(?:no\\s+deaths?\\s+were\\s+considered\\s+to\\s+be\\s+related|causality\\s+(?:was\\s+)?assessed\\s+by\\s+the\\s+(?:company|sponsor|manufacturer|gms\\s+medical\\s+team)|determined\\s+by\\s+the\\s+(?:company|sponsor|gms\\s+medical\\s+team)|by\\s+the\\s+(?:us[\\s-]?)?gms\\s+medical\\s+team|employees?\\s+of\\s+(?:janssen|johnson\\s*&\\s*johnson))\\b",
+        RegexOption.IGNORE_CASE
+      ).find(fullBodyNoRefs)
+      val hasExternalAdjudication = Regex(
+        "\\b(?:independent\\s+(?:external\\s+)?(?:adjudication|safety|mortality)\\s+committee|blinded\\s+external\\s+adjudication|\\bdsmb\\b|data\\s+(?:and\\s+)?safety\\s+monitoring\\s+board)\\b",
+        RegexOption.IGNORE_CASE
+      ).containsMatchIn(fullBodyNoRefs)
+      if (internalCausalityMatch != null && !hasExternalAdjudication) {
+        findings.add(
+          ReviewFinding(
+            id = nextFindingId(),
+            title = "Manufacturer-Internal Death Causality Adjudication Without Independent External Review",
+            allegation = "Fatal adverse-event causality adjudication is performed internally by sponsor/safety-team personnel without an independent external adjudication committee, DSMB, or public case-narrative/raw-data auditability.",
+            severity = "MAJOR",
+            status = FindingStatus.VERIFIED,
+            supportingEvidence = anchorForMatch(internalCausalityMatch, "RESULTS", fullBodyNoRefs),
+            methodologicalJustification = "Unblinded sponsor-internal causality dismissal of fatal events (particularly when >45% of fatal reports lack specific cause-of-death coding or clinical details) introduces substantial adjudication bias and precludes independent verification.",
+            recommendedCorrection = "Commission an independent blinded external mortality adjudication panel, disclose standardized causality criteria (e.g., WHO-UMC / Naranjo), and publish de-identified fatal case narratives.",
+            reportingStatus = "REPORTED_BUT_INADEQUATE",
+            flawTier = "MATERIALLY_WEAKENS_CONFIDENCE",
+            evidenceState = FindingEvidenceState.POTENTIAL_BIAS.name,
+            category = "PHARMACOVIGILANCE_COI_ADJUDICATION",
+            assumptions = listOf("Independent adjudication is required to substantiate zero drug-related mortality claims"),
+            uncertainty = "Low — sponsor-internal adjudication and absence of external committee are explicit in text",
+            recommendedHumanAction = "Verify author COI disclosures, data-availability restrictions, and independent auditability of fatal case narratives."
+          )
+        )
+      }
+
+      // (c) Exposure-window boundary / administrative right-censoring artifact
+      val hasTimeToEventCensoringModel = Regex(
+        "\\b(?:kaplan[\\s-]meier|nelson[\\s-]aalen|fine[\\s-]gray|competing\\s+risks?\\s+model|cox\\s+proportional\\s+hazards)\\b",
+        RegexOption.IGNORE_CASE
+      ).containsMatchIn(fullBodyNoRefs)
+      val exposureBoundaryMatch = Regex(
+        "\\b(?:date\\s+of\\s+(?:the\\s+)?(?:first|initial)[^.]{0,140}(?:last|final)|(?:first|initial)\\s+(?:and|to)\\s+(?:the\\s+)?(?:last|final)\\s+(?:[a-z]+\\s+){0,3}(?:treatment\\s+)?(?:session|dose|administration|form|visit)s?|(?:patient|person)[\\s-]years?\\s+of\\s+(?:[a-z\\-]+\\s+){0,3}exposure|cumulative\\s+(?:patient|person)[\\s-]years?)\\b",
+        RegexOption.IGNORE_CASE
+      ).find(fullBodyNoRefs)
+      if (exposureBoundaryMatch != null && !hasTimeToEventCensoringModel) {
+        findings.add(
+          ReviewFinding(
+            id = nextFindingId(),
+            title = "Exposure-Window Boundary & Administrative Right-Censoring Artifact in Person-Time",
+            allegation = "Defining patient-years of exposure solely between the first and last recorded treatment sessions assigns zero person-time to single-session patients, excludes post-last-dose hazard windows (e.g., 30-day risk-at-discontinuation), and conflates late-cohort administrative right-censoring near data lock with treatment discontinuation.",
+            severity = "MAJOR",
+            status = FindingStatus.VERIFIED,
+            supportingEvidence = anchorForMatch(exposureBoundaryMatch, "METHODS", fullBodyNoRefs),
+            methodologicalJustification = "Truncating person-time at the last administered session omits delayed toxicity or post-discontinuation suicide risk while simultaneously deflating cumulative session counts for patients who initiated shortly before the data-lock date.",
+            recommendedCorrection = "Use Kaplan-Meier / Nelson-Aalen time-to-event methods accounting for administrative right-censoring, and add a sensitivity analysis extending each patient's at-risk window by 14–30 days after the final dose.",
+            reportingStatus = "REPORTED_BUT_INADEQUATE",
+            flawTier = "MATERIALLY_WEAKENS_CONFIDENCE",
+            evidenceState = FindingEvidenceState.CLINICALLY_RELEVANT_CONCERN.name,
+            category = "PHARMACOVIGILANCE_PERSON_TIME_BIAS",
+            assumptions = listOf("Administrative censoring near data lock must be separated from clinical attrition"),
+            uncertainty = "Low — exposure-time formula is explicitly specified in Methods",
+            recommendedHumanAction = "Request Kaplan-Meier retention curves stratified by initiation year and 30-day post-last-dose mortality sensitivity rates."
+          )
+        )
+      }
+
+      // (d) Off-label pediatric exposure (<18 years)
+      val pediatricOffLabelMatch = Regex(
+        "\\b(?:(?:≤|<=|<)\\s*12\\s+years?|13[–-]17\\s+years?|aged?\\s*<\\s*18|under\\s+18\\s+years?|pediatric\\s+patients?)\\b",
+        RegexOption.IGNORE_CASE
+      ).find(fullBodyNoRefs)
+      if (pediatricOffLabelMatch != null && Regex("\\badult(?:s)?\\b", RegexOption.IGNORE_CASE).containsMatchIn(fullBodyNoRefs)) {
+        findings.add(
+          ReviewFinding(
+            id = nextFindingId(),
+            title = "Off-Label Pediatric Exposure (<18 Years) Lacks Dedicated Safety Stratification",
+            allegation = "The surveillance cohort documents treatment of pediatric/adolescent patients (<18 years) despite adult-only FDA approval, yet omits dedicated pediatric adverse-event, suicidality, and consent/off-label governance analyses.",
+            severity = "MINOR",
+            status = FindingStatus.VERIFIED,
+            supportingEvidence = anchorForMatch(pediatricOffLabelMatch, "RESULTS", fullBodyNoRefs),
+            methodologicalJustification = "Off-label pediatric exposure to controlled psychoactive agents with boxed suicidality warnings requires age-stratified safety reporting.",
+            recommendedCorrection = "Provide a dedicated safety breakdown (sedation, dissociation, BP elevation, SAEs, suicidality) for patients aged <18 years.",
+            reportingStatus = "REPORTED_BUT_INADEQUATE",
+            flawTier = "REQUIRES_REPORTING_CORRECTION",
+            evidenceState = FindingEvidenceState.CLINICALLY_RELEVANT_CONCERN.name,
+            category = "PHARMACOVIGILANCE_PEDIATRIC_SAFETY",
+            assumptions = listOf("Off-label pediatric prescribing in an adult REMS cohort warrants stratified safety reporting"),
+            uncertainty = "Low — pediatric age strata appear explicitly in cohort demographics",
+            recommendedHumanAction = "Verify whether adverse events in patients <18 years were analyzed separately."
+          )
+        )
+      }
+    }
 
     return PsychiatrySpecialtyAuditResult(
       isPsychiatryApplicable = routingResult.isPsychiatryFocused,

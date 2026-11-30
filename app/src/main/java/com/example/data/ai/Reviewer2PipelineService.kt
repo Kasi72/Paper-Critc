@@ -1535,6 +1535,14 @@ class Reviewer2PipelineService {
       expectedManuscriptSha256 = refereeOutput.manifest.manuscriptSha256,
       expectedAuditCommitment = refereeOutput.auditCommitment
     )
+    val calibratedRefereeConfidence = calibrateScientificConfidence(
+      rawScientificConfidence = refereeConfidence,
+      extractionConfidence = extractionConfidence,
+      validationStatus = validationStatus,
+      abstained = refereeOutput.abstentionResult.shouldAbstainFromVerifiedVerdict || finalEpistemic?.stopAndAsk?.shouldStopAndAsk == true,
+      hadModelFallback = actualFallbackNotes.isNotEmpty(),
+      llmFindings = llmPartition
+    )
     val coverageDisclosure = buildString {
       if (coverageReport != null) {
         append(
@@ -1764,7 +1772,7 @@ class Reviewer2PipelineService {
         "[6-AXIS SCREENING SCORECARD: Score Status=$resolvedScoreStatus — " +
           "Calibrated 1-10 & 0-100 numeric scores WITHHELD (automated screening only; human adjudication required)]"
       )
-      appendLine("[CONFIDENCE:$refereeConfidence/5] [EXTRACTION_CONFIDENCE:$extractionConfidence/5] [MODE:${options.reviewMode.name}] [STATUS:$validationStatus]")
+      appendLine("[CONFIDENCE:$calibratedRefereeConfidence/5] [EXTRACTION_CONFIDENCE:$extractionConfidence/5] [MODE:${options.reviewMode.name}] [STATUS:$validationStatus]")
       appendLine("[RUBRIC:Methodology] $methodologyJustification")
       appendLine("[RUBRIC:Significance] $significanceJustification")
       appendLine("[RUBRIC:Clarity] $clarityJustification")
@@ -1851,7 +1859,7 @@ class Reviewer2PipelineService {
       originalityJustification = originalityJustification,
       mathRigorJustification = mathRigorJustification,
       reproducibilityJustification = reproducibilityJustification,
-      refereeConfidence = refereeConfidence,
+      refereeConfidence = calibratedRefereeConfidence,
       extractionConfidence = extractionConfidence,
       reviewMode = options.reviewMode.name,
       coverageDisclosure = coverageDisclosure,
@@ -2328,7 +2336,12 @@ class Reviewer2PipelineService {
          - NEVER mark a finding `VERIFIED` if you cannot copy a real verbatim quote from the manuscript or if it falsely claims something is absent when the text actually reports it. Use `CONTRADICTED` if Pass 1 made a false absence claim, and quote the paper's actual passage in `counterEvidenceQuote`!
          - Include any verified arithmetic/CI discrepancy from the deterministic pre-flight forensics (e.g., an impossible 95% CI in prose that conflicts with a Figure/Table) as a high-priority `Q-01` finding!
       3. DOMAIN-EXACT & CLINICAL/POLICY APPLICABILITY AUDITING:
-         - Strictly apply $studyDesignLabel standards. Distinguish reporting guidelines (PRISMA/CONSORT/STROBE) from risk-of-bias tools (RoB 2/NOS/JBI/AMSTAR-2) and certainty frameworks (GRADE).
+         - Strictly apply $studyDesignLabel standards. Distinguish reporting guidelines (PRISMA/CONSORT/STROBE/RECORD) from risk-of-bias tools (RoB 2/ROBINS-I/NOS/JBI/AMSTAR-2) and certainty frameworks (GRADE).
+         - EPIDEMIOLOGICAL & TERMINOLOGY PRECISION GUARDRAILS:
+           (a) Never conflate administrative right-censoring near a data-lock cutoff (e.g., patients initiating shortly before database lock) with clinical treatment discontinuation or attrition.
+           (b) Never recommend multiplicity corrections (Benjamini-Hochberg FDR, Bonferroni) when a descriptive surveillance study conducts zero hypothesis tests / reports zero p-values.
+           (c) Never escalate clinical definitions (e.g., do NOT relabel transient blood pressure elevation ≥20/15 mm Hg reaching ≥180/105 mm Hg as "hypertensive crises" unless acute end-organ damage is documented).
+           (d) Audit denominator unit consistency (patients vs. sessions vs. adverse-event counts), table arithmetic/rounding discrepancies, passive spontaneous mortality under-ascertainment vs. linked national registries, exposure-window boundary artifacts (first-to-last session truncation), and sponsor/manufacturer COI or internal-only death causality adjudication.
          - In `stage01iTo01nCodeAndDataAudit`, include both reproducibility/provenance AND clinical/policy applicability (population representativeness, HIC vs LMIC transferability, real-world decision utility).
       4. CLEAN TYPOGRAPHY & NEWLINE STRUCTURE:
          - NEVER wrap plain acronyms/units (IQR, CI, SD, OR, RR, HIC, LMIC, PRISMA) in $ dollar signs. Use Unicode symbols (≤, ≥, ±, ×, κ, I², τ², β).
@@ -2367,9 +2380,10 @@ class Reviewer2PipelineService {
       StudyDesignArchetype.CLINICAL_EPIDEMIOLOGICAL -> """
         DOMAIN QUANTITATIVE LENS (Biostatistics & Clinical Epidemiology):
         - Audit estimand & regression formulation (Cox PH proportional-hazards testing via Schoenfeld residuals, logistic/Poisson/negative-binomial overdispersion, mixed-effects GLMM random intercepts/slopes).
+        - For descriptive pharmacovigilance / REMS / registry studies: audit person-time denominator construction (first-to-last session truncation, zero person-time for single-session patients), administrative right-censoring near data lock (do NOT conflate with clinical discontinuation), passive vs. vital-registry-linked mortality ascertainment bias, and table sub-category sum / percentage rounding consistency.
         - Audit confounding & causal DAGs (collider bias, immortal-time bias, table-2 fallacy, competing risks via Fine-Gray vs Kaplan-Meier censoring).
-        - Audit sample size / statistical power / MDE, missing data mechanism (MCAR/MAR/MNAR, multiple imputation MICE vs complete-case bias), and exact CI geometry (log-symmetry for OR/RR/HR).
-        - Audit clinical effect magnitude (ARR, NNT, SMD) vs pure p-value significance and FWER/FDR multiplicity across primary/secondary endpoints.
+        - Audit sample size / statistical power / MDE, missing data mechanism (MCAR/MAR/MNAR, multiple imputation MICE vs complete-case bias), and exact CI geometry (log-symmetry for OR/RR/HR and positive incidence rates, NOT linear symmetry!).
+        - Audit clinical effect magnitude (ARR, NNT, SMD) vs pure p-value significance and FWER/FDR multiplicity ONLY when formal hypothesis tests / p-values are actually conducted (do NOT recommend FDR/Bonferroni for purely descriptive tables with zero hypothesis tests).
       """.trimIndent()
 
       StudyDesignArchetype.ECONOMETRICS_CAUSAL -> """
@@ -2953,10 +2967,22 @@ class Reviewer2PipelineService {
 
     private fun normalizeForExactQuoteMatch(input: String): String {
       return input
+        .replace("\uFB00", "ff")
+        .replace("\uFB01", "fi")
+        .replace("\uFB02", "fl")
+        .replace("\uFB03", "ffi")
+        .replace("\uFB04", "ffl")
+        .replace("\uFB05", "ft")
+        .replace("\uFB06", "st")
+        .replace("\u00AD", "")
+        .replace(Regex("""([A-Za-z])\uFFFD([a-z])"""), "$1$2")
+        .replace(Regex("""([A-Za-z])[\-\u2010\u2011]\s*\n\s*([a-z])"""), "$1$2")
         .lowercase(Locale.US)
         .replace('–', '-')
         .replace('—', '-')
         .replace('−', '-')
+        .replace('\u2010', '-')
+        .replace('\u2011', '-')
         .replace('“', '"')
         .replace('”', '"')
         .replace('’', '\'')
@@ -2991,14 +3017,53 @@ class Reviewer2PipelineService {
       val quoteSha = TamperEvidentAuditLog.sha256Hex(cleanQuote)
 
       val normQuote = normalizeForExactQuoteMatch(cleanQuote)
-      // Build a character-index mapping from normalized text back to raw text offsets
-      val normBuilder = StringBuilder(manuscriptText.length)
-      val normToRawIdx = IntArray(manuscriptText.length + 1)
+      // Build a character-index mapping from normalized text back to raw text offsets,
+      // expanding ligatures and skipping soft-hyphens / mid-word replacement-char line artifacts.
+      val normBuilder = StringBuilder(manuscriptText.length + 64)
+      val normToRawIdx = IntArray(manuscriptText.length * 3 + 4)
       var prevSpace = true
-      for (i in manuscriptText.indices) {
+      var i = 0
+      while (i < manuscriptText.length) {
         val rawCh = manuscriptText[i]
+        // Skip soft hyphen and mid-word U+FFFD artifact
+        if (rawCh == '\u00AD' || (rawCh == '\uFFFD' && i > 0 && i + 1 < manuscriptText.length && manuscriptText[i - 1].isLetter() && manuscriptText[i + 1].isLowerCase())) {
+          i++
+          continue
+        }
+        // Skip hyphenated line-break split inside a word (e.g. "admin-\nistered")
+        if ((rawCh == '-' || rawCh == '\u2010' || rawCh == '\u2011') && i > 0 && manuscriptText[i - 1].isLetter()) {
+          var j = i + 1
+          var sawNewline = false
+          while (j < manuscriptText.length && (manuscriptText[j] == ' ' || manuscriptText[j] == '\t' || manuscriptText[j] == '\r' || manuscriptText[j] == '\n')) {
+            if (manuscriptText[j] == '\n') sawNewline = true
+            j++
+          }
+          if (sawNewline && j < manuscriptText.length && manuscriptText[j].isLowerCase()) {
+            i = j
+            continue
+          }
+        }
+        val expanded: String? = when (rawCh) {
+          '\uFB00' -> "ff"
+          '\uFB01' -> "fi"
+          '\uFB02' -> "fl"
+          '\uFB03' -> "ffi"
+          '\uFB04' -> "ffl"
+          '\uFB05' -> "ft"
+          '\uFB06' -> "st"
+          else -> null
+        }
+        if (expanded != null) {
+          for (ch in expanded) {
+            normToRawIdx[normBuilder.length] = i
+            normBuilder.append(ch)
+          }
+          prevSpace = false
+          i++
+          continue
+        }
         val mapped = when (rawCh) {
-          '–', '—', '−' -> '-'
+          '–', '—', '−', '\u2010', '\u2011' -> '-'
           '“', '”' -> '"'
           '’', '‘' -> '\''
           else -> rawCh.lowercaseChar()
@@ -3014,6 +3079,7 @@ class Reviewer2PipelineService {
           normBuilder.append(mapped)
           prevSpace = false
         }
+        i++
       }
       val normDoc = normBuilder.toString().trimEnd()
 
@@ -4026,6 +4092,39 @@ class Reviewer2PipelineService {
       )
     }
 
+    /**
+     * Calibrates scientific appraisal confidence (1–5) so the report NEVER displays a contradictory
+     * "SCIENTIFIC CONF: 5/5" when primary models fell back to Lite, the abstention/provisional gate
+     * fired, extraction confidence is degraded, or LLM findings had 0 verbatim quote matches.
+     */
+    internal fun calibrateScientificConfidence(
+      rawScientificConfidence: Int,
+      extractionConfidence: Int,
+      validationStatus: String,
+      abstained: Boolean,
+      hadModelFallback: Boolean,
+      llmFindings: List<ReviewFinding>
+    ): Int {
+      var cap = 5
+      val upperStatus = validationStatus.uppercase(Locale.US)
+      if (abstained || upperStatus.contains("ABSTAIN") || upperStatus.contains("INSUFFICIENT")) {
+        cap = minOf(cap, 2)
+      }
+      if (upperStatus.contains("PROVISIONAL") || upperStatus.contains("REQUIRES_HUMAN")) {
+        cap = minOf(cap, 3)
+      }
+      if (hadModelFallback) {
+        cap = minOf(cap, 3)
+      }
+      if (extractionConfidence in 1..3) {
+        cap = minOf(cap, extractionConfidence)
+      }
+      if (llmFindings.isNotEmpty() && llmFindings.none { it.status == FindingStatus.VERIFIED }) {
+        cap = minOf(cap, 2)
+      }
+      return rawScientificConfidence.coerceIn(1, cap)
+    }
+
     // =========================================================================
     // P0-01, P0-02, P0-04, P1-08 & P1-10: SCIENTIFIC TRUTH-PRESERVATION GATE
     // =========================================================================
@@ -4830,9 +4929,18 @@ class Reviewer2PipelineService {
       val contextStmts = mutableListOf<String>()
       val openQuestions = mutableListOf<String>()
 
+      val sectionHeadingOnlyRegex = Regex(
+        """^(?:#+\s*)?(?:executive\s+assessment|the\s+bottom\s+line|future\s+research\s+agenda|editorial\s+decision\s+rationale|summary|conclusion)\s*:?\s*$""",
+        RegexOption.IGNORE_CASE
+      )
+
       afterDismissed.lines().map { it.trim() }.filter { it.isNotEmpty() }.forEach { line ->
         if (line.startsWith("[") && line.endsWith("]")) {
           contextStmts.add(line)
+          return@forEach
+        }
+        // Skip empty subheadings whose body prose is handled separately on subsequent lines
+        if (sectionHeadingOnlyRegex.matches(line)) {
           return@forEach
         }
         val explicitIds = findingIdRegex.findAll(line).map { it.groupValues[1].uppercase(Locale.US) }.distinct().toList()
@@ -4896,7 +5004,9 @@ class Reviewer2PipelineService {
           hadContradictedExplicitPointer || hadContradictedImplicitOverlap -> {
             // Quarantine opposing/misaligned prose as provisional open question and strip false verified ID tag
             val strippedLine = findingIdRegex.replace(line, "").replace(Regex("""\s+"""), " ").trim()
-            openQuestions.add("Provisional / Semantic Conflict Requiring Verification: $strippedLine")
+            if (strippedLine.length >= 6) {
+              openQuestions.add("Provisional / Semantic Conflict Requiring Verification: $strippedLine")
+            }
           }
           matchedUnverifiedIds.isNotEmpty() -> {
             openQuestions.add(line)
@@ -4905,7 +5015,10 @@ class Reviewer2PipelineService {
           // efficacy/safety/causality/adequacy claims AND negative methodological criticisms),
           // even when adjudicatedFindings is empty, so unsupported claims never slip into contextStatements.
           isSubstantiveScientificAssertion(line) -> {
-            openQuestions.add("Provisional (Unverified Assertion): $line")
+            val cleanedAssertion = line.trim().removePrefix("•").removePrefix("-").trim()
+            if (cleanedAssertion.length >= 8 && !sectionHeadingOnlyRegex.matches(cleanedAssertion)) {
+              openQuestions.add("Provisional (Unverified Assertion): $cleanedAssertion")
+            }
           }
           else -> {
             contextStmts.add(line)
@@ -5917,6 +6030,10 @@ class Reviewer2PipelineService {
       val outcomeProfiles = mutableListOf<OutcomeEvidenceProfile>()
       val seenOutcomeKeys = mutableSetOf<String>()
 
+      fun canonicalOutcomeKey(raw: String): String = raw.trim().lowercase(Locale.US)
+        .replace(Regex("""\s+"""), " ")
+        .removeSuffix("s")
+
       // 1. Derive profiles from structured statistical claims with co-located outcome context
       activeClaims.filter { it.pointEstimate != null || it.ciLower != null }.forEach { claim ->
         val quote = claim.sourceQuote
@@ -5928,7 +6045,7 @@ class Reviewer2PipelineService {
             "Reported quantitative outcome (${claim.effectMeasure})"
           } else null
         if (outcomeName != null) {
-          val key = "${outcomeName.lowercase(Locale.US)}|${claim.effectMeasure}|${claim.pointEstimate}|${claim.ciLower}|${claim.ciUpper}"
+          val key = "${canonicalOutcomeKey(outcomeName)}|${claim.effectMeasure}|${claim.pointEstimate}|${claim.ciLower}|${claim.ciUpper}"
           if (seenOutcomeKeys.add(key)) {
             outcomeProfiles.add(
               OutcomeEvidenceProfile(
@@ -5955,7 +6072,7 @@ class Reviewer2PipelineService {
             """(?i)(?:\b(?:a?hr|a?or|a?rr|irr|pr|md|smd|ard|arr|nnt|risk\s+ratio|odds\s+ratio|hazard\s+ratio|mean\s+difference)\b[^.\n]{0,45}\d|\b\d+\s*/\s*\d+\b[^.\n]{0,35}\b(?:vs\.?|versus)\b[^.\n]{0,35}\b\d+\s*/\s*\d+\b)"""
           ).containsMatchIn(sent)
           if (hasLocalEffect) {
-            val key = "${outcomeName.lowercase(Locale.US)}|sent|${sent.take(40)}"
+            val key = "${canonicalOutcomeKey(outcomeName)}|sent"
             if (seenOutcomeKeys.add(key)) {
               outcomeProfiles.add(
                 OutcomeEvidenceProfile(
@@ -5973,18 +6090,23 @@ class Reviewer2PipelineService {
         }
       }
 
+      val dedupedOutcomeProfiles = outcomeProfiles.distinctBy { canonicalOutcomeKey(it.outcomeName) }
       val hasPopulation = Regex("""(?i)\b(?:patients?|participants?|subjects?|adults?|children|infants?|cohorts?|individuals?)\b""").containsMatchIn(bodyText)
-      val hasComparator = Regex("""(?i)\b(?:placebo|control\s+(?:group|arm)|standard\s+of\s+care|usual\s+care|comparator|versus|vs\.?\s+(?:standard|usual|placebo|control|sham)|randomized\s+to\s+[^.\n]{1,60}\bor\b)\b""").containsMatchIn(bodyText)
-      val hasOutcomeEffectEvidence = outcomeProfiles.isNotEmpty()
+      // Require a genuine treatment comparator / control arm (do NOT match demographic or phase contrasts like "female versus male" or "induction versus maintenance")
+      val hasComparator = Regex(
+        """(?i)\b(?:placebo(?:\s+arm|\s+group|\s+control)?|control\s+(?:group|arm|cohort)|standard\s+of\s+care|usual\s+care|active\s+comparator|comparator\s+(?:arm|group|drug)|vs\.?\s+(?:standard|usual|placebo|control|sham)|versus\s+(?:standard|usual|placebo|control|sham|active\s+control)|randomized\s+to\s+[^.\n]{1,60}\bor\b)\b"""
+      ).containsMatchIn(bodyText)
+      val hasOutcomeEffectEvidence = dedupedOutcomeProfiles.isNotEmpty()
 
       if (startingRank < 0 || extractionConfidence <= 2 || statAudit?.designClassification?.abstained == true || !hasOutcomeEffectEvidence || !hasPopulation || !hasComparator) {
         val missingParts = buildList {
           if (startingRank < 0) add("clinical study design")
           if (extractionConfidence <= 2) add("sufficient extraction confidence")
+          if (statAudit?.designClassification?.abstained == true) add("unambiguous study design classification")
           if (!hasPopulation) add("target clinical population")
           if (!hasComparator) add("explicit comparator/control arm")
           if (!hasOutcomeEffectEvidence) add("co-located outcome-specific quantitative effect profile")
-        }
+        }.ifEmpty { listOf("complete structured PICO evidence") }
         return GradeCertaintyAssessment(
           startingLevel = startingLevel,
           startingRank = -1,
@@ -5996,7 +6118,7 @@ class Reviewer2PipelineService {
           verdictEnum = "INSUFFICIENT_EVIDENCE_FOR_ASSESSMENT",
           isAssessable = false,
           rationale = "Preliminary certainty screen withheld because structured outcome-specific PICO/evidence inputs are missing: ${missingParts.joinToString(", ")}.",
-          outcomeProfiles = outcomeProfiles
+          outcomeProfiles = dedupedOutcomeProfiles
         )
       }
 

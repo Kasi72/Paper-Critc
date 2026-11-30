@@ -152,7 +152,9 @@ enum class DenominatorCategory(val label: String) {
   OUTCOME_INCLUDED("Outcome-included"),
   SUBGROUP("Subgroup"),
   FOLLOWED_UP("Followed up"),
-  COMPLETE_DATA("Complete data")
+  COMPLETE_DATA("Complete data"),
+  SESSION_OR_EXPOSURE("Sessions / administrations"),
+  EVENT_COUNT("Adverse events / reports")
 }
 
 data class DenominatorEntry(

@@ -23,26 +23,37 @@ import kotlin.math.min
 object DomainStatisticalAuditModules {
 
   fun classifySubDesign(text: String, parentArchetype: StudyDesignArchetype): AuditSubDesign {
-    val activeBody = SemanticValidityEngine.extractActiveDesignClassificationText(text)
+    val activeBody = SemanticValidityEngine.extractPrimaryDesignScopeText(text)
     val l = activeBody.lowercase(Locale.US)
-    val hasMetaPooling = l.contains("meta-analysis") || l.contains("forest plot") || l.contains("random-effects") ||
-      l.contains("fixed-effect") || l.contains("dersimonian") || l.contains("tau-squared") || l.contains("τ²") ||
-      Regex("""\bi(?:\^2|²|2)\s*[=<>]""").containsMatchIn(l)
-    val hasSysReview = l.contains("systematic review") || l.contains("prisma") || l.contains("prospero") || l.contains("cochrane")
+    val isPharmacovigilance = l.contains("postmarketing") || l.contains("postapproval") ||
+      l.contains("pharmacovigilance") || l.contains("rems program") ||
+      l.contains("risk evaluation and mitigation strategy") || l.contains("real-world safety") ||
+      l.contains("patient monitoring forms") || l.contains("global medical safety")
+
+    val hasMetaPooling = !isPharmacovigilance && (
+      l.contains("meta-analysis") || l.contains("forest plot") || l.contains("random-effects") ||
+        l.contains("fixed-effect") || l.contains("dersimonian") || l.contains("tau-squared") || l.contains("τ²") ||
+        Regex("""\bi(?:\^2|²|2)\s*[=<>]""").containsMatchIn(l)
+      )
+    val hasSysReview = !isPharmacovigilance && (
+      l.contains("systematic review") || l.contains("prisma") || l.contains("prospero") || l.contains("cochrane")
+      )
     val hasTheoremProof = (l.contains("theorem") || l.contains("lemma") || l.contains("proposition")) &&
       (l.contains("proof") || l.contains("q.e.d") || l.contains("contradiction") || l.contains("convergence") || l.contains("banach") || l.contains("hilbert"))
     val hasMlBenchmark = l.contains("train/test") || l.contains("cross-validation") || l.contains("neural network") ||
       l.contains("transformer") || l.contains("ablation") || l.contains("hyperparameter") || l.contains("deep learning") ||
-      l.contains("random forest") || l.contains("xgboost") || l.contains("pr-auc") || l.contains("auroc") && l.contains("epoch")
+      l.contains("random forest") || l.contains("xgboost") || l.contains("pr-auc") || (l.contains("auroc") && l.contains("epoch"))
     val hasEconometrics = l.contains("difference-in-differences") || l.contains("instrumental variable") || l.contains("two-stage least squares") ||
       l.contains("2sls") || l.contains("regression discontinuity") || l.contains("staggered adoption") || l.contains("two-way fixed effects") ||
       l.contains("twfe") || l.contains("panel data") || l.contains("parallel trends")
     val hasDiagnostic = (l.contains("sensitivity") && l.contains("specificity")) || l.contains("quadas") ||
-      l.contains("stard") || l.contains("diagnostic accuracy") || l.contains("reference standard") || l.contains("ppv") && l.contains("npv")
+      l.contains("stard") || l.contains("diagnostic accuracy") || l.contains("reference standard") || (l.contains("ppv") && l.contains("npv"))
     val hasSurvival = l.contains("kaplan-meier") || l.contains("cox proportional") || l.contains("hazard ratio") ||
       l.contains("competing risk") || l.contains("fine-gray") || l.contains("time-to-event") || l.contains("log-rank")
-    val hasRct = l.contains("randomized controlled") || l.contains("randomised controlled") || l.contains("randomly assigned") ||
-      l.contains("consort") || l.contains("double-blind") || l.contains("placebo-controlled") || l.contains("intention-to-treat")
+    val hasRct = !isPharmacovigilance && (
+      l.contains("randomized controlled") || l.contains("randomised controlled") || l.contains("randomly assigned") ||
+        l.contains("consort") || l.contains("double-blind") || l.contains("placebo-controlled") || l.contains("intention-to-treat")
+      )
     val hasCaseControl = l.contains("case-control") || l.contains("case control") ||
       (l.contains("matched controls") && l.contains("cases"))
     val hasPredictionModel = l.contains("tripod") || l.contains("probast") ||
@@ -50,10 +61,11 @@ object DomainStatisticalAuditModules {
     val hasQualitative = l.contains("qualitative") || l.contains("coreq") || l.contains("srqr") ||
       l.contains("thematic analysis") || l.contains("grounded theory") || l.contains("semi-structured interview") ||
       l.contains("focus group")
-    val hasCohort = l.contains("cohort") || l.contains("strobe") || l.contains("propensity score") ||
+    val hasCohort = isPharmacovigilance || l.contains("cohort") || l.contains("strobe") || l.contains("propensity score") ||
       l.contains("retrospective") || l.contains("prospective observational") || l.contains("cross-sectional") || l.contains("observational")
 
     return when {
+      isPharmacovigilance -> AuditSubDesign.OBSERVATIONAL_COHORT
       hasMetaPooling -> AuditSubDesign.META_ANALYSIS
       hasSysReview -> AuditSubDesign.SYSTEMATIC_REVIEW
       hasQualitative && !hasRct && !hasPredictionModel -> AuditSubDesign.QUALITATIVE_STUDY

@@ -194,9 +194,19 @@ object ManuscriptForensicEngine {
       }
     }
     if (equations.size < 4) {
-      unicodeEquationRegex.findAll(cleanText).forEach { match ->
+      val proseThresholdNoiseRegex = Regex(
+        """(?i)\b(?:mm\s*hg|years?\s+old|sessions?|patients?|minutes?|mg\b|months?|days?|range\s*=|sd\s*=|iqr\s*=|ci\s*=|n\s*=|concomitant|medication|subgroup|baseline|administration|blood\s+pressure|systolic|diastolic)\b"""
+      )
+      val hasMathOperatorRegex = Regex("""[+\-*/^_∑∫∏√]|\\[a-zA-Z]+|\b(?:log|ln|exp|sin|cos|arg|min|max|sum|lim|sup|inf)\b""")
+      val bodyForEq = com.example.data.ai.semantic.SemanticValidityEngine.extractActiveDesignClassificationText(cleanText)
+      unicodeEquationRegex.findAll(bodyForEq).forEach { match ->
         val candidate = match.groupValues[1].trim()
-        if (candidate.length in 6..100 && candidate !in equations) {
+        val lowercaseWordCount = Regex("""\b[a-z]{3,}\b""").findAll(candidate).count()
+        val isGenuineMath = candidate.length in 6..100 &&
+          !proseThresholdNoiseRegex.containsMatchIn(candidate) &&
+          lowercaseWordCount <= 2 &&
+          (hasMathOperatorRegex.containsMatchIn(candidate) || Regex("""^[A-Za-z_][A-Za-z0-9_{}()\[\]]*\s*[=≈]\s*[-+0-9A-Za-z_^{}()\[\]*/+\s]+$""").matches(candidate))
+        if (isGenuineMath && candidate !in equations) {
           equations.add(candidate)
         }
       }
@@ -292,47 +302,63 @@ object ManuscriptForensicEngine {
       }
     }
 
-    // 4. Study Design Archetype Classification
-    val lower = cleanText.lowercase(Locale.US)
-    val isSystematicReview = lower.contains("systematic review") ||
-      lower.contains("meta-analysis") ||
-      lower.contains("meta analysis") ||
-      lower.contains("meta-analyses") ||
-      lower.contains("prisma") ||
-      (lower.contains("pubmed") && (lower.contains("embase") || lower.contains("psycinfo") || lower.contains("cochrane")))
-    val isMlPaper = lower.contains("neural network") ||
-      lower.contains("transformer") ||
-      lower.contains("train/val/test") ||
-      lower.contains("hyperparameter") ||
-      lower.contains("fine-tun") ||
-      lower.contains("crnn") ||
-      lower.contains("llm") ||
-      lower.contains("language model") ||
-      lower.contains("character error rate")
-    val isEconPaper = lower.contains("econometric") ||
-      lower.contains("difference-in-differences") ||
-      lower.contains("instrumental variable") ||
-      lower.contains("fixed effects") ||
-      lower.contains("abnormal return") ||
-      lower.contains("volatility") ||
-      lower.contains("equity") ||
-      lower.contains("backtest")
-    val isClinicalPaper = lower.contains("psychiatric") ||
-      lower.contains("clinical") ||
-      lower.contains("patient") ||
-      lower.contains("inpatient") ||
-      lower.contains("epidemiolog") ||
-      lower.contains("randomized controlled") ||
-      lower.contains("cohort") ||
-      lower.contains("hospital")
+    // 4. Study Design Archetype Classification (strictly exclude References & Discussion citations!)
+    val primaryDesignText = com.example.data.ai.semantic.SemanticValidityEngine.extractPrimaryDesignScopeText(cleanText)
+    val activeBodyText = com.example.data.ai.semantic.SemanticValidityEngine.extractActiveDesignClassificationText(cleanText)
+    val lower = activeBodyText.lowercase(Locale.US)
+    val primaryLower = primaryDesignText.lowercase(Locale.US)
 
-    val empiricalKeywords = listOf("dataset", "sample", "regression", "experiment", "train", "test", "p <", "baseline", "ablation", "empirical", "survey", "clinical", "systematic review", "meta-analysis", "cohort")
+    val isPharmacovigilanceOrRegistry = primaryLower.contains("postmarketing") ||
+      primaryLower.contains("postapproval") ||
+      primaryLower.contains("pharmacovigilance") ||
+      primaryLower.contains("rems program") ||
+      primaryLower.contains("risk evaluation and mitigation strategy") ||
+      primaryLower.contains("real-world safety") ||
+      primaryLower.contains("patient monitoring forms") ||
+      primaryLower.contains("global medical safety")
+
+    val isSystematicReview = !isPharmacovigilanceOrRegistry && (
+      primaryLower.contains("systematic review") ||
+        primaryLower.contains("meta-analysis") ||
+        primaryLower.contains("meta analysis") ||
+        primaryLower.contains("meta-analyses") ||
+        primaryLower.contains("prisma") ||
+        (primaryLower.contains("pubmed") && (primaryLower.contains("embase") || primaryLower.contains("psycinfo") || primaryLower.contains("cochrane")))
+      )
+    val isMlPaper = primaryLower.contains("neural network") ||
+      primaryLower.contains("transformer") ||
+      primaryLower.contains("train/val/test") ||
+      primaryLower.contains("hyperparameter") ||
+      primaryLower.contains("fine-tun") ||
+      primaryLower.contains("crnn") ||
+      primaryLower.contains("llm") ||
+      primaryLower.contains("language model") ||
+      primaryLower.contains("character error rate")
+    val isEconPaper = primaryLower.contains("econometric") ||
+      primaryLower.contains("difference-in-differences") ||
+      primaryLower.contains("instrumental variable") ||
+      primaryLower.contains("fixed effects") ||
+      primaryLower.contains("abnormal return") ||
+      primaryLower.contains("volatility") ||
+      primaryLower.contains("backtest")
+    val isClinicalPaper = isPharmacovigilanceOrRegistry ||
+      primaryLower.contains("psychiatric") ||
+      primaryLower.contains("clinical") ||
+      primaryLower.contains("patient") ||
+      primaryLower.contains("inpatient") ||
+      primaryLower.contains("epidemiolog") ||
+      primaryLower.contains("randomized controlled") ||
+      primaryLower.contains("cohort") ||
+      primaryLower.contains("hospital")
+
+    val empiricalKeywords = listOf("dataset", "sample", "regression", "experiment", "train", "test", "p <", "baseline", "ablation", "empirical", "survey", "clinical", "systematic review", "meta-analysis", "cohort", "patients", "rems", "postmarketing")
     val theoryKeywords = listOf("theorem", "lemma", "proof", "corollary", "proposition", "axiom", "banach", "asymptotic", "closed-form")
     val empHits = empiricalKeywords.count { lower.contains(it) }
     val theoHits = theoryKeywords.count { lower.contains(it) }
 
     val studyDesign = when {
       !isEmpiricalTrack || (theoHits >= 3 && empHits <= 1) -> StudyDesignArchetype.THEORETICAL_FORMAL
+      isPharmacovigilanceOrRegistry -> StudyDesignArchetype.CLINICAL_EPIDEMIOLOGICAL
       isSystematicReview -> StudyDesignArchetype.SYSTEMATIC_REVIEW_META_ANALYSIS
       isMlPaper -> StudyDesignArchetype.MACHINE_LEARNING_AI
       isEconPaper -> StudyDesignArchetype.ECONOMETRICS_CAUSAL

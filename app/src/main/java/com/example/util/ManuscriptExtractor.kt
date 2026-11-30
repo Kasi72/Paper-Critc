@@ -12,6 +12,7 @@ import com.example.data.ai.referee.PdfVisionPageRecord
 import com.tom_roush.pdfbox.android.PDFBoxResourceLoader
 import com.tom_roush.pdfbox.pdmodel.PDDocument
 import com.tom_roush.pdfbox.text.PDFTextStripper
+import com.tom_roush.pdfbox.text.TextPosition
 import java.io.BufferedReader
 import java.io.ByteArrayInputStream
 import java.io.ByteArrayOutputStream
@@ -998,18 +999,12 @@ object ManuscriptExtractor {
         if (doc.isEncrypted) {
           warnings.add("PDF is encrypted; text extraction may be restricted.")
         }
-        val stripper = PDFTextStripper().apply {
-          sortByPosition = true
-          addMoreFormatting = false
-        }
         val figureOrTableRegex = Regex(
           """\b(?:figure|fig\.|table|forest\s+plot|funnel\s+plot|prisma\s+flow)\s*\d*\b""",
           RegexOption.IGNORE_CASE
         )
         for (pageNum in 1..totalPageCount) {
-          stripper.startPage = pageNum
-          stripper.endPage = pageNum
-          val rawPageText = runCatching { stripper.getText(doc) }.getOrElse { "" }
+          val rawPageText = runCatching { extractPageColumnAware(doc, pageNum) }.getOrElse { "" }
           val cleanedPage = normalizeExtractedPdfPageText(rawPageText)
           val words = countWords(cleanedPage)
           val lowDensity = words < 35
@@ -1263,32 +1258,283 @@ object ManuscriptExtractor {
     }
   }
 
+  /**
+   * Column-aware PDF page text extraction.
+   *
+   * Raw `sortByPosition = true` interleaves left and right columns of two-column academic journal
+   * PDFs horizontally onto the same line, breaking sentences, section headers (`REFERENCES`), and
+   * verbatim quote verification. This extractor inspects geometric `TextPosition` coordinates to
+   * detect genuine two-column prose layouts and reads Full-Width spans + Left Column + Right Column
+   * in true reading order, falling back cleanly to native stream order (`sortByPosition = false`)
+   * or sorted single-column order when appropriate.
+   */
+  private fun extractPageColumnAware(doc: PDDocument, pageNum: Int): String {
+    val page = doc.getPage(pageNum - 1)
+    val pageWidth = page.mediaBox?.width?.takeIf { it > 100f } ?: 612f
+
+    data class TextSegment(
+      val xStart: Float,
+      val xEnd: Float,
+      val y: Float,
+      val text: String
+    )
+
+    val rawPositions = mutableListOf<TextPosition>()
+    val collector = object : PDFTextStripper() {
+      init {
+        sortByPosition = false
+        addMoreFormatting = false
+        startPage = pageNum
+        endPage = pageNum
+      }
+
+      override fun writeString(text: String?, textPositions: MutableList<TextPosition>?) {
+        if (textPositions != null) {
+          for (tp in textPositions) {
+            if (!tp.unicode.isNullOrEmpty()) {
+              rawPositions.add(tp)
+            }
+          }
+        }
+        super.writeString(text, textPositions)
+      }
+    }
+
+    val streamOrderText = collector.getText(doc).orEmpty()
+    if (rawPositions.size < 40) {
+      return streamOrderText
+    }
+
+    // Group TextPositions into horizontal baseline rows (tolerance 3.5pt), then split across column gaps >= 14pt
+    val sortedByY = rawPositions.sortedWith(compareBy<TextPosition> { it.yDirAdj }.thenBy { it.xDirAdj })
+    val yLines = mutableListOf<MutableList<TextPosition>>()
+    for (tp in sortedByY) {
+      val lastLine = yLines.lastOrNull()
+      if (lastLine == null || kotlin.math.abs(tp.yDirAdj - lastLine.first().yDirAdj) > 3.5f) {
+        yLines.add(mutableListOf(tp))
+      } else {
+        lastLine.add(tp)
+      }
+    }
+
+    val segments = mutableListOf<TextSegment>()
+    for (line in yLines) {
+      line.sortBy { it.xDirAdj }
+      val currentGroup = mutableListOf<TextPosition>()
+      fun flushGroup() {
+        if (currentGroup.isEmpty()) return
+        val sb = StringBuilder()
+        var prevEnd = currentGroup.first().xDirAdj
+        for (pos in currentGroup) {
+          val gap = pos.xDirAdj - prevEnd
+          val spaceThreshold = (pos.widthOfSpace.takeIf { it > 0.5f } ?: 3.0f) * 0.42f
+          if (sb.isNotEmpty() && gap > spaceThreshold && !sb.endsWith(" ")) {
+            sb.append(' ')
+          }
+          sb.append(pos.unicode)
+          prevEnd = pos.xDirAdj + pos.widthDirAdj
+        }
+        val txt = sb.toString().trim()
+        if (txt.isNotEmpty()) {
+          segments.add(
+            TextSegment(
+              xStart = currentGroup.first().xDirAdj,
+              xEnd = currentGroup.last().xDirAdj + currentGroup.last().widthDirAdj,
+              y = currentGroup.first().yDirAdj,
+              text = txt
+            )
+          )
+        }
+        currentGroup.clear()
+      }
+
+      for (tp in line) {
+        if (currentGroup.isNotEmpty()) {
+          val prev = currentGroup.last()
+          val prevEnd = prev.xDirAdj + prev.widthDirAdj
+          val gap = tp.xDirAdj - prevEnd
+          if (gap >= 14f) {
+            flushGroup()
+          }
+        }
+        currentGroup.add(tp)
+      }
+      flushGroup()
+    }
+
+    // Detect if the page has a genuine two-column prose gutter near the horizontal center [42%..58%]
+    val midLow = pageWidth * 0.42f
+    val midHigh = pageWidth * 0.58f
+    var bestGutterX = pageWidth * 0.50f
+    var bestGutterScore = -1
+    var candidateX = midLow
+    while (candidateX <= midHigh) {
+      val leftProse = segments.count { it.xEnd <= candidateX + 3f && (it.xEnd - it.xStart) >= pageWidth * 0.18f }
+      val rightProse = segments.count { it.xStart >= candidateX - 3f && (it.xEnd - it.xStart) >= pageWidth * 0.18f }
+      val crossing = segments.count { it.xStart < candidateX - 6f && it.xEnd > candidateX + 6f }
+      if (leftProse >= 5 && rightProse >= 5) {
+        val score = minOf(leftProse, rightProse) * 3 - crossing * 2
+        if (score > bestGutterScore) {
+          bestGutterScore = score
+          bestGutterX = candidateX
+        }
+      }
+      candidateX += 4f
+    }
+
+    val isTwoColumn = bestGutterScore >= 10
+    if (!isTwoColumn) {
+      // Single-column page or full-page table: check if streamOrderText is coherent; otherwise use sorted lines
+      val streamLines = streamOrderText.lines().filter { it.isNotBlank() }
+      val singleCharFrac = if (streamLines.isNotEmpty()) {
+        streamLines.count { it.trim().length <= 2 }.toDouble() / streamLines.size.toDouble()
+      } else 1.0
+      if (streamOrderText.length >= 40 && singleCharFrac < 0.25) {
+        return streamOrderText
+      }
+      return yLines.joinToString("\n") { line ->
+        line.sortBy { it.xDirAdj }
+        buildString {
+          var prevEnd = line.first().xDirAdj
+          for (pos in line) {
+            val gap = pos.xDirAdj - prevEnd
+            val spaceThresh = (pos.widthOfSpace.takeIf { it > 0.5f } ?: 3.0f) * 0.42f
+            if (isNotEmpty() && gap > spaceThresh && !endsWith(" ")) append(' ')
+            append(pos.unicode)
+            prevEnd = pos.xDirAdj + pos.widthDirAdj
+          }
+        }.trim()
+      }
+    }
+
+    // Two-column page detected! Partition rows into vertical bands:
+    // Full-width spans (crossing the gutter or multi-column table headers/rows) vs. two-column prose bands.
+    data class RowSegments(val y: Float, val segs: List<TextSegment>)
+    val rowGroups = segments.groupBy { (it.y / 3.5f).toInt() }
+      .values
+      .map { list -> RowSegments(list.first().y, list.sortedBy { it.xStart }) }
+      .sortedBy { it.y }
+
+    fun isFullWidthRow(row: RowSegments): Boolean {
+      if (row.segs.any { it.xStart < bestGutterX - 8f && it.xEnd > bestGutterX + 8f }) return true
+      // Multi-column table row spanning across both halves with 3+ short cells
+      val leftCells = row.segs.filter { it.xEnd <= bestGutterX + 4f }
+      val rightCells = row.segs.filter { it.xStart >= bestGutterX - 4f }
+      if (leftCells.isNotEmpty() && rightCells.size >= 2 && rightCells.all { it.text.length <= 16 }) return true
+      if (rightCells.isNotEmpty() && leftCells.size >= 2 && leftCells.all { it.text.length <= 16 }) return true
+      return false
+    }
+
+    val out = StringBuilder()
+    val pendingLeft = mutableListOf<String>()
+    val pendingRight = mutableListOf<String>()
+
+    fun flushTwoColumnBand() {
+      if (pendingLeft.isNotEmpty()) {
+        if (out.isNotEmpty()) out.append("\n\n")
+        out.append(pendingLeft.joinToString("\n"))
+        pendingLeft.clear()
+      }
+      if (pendingRight.isNotEmpty()) {
+        if (out.isNotEmpty()) out.append("\n\n")
+        out.append(pendingRight.joinToString("\n"))
+        pendingRight.clear()
+      }
+    }
+
+    for (row in rowGroups) {
+      if (isFullWidthRow(row)) {
+        flushTwoColumnBand()
+        if (out.isNotEmpty()) out.append('\n')
+        out.append(row.segs.joinToString("  ") { it.text })
+      } else {
+        val leftText = row.segs.filter { it.xEnd <= bestGutterX + 6f }.joinToString("  ") { it.text }
+        val rightText = row.segs.filter { it.xStart >= bestGutterX - 6f && it.xEnd > bestGutterX + 6f }.joinToString("  ") { it.text }
+        if (leftText.isNotBlank()) pendingLeft.add(leftText)
+        if (rightText.isNotBlank()) pendingRight.add(rightText)
+      }
+    }
+    flushTwoColumnBand()
+
+    val geometricText = out.toString().trim()
+    return if (geometricText.length >= (streamOrderText.length * 0.70).toInt()) geometricText else streamOrderText
+  }
+
   private fun normalizeExtractedPdfPageText(raw: String): String {
     if (raw.isBlank()) return ""
     return raw
       .replace("\r\n", "\n")
       .replace("\r", "\n")
-      // Rejoin hyphenated line-break words (e.g., "meta-\nanalysis" -> "meta-analysis" or "psy-\nchiatric" -> "psychiatric")
-      .replace(Regex("""([A-Za-z])-\n([a-z])"""), "$1$2")
+      // Normalize Unicode typographic ligatures and soft hyphens
+      .replace("\uFB00", "ff")
+      .replace("\uFB01", "fi")
+      .replace("\uFB02", "fl")
+      .replace("\uFB03", "ffi")
+      .replace("\uFB04", "ffl")
+      .replace("\uFB05", "ft")
+      .replace("\uFB06", "st")
+      .replace("\u00AD", "")
+      // Rejoin hyphenated / soft-hyphen / replacement-char line-break words (e.g., "esket-\namine", "clin\uFFFD\nical")
+      .replace(Regex("""([A-Za-z])[\-\u2010\u2011\uFFFD]\s*\n\s*([a-z])"""), "$1$2")
+      // Repair inline soft-hyphen replacement chars inside words (e.g., "clin\uFFFDical" -> "clinical")
+      .replace(Regex("""([A-Za-z])\uFFFD([a-z])"""), "$1$2")
       .replace(Regex("""[ \t]+\n"""), "\n")
       .replace(Regex("""\n{3,}"""), "\n\n")
       .trim()
   }
 
-  private fun inferTitleFromFirstPage(firstPageText: String, fileName: String): String {
-    val lines = firstPageText.lineSequence()
+  internal fun inferTitleFromFirstPage(firstPageText: String, fileName: String): String {
+    val rawLines = firstPageText.lineSequence()
       .map { it.trim() }
-      .filter { it.length in 14..210 }
-      .filterNot { line ->
-        val l = line.lowercase(Locale.US)
-        l.startsWith("http") || l.startsWith("doi") || l.startsWith("copyright") ||
-          l.startsWith("published") || l.startsWith("original article") ||
-          l.startsWith("review article") || l.startsWith("psychological medicine") ||
-          l.contains("cambridge.org") || l.contains("creativecommons")
-      }
+      .filter { it.isNotEmpty() }
       .toList()
-    val best = lines.firstOrNull { it.count { ch -> ch.isLetter() } >= 12 }
-    return if (best != null) DossierFormattingEngine.normalizeTitle(best) else cleanBaseTitle(fileName)
+
+    fun isBoilerplateHeader(line: String): Boolean {
+      val l = line.lowercase(Locale.US)
+      return l.length < 4 ||
+        l == "article" || l == "original article" || l == "research article" ||
+        l == "review article" || l == "brief report" || l == "editorial" ||
+        l.startsWith("http") || l.startsWith("doi") || l.startsWith("copyright") ||
+        l.startsWith("published") || l.startsWith("psychological medicine") ||
+        l.startsWith("am j psychiatry") || l.startsWith("jama") || l.startsWith("lancet") ||
+        l.startsWith("new england journal") || l.startsWith("nature ") ||
+        l.contains("cambridge.org") || l.contains("creativecommons") ||
+        Regex("""^\d{1,4}\s+[a-z]""").containsMatchIn(l) && l.length < 30
+    }
+
+    fun looksLikeAuthorOrBodyStart(line: String): Boolean {
+      val l = line.lowercase(Locale.US)
+      return l.startsWith("abstract") || l.startsWith("objective:") || l.startsWith("background:") ||
+        l.startsWith("introduction") || l.startsWith("methods:") ||
+        Regex("""\b(?:M\.?D\.?|Ph\.?D\.?|M\.?P\.?H\.?|Psy\.?D\.?|Pharm\.?D\.?|M\.?Sc\.?|D\.?N\.?P\.?)\b""").containsMatchIn(line) ||
+        line.count { it == ',' } >= 3
+    }
+
+    val startIdx = rawLines.indexOfFirst { line ->
+      line.length in 14..210 &&
+        !isBoilerplateHeader(line) &&
+        !looksLikeAuthorOrBodyStart(line) &&
+        line.count { ch -> ch.isLetter() } >= 12
+    }
+    if (startIdx < 0) return cleanBaseTitle(fileName)
+
+    val titleParts = mutableListOf(rawLines[startIdx])
+    var idx = startIdx + 1
+    while (idx < rawLines.size && titleParts.size < 4) {
+      val nextLine = rawLines[idx]
+      val prevLine = titleParts.last()
+      if (isBoilerplateHeader(nextLine) || looksLikeAuthorOrBodyStart(nextLine)) break
+      if (nextLine.length > 120) break
+      val shouldJoin = prevLine.endsWith(":") ||
+        prevLine.endsWith("–") ||
+        prevLine.endsWith("-") ||
+        (!prevLine.endsWith(".") && nextLine.length in 6..90 && nextLine.count { it.isLetter() } >= 5)
+      if (!shouldJoin) break
+      titleParts.add(nextLine)
+      idx++
+    }
+    val combined = titleParts.joinToString(" ").replace(Regex("""\s+"""), " ").trim()
+    return DossierFormattingEngine.normalizeTitle(combined)
   }
 
   private fun cleanBaseTitle(fileName: String): String {

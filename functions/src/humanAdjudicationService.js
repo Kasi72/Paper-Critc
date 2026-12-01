@@ -57,6 +57,32 @@ function computeHumanAttestationHash({
   return sha256Hex(payload);
 }
 
+const REVIEWER_GOVERNANCE_RETENTION_POLICY_ID = "reviewer-governance-retention-v1";
+const REVIEWER_GOVERNANCE_RETENTION_DAYS = 365;
+const REVIEWER_GOVERNANCE_RETENTION_MS = REVIEWER_GOVERNANCE_RETENTION_DAYS * 24 * 60 * 60 * 1000;
+
+function computeReviewerPseudonym({ reviewId = "", reviewerUid = "", role = "PRIMARY" }) {
+  const cleanUid = String(reviewerUid || "").trim();
+  if (!cleanUid) return null;
+  const digest = sha256Hex(
+    `paper_critic_reviewer_pseudonym_v1|${String(reviewId || "").trim()}|${cleanUid}|${String(role || "PRIMARY").trim().toUpperCase()}`
+  );
+  return `REV-${digest.slice(0, 8)}`;
+}
+
+function sanitizeOwnerVisibleRationale(rawRationale, reviewerUids = []) {
+  let text = String(rawRationale || "").trim();
+  // Scrub any email-like strings from owner-facing rationale first
+  text = text.replace(/[a-zA-Z0-9._%+-]+@[a-zA-Z0-9.-]+\.[a-zA-Z]{2,}/g, "[REDACTED-CONTACT]");
+  for (const uid of reviewerUids) {
+    const cleanUid = String(uid || "").trim();
+    if (!cleanUid || cleanUid.length < 3) continue;
+    const escaped = cleanUid.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
+    text = text.replace(new RegExp(escaped, "gi"), "[REDACTED-REVIEWER]");
+  }
+  return text;
+}
+
 function validateVerifiedReviewerDoc(reviewerDoc, reviewerUid, roleLabel) {
   if (!reviewerDoc || typeof reviewerDoc !== "object") {
     throw makeAdjudicationError(
@@ -94,6 +120,34 @@ function validateVerifiedReviewerDoc(reviewerDoc, reviewerUid, roleLabel) {
   }
 }
 
+function validateReviewerDomainCompatibility(reviewerDoc, requiredDomain, reviewerUid, roleLabel = "Reviewer") {
+  const cleanRequired = String(requiredDomain || "").trim().toLowerCase();
+  if (!cleanRequired || cleanRequired === "general" || cleanRequired === "unspecified") {
+    return;
+  }
+  const specialty = String(reviewerDoc?.specialty || "").trim().toLowerCase();
+  const allowedDomains = Array.isArray(reviewerDoc?.domains)
+    ? reviewerDoc.domains.map((d) => String(d || "").trim().toLowerCase())
+    : [];
+  const medicalKeywords = ["psych", "med", "clin", "biostat", "epidem", "neuro", "pharma"];
+  const isMedicalRequired = medicalKeywords.some((k) => cleanRequired.includes(k));
+  const isMedicalReviewer =
+    medicalKeywords.some((k) => specialty.includes(k)) ||
+    allowedDomains.some((d) => medicalKeywords.some((k) => d.includes(k)));
+  const exactOrSubstringMatch =
+    specialty.includes(cleanRequired) ||
+    cleanRequired.includes(specialty) ||
+    allowedDomains.includes(cleanRequired) ||
+    (isMedicalRequired && isMedicalReviewer);
+  if (!exactOrSubstringMatch) {
+    throw makeAdjudicationError(
+      "REVIEWER_SPECIALTY_MISMATCH",
+      `${roleLabel} (${reviewerUid}) specialty '${reviewerDoc?.specialty}' is incompatible with manuscript domain '${requiredDomain}'`,
+      403
+    );
+  }
+}
+
 async function recordAdjudicationAuditEvent({
   store,
   ownerUid = "",
@@ -111,11 +165,18 @@ async function recordAdjudicationAuditEvent({
   if (!store || typeof store.runTransaction !== "function") return null;
   const randomSuffix = crypto.randomBytes(6).toString("hex");
   const eventId = `evt_${nowMs}_${randomSuffix}`;
+  const cleanOwner = String(ownerUid || "").trim() || null;
+  const cleanActor = String(actorUid || "").trim() || null;
+  const cleanReviewId = String(reviewId || "").trim() || null;
+  const actorPseudonym = cleanActor
+    ? computeReviewerPseudonym({ reviewId: cleanReviewId || "global", reviewerUid: cleanActor, role: "ACTOR" })
+    : null;
   const eventDoc = {
     eventId,
-    ownerUid: String(ownerUid || "").trim() || null,
-    actorUid: String(actorUid || "").trim() || null,
-    reviewId: String(reviewId || "").trim() || null,
+    ownerUid: cleanOwner,
+    actorUid: cleanActor,
+    actorPseudonym,
+    reviewId: cleanReviewId,
     findingId: String(findingId || "").trim() || null,
     sessionId: String(sessionId || "").trim() || null,
     eventType: String(eventType || "ADJUDICATION_EVENT"),
@@ -127,11 +188,26 @@ async function recordAdjudicationAuditEvent({
     createdAt: new Date(nowMs),
     atMs: nowMs,
   };
+  const redactedOwnerEventDoc = {
+    eventId,
+    ownerUid: cleanOwner,
+    actorPseudonym,
+    reviewId: cleanReviewId,
+    findingId: String(findingId || "").trim() || null,
+    eventType: String(eventType || "ADJUDICATION_EVENT"),
+    outcome: String(outcome || "RECORDED"),
+    code: String(code || ""),
+    detail: sanitizeOwnerVisibleRationale(String(detail || "").slice(0, 500), [cleanActor]),
+    policyDecision: policyDecision || null,
+    policyVersion: HUMAN_QUORUM_POLICY_VERSION,
+    createdAt: new Date(nowMs),
+    atMs: nowMs,
+  };
   try {
     await store.runTransaction(async (tx) => {
       tx.set(`security_audit_events/${eventId}`, eventDoc);
-      if (eventDoc.ownerUid && SAFE_ID_REGEX.test(eventDoc.ownerUid)) {
-        tx.set(`users/${eventDoc.ownerUid}/adjudication_audit_events/${eventId}`, eventDoc);
+      if (cleanOwner && SAFE_ID_REGEX.test(cleanOwner)) {
+        tx.set(`users/${cleanOwner}/adjudication_audit_events/${eventId}`, redactedOwnerEventDoc);
       }
     });
   } catch {
@@ -189,6 +265,8 @@ async function resolveServerQuorumPolicy({ tx, ownerUid, reviewMode, nowMs = Dat
 
 /**
  * Issues a single-use, time-bounded server reviewer session bound to `(ownerUid, reviewId, findingId, reviewerUid, role)`.
+ * Validates reviewer credentials, COI status, domain/specialty compatibility, and independence from the manuscript owner
+ * and any existing primary reviewer on the same finding.
  */
 async function issueReviewerSession({
   store,
@@ -198,6 +276,7 @@ async function issueReviewerSession({
   reviewerUid,
   role,
   issuedByUid,
+  requiredDomain = "",
   ttlMs = 3600 * 1000,
   nowMs = Date.now(),
 }) {
@@ -241,6 +320,19 @@ async function issueReviewerSession({
       throw makeAdjudicationError("REVIEW_NOT_FOUND", `Review ${reviewPath} not found`, 404);
     }
 
+    let manifestDomain = String(requiredDomain || "").trim();
+    if (!manifestDomain && reviewDoc.analysisManifestJson) {
+      try {
+        const parsedManifest = JSON.parse(String(reviewDoc.analysisManifestJson || "{}"));
+        manifestDomain = String(parsedManifest.domain || "").trim();
+      } catch {
+        manifestDomain = "";
+      }
+    }
+    if (manifestDomain) {
+      validateReviewerDomainCompatibility(reviewerDoc, manifestDomain, cleanReviewerUid, `${cleanRole} reviewer`);
+    }
+
     let findings = [];
     try {
       findings = JSON.parse(String(reviewDoc.structuredFindingsJson || "[]"));
@@ -255,10 +347,31 @@ async function issueReviewerSession({
       );
     }
 
+    const nextRevisionNumber = Number(reviewDoc.revisionNumber || 1) + 1;
+    const defaultAdjId = `adj_${cleanFindingId}_v${nextRevisionNumber}`;
+    const existingAdjudication = await tx.get(`${reviewPath}/human_adjudications/${defaultAdjId}`);
+    if (
+      cleanRole === "SECONDARY" &&
+      existingAdjudication &&
+      existingAdjudication.primaryReviewerUid &&
+      String(existingAdjudication.primaryReviewerUid) === cleanReviewerUid
+    ) {
+      throw makeAdjudicationError(
+        "REVIEWER_INDEPENDENCE_VIOLATION",
+        "Secondary reviewer session cannot be issued to the same individual as the primary reviewer",
+        403
+      );
+    }
+
     const sessionId = `rsess_${crypto.randomBytes(12).toString("hex")}`;
     const sessionNonce = crypto.randomBytes(16).toString("hex");
     const expiresAtMs = nowMs + Math.max(60_000, Math.min(Number(ttlMs || 3600_000), 7 * 24 * 3600_000));
     const sessionPath = `${reviewPath}/reviewer_sessions/${sessionId}`;
+    const reviewerPseudonym = computeReviewerPseudonym({
+      reviewId: cleanReviewId,
+      reviewerUid: cleanReviewerUid,
+      role: cleanRole,
+    });
 
     const sessionRecord = {
       sessionId,
@@ -266,13 +379,17 @@ async function issueReviewerSession({
       reviewId: cleanReviewId,
       findingId: cleanFindingId,
       reviewerUid: cleanReviewerUid,
+      reviewerPseudonym,
       role: cleanRole,
+      requiredDomain: manifestDomain || "general",
       issuedByUid: cleanIssuerUid || "server-admin",
       nonce: sessionNonce,
       issuedAtMs: nowMs,
       expiresAtMs,
       used: false,
       usedAtMs: null,
+      revoked: false,
+      revokedAtMs: null,
       createdAt: new Date(nowMs),
       expiresAt: new Date(expiresAtMs),
     };
@@ -283,7 +400,261 @@ async function issueReviewerSession({
       sessionPath,
       nonce: sessionNonce,
       expiresAtMs,
+      reviewerPseudonym,
       sessionRecord,
+    };
+  });
+}
+
+/**
+ * Protected editor/admin reviewer-assignment workflow (`assignReviewerSession`):
+ * - Requires verified Firebase Auth `authenticatedEditorUid` + Firebase App Check (`appCheckVerified === true`).
+ * - Verifies `editor_admins/{authenticatedEditorUid}` in Firestore (`active === true && canAssignReviewers === true`).
+ * - Enforces independence (`authenticatedEditorUid !== ownerUid` and `reviewerUid !== ownerUid`),
+ *   reviewer credential & COI check, specialty/domain compatibility, and audit logging.
+ */
+async function assignReviewerSession({
+  store,
+  authenticatedEditorUid,
+  appCheckVerified = false,
+  ownerUid,
+  reviewId,
+  findingId,
+  reviewerUid,
+  role,
+  requiredDomain = "",
+  ttlMs = 3600 * 1000,
+  nowMs = Date.now(),
+}) {
+  const cleanEditorUid = String(authenticatedEditorUid || "").trim();
+  const cleanOwnerUid = String(ownerUid || "").trim();
+  const cleanReviewId = String(reviewId || "").trim();
+  const cleanFindingId = String(findingId || "").trim();
+  const cleanReviewerUid = String(reviewerUid || "").trim();
+
+  if (!cleanEditorUid) {
+    throw makeAdjudicationError("UNAUTHENTICATED", "Verified editor Firebase Auth UID is required", 401);
+  }
+  if (appCheckVerified !== true) {
+    throw makeAdjudicationError("APP_CHECK_REQUIRED", "Verified Firebase App Check token is required", 403);
+  }
+  if (!SAFE_ID_REGEX.test(cleanEditorUid)) {
+    throw makeAdjudicationError("INVALID_EDITOR_UID", "Malformed editor UID", 400);
+  }
+  if (cleanEditorUid === cleanOwnerUid) {
+    await recordAdjudicationAuditEvent({
+      store,
+      ownerUid: cleanOwnerUid,
+      actorUid: cleanEditorUid,
+      reviewId: cleanReviewId,
+      findingId: cleanFindingId,
+      eventType: "EDITOR_SELF_ASSIGNMENT_REJECTED",
+      outcome: "REJECTED",
+      code: "EDITOR_INDEPENDENCE_VIOLATION",
+      detail: "Manuscript owner cannot act as assigning editor for their own manuscript",
+      nowMs,
+    });
+    throw makeAdjudicationError(
+      "EDITOR_INDEPENDENCE_VIOLATION",
+      "Manuscript owner cannot assign reviewers to their own manuscript",
+      403
+    );
+  }
+
+  await store.runTransaction(async (tx) => {
+    const editorDoc = await tx.get(`editor_admins/${cleanEditorUid}`);
+    if (!editorDoc || editorDoc.active !== true || editorDoc.canAssignReviewers !== true) {
+      throw makeAdjudicationError(
+        "EDITOR_ROLE_REQUIRED",
+        `Actor '${cleanEditorUid}' does not hold an active editor_admins assignment credential`,
+        403
+      );
+    }
+  });
+
+  const issued = await issueReviewerSession({
+    store,
+    ownerUid: cleanOwnerUid,
+    reviewId: cleanReviewId,
+    findingId: cleanFindingId,
+    reviewerUid: cleanReviewerUid,
+    role,
+    issuedByUid: cleanEditorUid,
+    requiredDomain,
+    ttlMs,
+    nowMs,
+  });
+
+  await recordAdjudicationAuditEvent({
+    store,
+    ownerUid: cleanOwnerUid,
+    actorUid: cleanEditorUid,
+    reviewId: cleanReviewId,
+    findingId: cleanFindingId,
+    sessionId: issued.sessionId,
+    eventType: "REVIEWER_SESSION_ASSIGNED",
+    outcome: "ASSIGNED",
+    code: "OK",
+    detail: `Assigned ${String(role || "").toUpperCase()} reviewer (${issued.reviewerPseudonym})`,
+    nowMs,
+  });
+
+  return issued;
+}
+
+/**
+ * Protected editor/admin revocation of an unused reviewer session (`revokeReviewerSession`).
+ */
+async function revokeReviewerSession({
+  store,
+  authenticatedEditorUid,
+  appCheckVerified = false,
+  ownerUid,
+  reviewId,
+  sessionId,
+  reason = "Editorial reassignment or COI update",
+  nowMs = Date.now(),
+}) {
+  const cleanEditorUid = String(authenticatedEditorUid || "").trim();
+  const cleanOwnerUid = String(ownerUid || "").trim();
+  const cleanReviewId = String(reviewId || "").trim();
+  const cleanSessionId = String(sessionId || "").trim();
+
+  if (!cleanEditorUid) {
+    throw makeAdjudicationError("UNAUTHENTICATED", "Verified editor Firebase Auth UID is required", 401);
+  }
+  if (appCheckVerified !== true) {
+    throw makeAdjudicationError("APP_CHECK_REQUIRED", "Verified Firebase App Check token is required", 403);
+  }
+  if (
+    !SAFE_ID_REGEX.test(cleanOwnerUid) ||
+    !SAFE_ID_REGEX.test(cleanReviewId) ||
+    !SAFE_ID_REGEX.test(cleanSessionId)
+  ) {
+    throw makeAdjudicationError("INVALID_REVOCATION_PARAMETERS", "Valid ownerUid, reviewId, and sessionId are required", 400);
+  }
+
+  const result = await store.runTransaction(async (tx) => {
+    const editorDoc = await tx.get(`editor_admins/${cleanEditorUid}`);
+    if (!editorDoc || editorDoc.active !== true || editorDoc.canAssignReviewers !== true) {
+      throw makeAdjudicationError(
+        "EDITOR_ROLE_REQUIRED",
+        `Actor '${cleanEditorUid}' does not hold an active editor_admins credential`,
+        403
+      );
+    }
+    const sessionPath = `users/${cleanOwnerUid}/reviews/${cleanReviewId}/reviewer_sessions/${cleanSessionId}`;
+    const sessionDoc = await tx.get(sessionPath);
+    if (!sessionDoc) {
+      throw makeAdjudicationError("SESSION_NOT_FOUND", `Session '${cleanSessionId}' not found`, 404);
+    }
+    if (sessionDoc.used === true) {
+      throw makeAdjudicationError("SESSION_ALREADY_CONSUMED", `Session '${cleanSessionId}' was already consumed`, 409);
+    }
+    tx.update(sessionPath, {
+      revoked: true,
+      revokedAtMs: nowMs,
+      revokedByUid: cleanEditorUid,
+      revocationReason: String(reason || "").slice(0, 300),
+    });
+    return {
+      sessionId: cleanSessionId,
+      sessionPath,
+      revoked: true,
+      revokedAtMs: nowMs,
+    };
+  });
+
+  await recordAdjudicationAuditEvent({
+    store,
+    ownerUid: cleanOwnerUid,
+    actorUid: cleanEditorUid,
+    reviewId: cleanReviewId,
+    sessionId: cleanSessionId,
+    eventType: "REVIEWER_SESSION_REVOKED",
+    outcome: "REVOKED",
+    code: "OK",
+    detail: `Reviewer session revoked: ${String(reason || "").slice(0, 160)}`,
+    nowMs,
+  });
+
+  return result;
+}
+
+/**
+ * Records an immutable superseding correction or appeal event for a finalized adjudication
+ * without mutating or deleting the original `human_adjudications/{priorAdjudicationId}` record.
+ */
+async function submitAdjudicationAppealOrCorrection({
+  store,
+  authenticatedEditorUid,
+  appCheckVerified = false,
+  ownerUid,
+  reviewId,
+  priorAdjudicationId,
+  findingId,
+  appealReason,
+  nowMs = Date.now(),
+}) {
+  const cleanEditorUid = String(authenticatedEditorUid || "").trim();
+  const cleanOwnerUid = String(ownerUid || "").trim();
+  const cleanReviewId = String(reviewId || "").trim();
+  const cleanPriorAdjId = String(priorAdjudicationId || "").trim();
+  const cleanFindingId = String(findingId || "").trim();
+  const cleanReason = String(appealReason || "").trim();
+
+  if (!cleanEditorUid) {
+    throw makeAdjudicationError("UNAUTHENTICATED", "Verified editor Firebase Auth UID is required", 401);
+  }
+  if (appCheckVerified !== true) {
+    throw makeAdjudicationError("APP_CHECK_REQUIRED", "Verified Firebase App Check token is required", 403);
+  }
+  if (cleanReason.length < 20) {
+    throw makeAdjudicationError("INSUFFICIENT_APPEAL_REASON", "Appeal or correction rationale must be at least 20 characters", 400);
+  }
+
+  return store.runTransaction(async (tx) => {
+    const editorDoc = await tx.get(`editor_admins/${cleanEditorUid}`);
+    if (!editorDoc || editorDoc.active !== true || editorDoc.canAssignReviewers !== true) {
+      throw makeAdjudicationError(
+        "EDITOR_ROLE_REQUIRED",
+        `Actor '${cleanEditorUid}' does not hold an active editor_admins credential`,
+        403
+      );
+    }
+    const reviewPath = `users/${cleanOwnerUid}/reviews/${cleanReviewId}`;
+    const priorAdjPath = `${reviewPath}/human_adjudications/${cleanPriorAdjId}`;
+    const priorAdj = await tx.get(priorAdjPath);
+    if (!priorAdj || priorAdj.status !== "HUMAN_CONFIRMED") {
+      throw makeAdjudicationError(
+        "PRIOR_ADJUDICATION_NOT_FOUND",
+        `Finalized adjudication '${cleanPriorAdjId}' not found`,
+        404
+      );
+    }
+    const appealId = `appeal_${cleanPriorAdjId}_${nowMs}`;
+    const supersedingAdjudicationId = `${cleanPriorAdjId}_corr_${nowMs}`;
+    const appealRecord = {
+      appealId,
+      ownerUid: cleanOwnerUid,
+      reviewId: cleanReviewId,
+      findingId: cleanFindingId || priorAdj.findingId,
+      priorAdjudicationId: cleanPriorAdjId,
+      priorHumanAttestationSha256: priorAdj.humanAttestationSha256,
+      supersedingAdjudicationId,
+      authorizedByEditorUid: cleanEditorUid,
+      appealReason: cleanReason,
+      status: "OPEN_FOR_SUPERSEDING_QUORUM",
+      createdAt: new Date(nowMs),
+      createdAtMs: nowMs,
+    };
+    tx.set(`${reviewPath}/adjudication_appeals/${appealId}`, appealRecord);
+    return {
+      appealId,
+      priorAdjudicationId: cleanPriorAdjId,
+      supersedingAdjudicationId,
+      status: "OPEN_FOR_SUPERSEDING_QUORUM",
+      appealRecord,
     };
   });
 }
@@ -618,6 +989,13 @@ async function submitServerHumanAdjudication({
           403
         );
       }
+      if (session.revoked === true) {
+        throw makeAdjudicationError(
+          "SESSION_REVOKED",
+          `Reviewer session '${cleanSessionId}' has been revoked by an editor`,
+          403
+        );
+      }
       if (session.used === true) {
         throw makeAdjudicationError(
           "SESSION_ALREADY_CONSUMED",
@@ -633,9 +1011,17 @@ async function submitServerHumanAdjudication({
         );
       }
 
-      // 4. Verify authenticated reviewer's immutable expert_reviewers credential
+      // 4. Verify authenticated reviewer's immutable expert_reviewers credential + specialty compatibility
       const actorReviewerDoc = await tx.get(`expert_reviewers/${cleanActorUid}`);
       validateVerifiedReviewerDoc(actorReviewerDoc, cleanActorUid, `${session.role} reviewer`);
+      if (session.requiredDomain && session.requiredDomain !== "general") {
+        validateReviewerDomainCompatibility(
+          actorReviewerDoc,
+          session.requiredDomain,
+          cleanActorUid,
+          `${session.role} reviewer`
+        );
+      }
 
       // 5. Server-derived quorum policy (cannot be overridden by client)
       const policyDecision = await resolveServerQuorumPolicy({
@@ -671,6 +1057,7 @@ async function submitServerHumanAdjudication({
       const resolvedAdjudicationId =
         String(adjudicationId || "").trim() || `adj_${cleanFindingId}_v${nextRevisionNumber}`;
       const adjudicationPath = `${reviewPath}/human_adjudications/${resolvedAdjudicationId}`;
+      const redactedAdjudicationPath = `${reviewPath}/redacted_adjudications/${resolvedAdjudicationId}`;
       const existingAdjudication = await tx.get(adjudicationPath);
       if (existingAdjudication && existingAdjudication.status === "HUMAN_CONFIRMED") {
         throw makeAdjudicationError(
@@ -689,6 +1076,8 @@ async function submitServerHumanAdjudication({
         );
       }
 
+      const retentionDeleteAfter = new Date(nowMs + REVIEWER_GOVERNANCE_RETENTION_MS);
+
       // 7. Two-step quorum progression: perform ALL remaining Firestore transaction reads BEFORE any writes
       if (policyDecision.requireDoubleReview && session.role === "PRIMARY") {
         if (existingAdjudication && existingAdjudication.primaryReviewerUid) {
@@ -698,6 +1087,12 @@ async function submitServerHumanAdjudication({
             409
           );
         }
+        const primaryPseudonym = computeReviewerPseudonym({
+          reviewId: cleanReviewId,
+          reviewerUid: cleanActorUid,
+          role: "PRIMARY",
+        });
+        const redactedPrimaryRationale = sanitizeOwnerVisibleRationale(cleanRationale, [cleanActorUid]);
         const pendingRecord = {
           adjudicationId: resolvedAdjudicationId,
           status: "AWAITING_SECOND_REVIEWER",
@@ -706,6 +1101,7 @@ async function submitServerHumanAdjudication({
           reviewId: cleanReviewId,
           findingId: cleanFindingId,
           primaryReviewerUid: cleanActorUid,
+          primaryReviewerPseudonym: primaryPseudonym,
           primaryReviewerSessionId: cleanSessionId,
           primaryReviewerSpecialty: String(actorReviewerDoc.specialty),
           primaryReviewerCoiStatement: String(actorReviewerDoc.coiDisclosureStatement),
@@ -713,9 +1109,34 @@ async function submitServerHumanAdjudication({
           primaryRationale: cleanRationale,
           primaryApprovedAtMs: nowMs,
           secondaryReviewerUid: null,
+          secondaryReviewerPseudonym: null,
           secondApproved: false,
           disagreementResolved: false,
           policyDecision,
+          anonymityPreservedPostPublication: true,
+          retentionPolicyId: REVIEWER_GOVERNANCE_RETENTION_POLICY_ID,
+          retentionDays: REVIEWER_GOVERNANCE_RETENTION_DAYS,
+          retentionDeleteAfter,
+          serverVerifiedRecord: true,
+          createdAt: new Date(nowMs),
+          updatedAt: new Date(nowMs),
+        };
+        const redactedPendingRecord = {
+          adjudicationId: resolvedAdjudicationId,
+          status: "AWAITING_SECOND_REVIEWER",
+          promotedEvidenceState: null,
+          ownerUid: cleanOwnerUid,
+          userId: cleanOwnerUid,
+          reviewId: cleanReviewId,
+          findingId: cleanFindingId,
+          primaryReviewerPseudonym: primaryPseudonym,
+          secondaryReviewerPseudonym: null,
+          primaryApproved: true,
+          secondApproved: false,
+          disagreementResolved: false,
+          redactedRationale: redactedPrimaryRationale,
+          policyDecision,
+          anonymityPreservedPostPublication: true,
           serverVerifiedRecord: true,
           createdAt: new Date(nowMs),
           updatedAt: new Date(nowMs),
@@ -725,12 +1146,15 @@ async function submitServerHumanAdjudication({
           promotedEvidenceState: null,
           adjudicationId: resolvedAdjudicationId,
           adjudicationPath,
+          redactedAdjudicationPath,
           primaryReviewerUid: cleanActorUid,
+          primaryReviewerPseudonym: primaryPseudonym,
           requireDoubleReview: true,
           policyDecision,
           adjudicationRecord: pendingRecord,
+          redactedAdjudicationRecord: redactedPendingRecord,
         };
-        // All reads completed; commit rate limit, nonce, single-use session, pending record, and idempotency atomically
+        // All reads completed; commit rate limit, nonce, single-use session, pending record, redacted owner summary, and idempotency atomically
         tx.set(rateLimitPath, {
           actorUid: cleanActorUid,
           windowStartMs,
@@ -752,6 +1176,7 @@ async function submitServerHumanAdjudication({
           adjudicationId: resolvedAdjudicationId,
         });
         tx.set(adjudicationPath, pendingRecord);
+        tx.set(redactedAdjudicationPath, redactedPendingRecord);
         tx.set(idemPath, {
           idempotencyKey: cleanIdemKey,
           actorUid: cleanActorUid,
@@ -800,6 +1225,25 @@ async function submitServerHumanAdjudication({
         secondSessionId = cleanSessionId;
         combinedRationale = `${primaryRationale} | Secondary (${secondUid}): ${cleanRationale}`;
       }
+
+      const primaryPseudonym = computeReviewerPseudonym({
+        reviewId: cleanReviewId,
+        reviewerUid: primaryUid,
+        role: "PRIMARY",
+      });
+      const secondaryPseudonym = secondUid
+        ? computeReviewerPseudonym({
+            reviewId: cleanReviewId,
+            reviewerUid: secondUid,
+            role: "SECONDARY",
+          })
+        : null;
+      const redactedCombinedRationale = sanitizeOwnerVisibleRationale(
+        secondUid
+          ? `${primaryRationale} | Secondary (${secondaryPseudonym}): ${cleanRationale}`
+          : primaryRationale,
+        [primaryUid, secondUid]
+      );
 
       // 8. Verify external benchmark server-side BEFORE any writes (Firestore transaction read-before-write rule)
       const priorManifestObj = JSON.parse(String(priorReview.analysisManifestJson || "{}"));
@@ -856,10 +1300,12 @@ async function submitServerHumanAdjudication({
         reviewId: cleanReviewId,
         findingId: cleanFindingId,
         primaryReviewerUid: primaryUid,
+        primaryReviewerPseudonym: primaryPseudonym,
         primaryReviewerSessionId: primarySessionId,
         primaryReviewerSpecialty: String(primaryDoc.specialty),
         primaryReviewerCoiStatement: String(primaryDoc.coiDisclosureStatement),
         secondaryReviewerUid: secondUid || null,
+        secondaryReviewerPseudonym: secondaryPseudonym,
         secondaryReviewerSessionId: secondSessionId || null,
         secondaryReviewerSpecialty: secondDoc ? String(secondDoc.specialty) : null,
         secondaryReviewerCoiStatement: secondDoc ? String(secondDoc.coiDisclosureStatement) : null,
@@ -867,6 +1313,7 @@ async function submitServerHumanAdjudication({
         secondApproved: Boolean(secondUid),
         disagreementResolved: Boolean(disagreementResolved),
         humanRationale: combinedRationale,
+        redactedRationale: redactedCombinedRationale,
         approvedAtMs: nowMs,
         revisionVersion: nextRevisionNumber,
         priorVersionHash: priorAttestationSha256,
@@ -874,12 +1321,39 @@ async function submitServerHumanAdjudication({
         policyDecision,
         benchmarkValidationId: benchmarkCheck.benchmarkValidationId || null,
         benchmarkReportSha256: benchmarkCheck.benchmarkReportSha256 || null,
+        anonymityPreservedPostPublication: true,
+        retentionPolicyId: REVIEWER_GOVERNANCE_RETENTION_POLICY_ID,
+        retentionDays: REVIEWER_GOVERNANCE_RETENTION_DAYS,
+        retentionDeleteAfter,
         serverVerifiedRecord: true,
         updatedAt: new Date(nowMs),
       };
       if (!finalizedAdjudicationRecord.createdAt) {
         finalizedAdjudicationRecord.createdAt = new Date(nowMs);
       }
+
+      const confidentialLedgerPath = `confidential_reviewer_ledger/${cleanReviewId}_${resolvedAdjudicationId}`;
+      const confidentialGovernanceEntry = {
+        entryId: `${cleanReviewId}_${resolvedAdjudicationId}`,
+        adjudicationId: resolvedAdjudicationId,
+        ownerUid: cleanOwnerUid,
+        reviewId: cleanReviewId,
+        findingId: cleanFindingId,
+        primaryReviewerUid: primaryUid,
+        primaryReviewerPseudonym: primaryPseudonym,
+        primaryReviewerSpecialty: String(primaryDoc.specialty),
+        primaryReviewerCoiStatement: String(primaryDoc.coiDisclosureStatement),
+        secondaryReviewerUid: secondUid || null,
+        secondaryReviewerPseudonym: secondaryPseudonym,
+        secondaryReviewerSpecialty: secondDoc ? String(secondDoc.specialty) : null,
+        secondaryReviewerCoiStatement: secondDoc ? String(secondDoc.coiDisclosureStatement) : null,
+        humanAttestationSha256,
+        anonymityPreservedPostPublication: true,
+        retentionPolicyId: REVIEWER_GOVERNANCE_RETENTION_POLICY_ID,
+        retentionDays: REVIEWER_GOVERNANCE_RETENTION_DAYS,
+        retentionDeleteAfter,
+        createdAt: new Date(nowMs),
+      };
 
       const updatedFindings = findings.map((f, idx) =>
         idx === targetIdx
@@ -889,7 +1363,7 @@ async function submitServerHumanAdjudication({
               humanReviewRequired: false,
               humanAdjudicationId: resolvedAdjudicationId,
               humanAttestationSha256,
-              verificationNotes: `HUMAN_CONFIRMED (v${nextRevisionNumber}, attestation=${humanAttestationSha256.slice(0, 16)}): ${combinedRationale}`,
+              verificationNotes: `HUMAN_CONFIRMED (v${nextRevisionNumber}, attestation=${humanAttestationSha256.slice(0, 16)}): ${redactedCombinedRationale}`,
             }
           : f
       );
@@ -898,6 +1372,7 @@ async function submitServerHumanAdjudication({
       const updatedFindingsChecksum = sha256Hex(updatedFindingsJson.trim());
       const newReviewId = `${cleanReviewId.replace(/_v\d+$/, "")}_v${nextRevisionNumber}`;
       const newReviewPath = `users/${cleanOwnerUid}/reviews/${newReviewId}`;
+      const newRedactedAdjudicationPath = `${newReviewPath}/redacted_adjudications/${resolvedAdjudicationId}`;
 
       const manuscriptSha256 = String(priorManifestObj.manuscriptSha256 || "").toLowerCase();
       const lineageCommitment = HEX64_REGEX.test(manuscriptSha256)
@@ -948,6 +1423,34 @@ async function submitServerHumanAdjudication({
           ? "VERIFIED"
           : "ADJUDICATED_WITH_CAVEATS";
 
+      const redactedFinalRecord = {
+        adjudicationId: resolvedAdjudicationId,
+        status: "HUMAN_CONFIRMED",
+        promotedEvidenceState: "HUMAN_CONFIRMED",
+        decision: String(priorReview.refereeDecision || ""),
+        ownerUid: cleanOwnerUid,
+        userId: cleanOwnerUid,
+        reviewId: cleanReviewId,
+        newReviewId,
+        findingId: cleanFindingId,
+        primaryReviewerPseudonym: primaryPseudonym,
+        secondaryReviewerPseudonym: secondaryPseudonym,
+        primaryApproved: true,
+        secondApproved: Boolean(secondUid),
+        disagreementResolved: Boolean(disagreementResolved),
+        redactedRationale: redactedCombinedRationale,
+        approvedAtMs: nowMs,
+        revisionVersion: nextRevisionNumber,
+        priorVersionHash: priorAttestationSha256,
+        humanAttestationSha256,
+        policyDecision,
+        benchmarkReceiptSha256: benchmarkCheck.benchmarkReportSha256 || null,
+        anonymityPreservedPostPublication: true,
+        serverVerifiedRecord: true,
+        createdAt: finalizedAdjudicationRecord.createdAt,
+        updatedAt: new Date(nowMs),
+      };
+
       const updatedManifestJson = JSON.stringify({
         ...priorManifestObj,
         humanAdjudicationVerified: true,
@@ -956,11 +1459,13 @@ async function submitServerHumanAdjudication({
         pilotVisibility: policyDecision.pilotVisibility,
         humanQuorumPolicyVersion: policyDecision.policyVersion,
         humanAdjudicationRecordPath: adjudicationPath,
+        redactedAdjudicationRecordPath: redactedAdjudicationPath,
         humanAttestationSha256,
+        primaryReviewerPseudonym: primaryPseudonym,
+        secondaryReviewerPseudonym: secondaryPseudonym,
         externallyValidated: Boolean(benchmarkCheck.validated),
         benchmarkValidationId: benchmarkCheck.benchmarkValidationId || null,
-        corpusVersion: benchmarkCheck.report ? benchmarkCheck.report.corpusVersion : null,
-        calibrationModelVersion: benchmarkCheck.report ? benchmarkCheck.report.calibrationModelVersion : null,
+        benchmarkReceiptSha256: benchmarkCheck.benchmarkReportSha256 || null,
         benchmarkReportSha256: benchmarkCheck.benchmarkReportSha256 || null,
         scoringStatus: expertGatePassed ? "EXPERT_CALIBRATED" : "SCREENING_SIGNALS_ONLY",
         scoreStatus,
@@ -1062,6 +1567,9 @@ async function submitServerHumanAdjudication({
         promotedEvidenceState: "HUMAN_CONFIRMED",
         adjudicationId: resolvedAdjudicationId,
         adjudicationPath,
+        redactedAdjudicationPath,
+        newRedactedAdjudicationPath,
+        confidentialLedgerPath,
         newReviewId,
         newReviewVersionId: newReviewId,
         newReviewPath,
@@ -1074,11 +1582,19 @@ async function submitServerHumanAdjudication({
         policyDecision,
         externalBenchmarkValidated: Boolean(benchmarkCheck.validated),
         benchmarkValidationId: benchmarkCheck.benchmarkValidationId || null,
+        benchmarkReceiptSha256: benchmarkCheck.benchmarkReportSha256 || null,
         adjudicationRecord: finalizedAdjudicationRecord,
+        redactedAdjudicationRecord: redactedFinalRecord,
         newReviewDoc: finalNewReview,
       };
 
       tx.set(adjudicationPath, finalizedAdjudicationRecord);
+      tx.set(redactedAdjudicationPath, redactedFinalRecord);
+      tx.set(newRedactedAdjudicationPath, {
+        ...redactedFinalRecord,
+        reviewId: newReviewId,
+      });
+      tx.set(confidentialLedgerPath, confidentialGovernanceEntry);
       tx.set(newReviewPath, finalNewReview);
       tx.set(idemPath, {
         idempotencyKey: cleanIdemKey,
@@ -1127,9 +1643,17 @@ async function submitServerHumanAdjudication({
 module.exports = {
   submitServerHumanAdjudication,
   issueReviewerSession,
+  assignReviewerSession,
+  revokeReviewerSession,
+  submitAdjudicationAppealOrCorrection,
+  computeReviewerPseudonym,
+  sanitizeOwnerVisibleRationale,
+  validateReviewerDomainCompatibility,
   resolveServerQuorumPolicy,
   recordAdjudicationAuditEvent,
   computeHumanAttestationHash,
   validateVerifiedReviewerDoc,
   HUMAN_QUORUM_POLICY_VERSION,
+  REVIEWER_GOVERNANCE_RETENTION_POLICY_ID,
+  REVIEWER_GOVERNANCE_RETENTION_DAYS,
 };

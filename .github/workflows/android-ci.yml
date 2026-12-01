@@ -13,6 +13,17 @@ jobs:
       - name: Checkout repository
         uses: actions/checkout@v5
 
+      - name: Verify No Unlicensed Manuscript PDFs in public/assets
+        run: |
+          if [ -d "public/assets" ]; then
+            PDF_FILES=$(find public/assets -type f -iname "*.pdf" || true)
+            if [ -n "$PDF_FILES" ]; then
+              echo "ERROR: Unlicensed or user-uploaded PDF files found in public/assets:"
+              echo "$PDF_FILES"
+              exit 1
+            fi
+          fi
+
       - name: Set up JDK 21
         uses: actions/setup-java@v5
         with:
@@ -236,7 +247,7 @@ jobs:
             if (!Array.isArray(keyring.keys) || keyring.keys.length === 0) throw new Error("Empty attestation keyring");
             if (JSON.stringify(keyring).includes("PRIVATE KEY")) throw new Error("Private key leaked in Android keyring");
             const fn = require("./functions/index.js");
-            for (const name of ["onAnalysisJobCreated", "reapExpiredAnalysisJobs", "purgeExpiredArtifacts", "getAttestationPublicKeys", "submitHumanAdjudication"]) {
+            for (const name of ["onAnalysisJobCreated", "reapExpiredAnalysisJobs", "purgeExpiredArtifacts", "getAttestationPublicKeys", "submitHumanAdjudication", "assignReviewerSession", "revokeReviewerSession"]) {
               if (!fn[name]) throw new Error("Missing Cloud Function export: " + name);
             }
             if (!fn._internals || typeof fn._internals.issueReviewerSession !== "function") {

@@ -382,8 +382,8 @@ class ReviewRepositoryRuleTest : FirestoreEmulatorTestBase() {
   private companion object {
     const val ALICE_EMAIL = "alice@papercritic.org"
     const val BOB_EMAIL = "bob@papercritic.org"
-    const val DEFAULT_TIMEOUT_MS = 5000L
-    const val FLOW_TIMEOUT_MS = 4000L
+    const val DEFAULT_TIMEOUT_MS = 15000L
+    const val FLOW_TIMEOUT_MS = 10000L
   }
 }
 

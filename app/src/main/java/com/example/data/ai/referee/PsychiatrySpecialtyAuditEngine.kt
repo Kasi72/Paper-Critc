@@ -272,7 +272,13 @@ data class PropositionRecord(
   val status: PropositionStatus,
   val clarification: String,
   val sourceAnchors: List<EvidenceAnchor> = emptyList(),
-  val sectionNames: List<String> = emptyList()
+  val sectionNames: List<String> = emptyList(),
+  val actualUseState: String = "NOT_REPORTED",
+  val version: String = "UNSPECIFIED",
+  val timepoint: String = "UNSPECIFIED",
+  val assessorQualification: String = "UNSPECIFIED",
+  val population: String = "UNSPECIFIED",
+  val completionAnchorId: String? = null
 ) {
   fun toJson(): JSONObject = JSONObject().apply {
     put("id", id)
@@ -281,6 +287,12 @@ data class PropositionRecord(
     put("clarification", clarification)
     put("sectionNames", JSONArray(sectionNames))
     put("sourceAnchors", JSONArray(sourceAnchors.map { it.anchorId }))
+    put("actualUseState", actualUseState)
+    put("version", version)
+    put("timepoint", timepoint)
+    put("assessorQualification", assessorQualification)
+    put("population", population)
+    if (completionAnchorId != null) put("completionAnchorId", completionAnchorId)
   }
 }
 
@@ -497,67 +509,144 @@ object PsychiatrySpecialtyAuditEngine {
       )
     }
 
+    val plannedOnlySentenceRegex = Regex(
+      "\\b(?:will\\s+be\\s+(?:administered|assessed|evaluated|used|collected|performed)|planned\\s+to\\s+(?:use|administer|assess|evaluate|collect)|intended\\s+to\\s+(?:assess|administer|evaluate|use)\\b|protocol\\s+specified\\s+that[^.\\n]*?\\bwould\\s+be|scheduled\\s+to\\s+be\\s+(?:administered|assessed)|were\\s+to\\s+be\\s+(?:administered|assessed)\\s+but)\\b",
+      RegexOption.IGNORE_CASE
+    )
+    val versionAttrRegex = Regex(
+      "\\b(DSM-5-TR|DSM-5|DSM-IV(?:-TR)?|ICD-11|ICD-10|SCID-5(?:-[A-Z]+)?|M\\.?I\\.?N\\.?I\\.?(?:\\s*\\d+(?:\\.\\d+)?)?|HAM-D(?:-\\d+)?|HDRS(?:-\\d+)?|MADRS|PHQ-9|BDI-II|PANSS|YMRS|GAD-7|CAPS-5|Y-BOCS|C-SSRS|CGI-[SI]|MMRM|LOCF)\\b",
+      RegexOption.IGNORE_CASE
+    )
+    val timepointAttrRegex = Regex(
+      "\\b(at\\s+baseline|baseline(?:\\s+and\\s+week\\s+\\d+)?|week(?:s)?\\s+\\d+(?:\\s*(?:to|through|and|-)\\s*\\d+)?|day(?:s)?\\s+\\d+|month(?:s)?\\s+\\d+|every\\s+(?:study\\s+)?visit|each\\s+visit|post-treatment|follow-up|screening|endpoint)\\b",
+      RegexOption.IGNORE_CASE
+    )
+    val qualAttrRegex = Regex(
+      "\\b(board-certified\\s+psychiatrist\\w*|trained\\s+(?:independent\\s+)?(?:rater|clinician|assessor|interviewer)\\w*|blinded\\s+(?:independent\\s+)?(?:rater|clinician|assessor|adjudicator)\\w*|independent\\s+(?:blinded\\s+)?adjudicat\\w*|certified\\s+rater\\w*|self-report(?:ed)?|patient-reported)\\b",
+      RegexOption.IGNORE_CASE
+    )
+    val popAttrRegex = Regex(
+      "\\b((?:adult|adolescent|pediatric|elderly|outpatient|inpatient|treatment-resistant|major\\s+depressive|bipolar|schizophrenia)\\s+(?:patients|participants|subjects|adults|cohort|sample)|n\\s*=\\s*\\d+)\\b",
+      RegexOption.IGNORE_CASE
+    )
+
+    fun buildPropositionWithAttrs(
+      id: String,
+      label: String,
+      status: PropositionStatus,
+      clarification: String,
+      anchors: List<EvidenceAnchor>,
+      sections: List<String>,
+      actualUseState: String
+    ): PropositionRecord {
+      val primaryQuote = anchors.firstOrNull()?.exactQuote.orEmpty()
+      val version = versionAttrRegex.find(primaryQuote)?.groupValues?.getOrNull(1) ?: "UNSPECIFIED"
+      val timepoint = timepointAttrRegex.find(primaryQuote)?.groupValues?.getOrNull(1) ?: "UNSPECIFIED"
+      val qual = qualAttrRegex.find(primaryQuote)?.groupValues?.getOrNull(1) ?: "UNSPECIFIED"
+      val pop = popAttrRegex.find(primaryQuote)?.groupValues?.getOrNull(1) ?: "UNSPECIFIED"
+      val completionId = if (actualUseState == "ADMINISTERED_AND_ANALYZED" || actualUseState == "ADMINISTERED") {
+        anchors.firstOrNull()?.anchorId
+      } else null
+      return PropositionRecord(
+        id = id,
+        label = label,
+        status = status,
+        clarification = clarification,
+        sourceAnchors = anchors,
+        sectionNames = sections,
+        actualUseState = actualUseState,
+        version = version,
+        timepoint = timepoint,
+        assessorQualification = qual,
+        population = pop,
+        completionAnchorId = completionId
+      )
+    }
+
     fun evaluateProposition(
       id: String,
       label: String,
       positiveRegex: Regex,
       explicitNegationRegex: Regex? = null
     ): PropositionRecord {
-      data class Hit(val negated: Boolean, val section: String, val anchor: EvidenceAnchor)
+      data class Hit(val negated: Boolean, val plannedOnly: Boolean, val section: String, val anchor: EvidenceAnchor)
 
       val positiveHits = mutableListOf<Hit>()
       val negatedHits = mutableListOf<Hit>()
+      val plannedHits = mutableListOf<Hit>()
 
       for (seg in split.executionSegments) {
         val segBody = seg.body
         for (m in positiveRegex.findAll(segBody)) {
           val (sStart, sEnd) = sentenceBoundsAround(segBody, m.range.first)
+          val sentence = segBody.substring(sStart, sEnd)
           val preWin = segBody.substring(maxOf(sStart, m.range.first - 95), m.range.first)
           val postWin = segBody.substring(m.range.last + 1, minOf(sEnd, m.range.last + 1 + 65))
           val isBackground = BACKGROUND_ATTRIBUTION_REGEX.containsMatchIn(preWin)
           if (isBackground) continue
           val isNegated = PRE_NEGATION_REGEX.containsMatchIn(preWin) || POST_NEGATION_REGEX.containsMatchIn(postWin)
+          val isPlannedOnly = !isNegated && plannedOnlySentenceRegex.containsMatchIn(sentence)
           val anchor = buildSectionAnchor(seg.section, seg.startOffset + sStart, seg.startOffset + sEnd) ?: continue
-          val hit = Hit(isNegated, seg.section, anchor)
-          if (isNegated) negatedHits.add(hit) else positiveHits.add(hit)
+          val hit = Hit(isNegated, isPlannedOnly, seg.section, anchor)
+          when {
+            isNegated -> negatedHits.add(hit)
+            isPlannedOnly -> plannedHits.add(hit)
+            else -> positiveHits.add(hit)
+          }
         }
         if (explicitNegationRegex != null) {
           for (m in explicitNegationRegex.findAll(segBody)) {
             val (sStart, sEnd) = sentenceBoundsAround(segBody, m.range.first)
             val anchor = buildSectionAnchor(seg.section, seg.startOffset + sStart, seg.startOffset + sEnd) ?: continue
-            negatedHits.add(Hit(true, seg.section, anchor))
+            negatedHits.add(Hit(true, false, seg.section, anchor))
           }
         }
       }
 
       if (positiveHits.isNotEmpty() && negatedHits.isNotEmpty()) {
-        return PropositionRecord(
+        return buildPropositionWithAttrs(
           id = id,
           label = label,
           status = PropositionStatus.CONTRADICTED,
           clarification = "CROSS_SECTION_CONTRADICTION: Claimed positive in [${positiveHits.first().section}] but explicitly negated in [${negatedHits.first().section}].",
-          sourceAnchors = listOf(positiveHits.first().anchor, negatedHits.first().anchor),
-          sectionNames = listOf(positiveHits.first().section, negatedHits.first().section).distinct()
+          anchors = listOf(positiveHits.first().anchor, negatedHits.first().anchor),
+          sections = listOf(positiveHits.first().section, negatedHits.first().section).distinct(),
+          actualUseState = "NEGATED"
         )
       }
       if (positiveHits.isNotEmpty()) {
-        return PropositionRecord(
+        val hasResults = positiveHits.any { it.section == "RESULTS" }
+        val useState = if (hasResults) "ADMINISTERED_AND_ANALYZED" else "ADMINISTERED"
+        return buildPropositionWithAttrs(
           id = id,
           label = label,
           status = PropositionStatus.REPORTED,
           clarification = "REPORTED_IN_${positiveHits.first().section}",
-          sourceAnchors = positiveHits.take(2).map { it.anchor },
-          sectionNames = positiveHits.map { it.section }.distinct()
+          anchors = positiveHits.take(2).map { it.anchor },
+          sections = positiveHits.map { it.section }.distinct(),
+          actualUseState = useState
         )
       }
       if (negatedHits.isNotEmpty()) {
-        return PropositionRecord(
+        return buildPropositionWithAttrs(
           id = id,
           label = label,
           status = PropositionStatus.EXPLICITLY_REPORTED_NOT_DONE,
           clarification = "EXPLICITLY_REPORTED_NOT_DONE_IN_${negatedHits.first().section}",
-          sourceAnchors = negatedHits.take(2).map { it.anchor },
-          sectionNames = negatedHits.map { it.section }.distinct()
+          anchors = negatedHits.take(2).map { it.anchor },
+          sections = negatedHits.map { it.section }.distinct(),
+          actualUseState = "NEGATED"
+        )
+      }
+      if (plannedHits.isNotEmpty()) {
+        return buildPropositionWithAttrs(
+          id = id,
+          label = label,
+          status = PropositionStatus.UNCLEAR,
+          clarification = "PLANNED_OR_PROTOCOL_MENTION_ONLY_NOT_CONFIRMED_ADMINISTERED",
+          anchors = plannedHits.take(1).map { it.anchor },
+          sections = plannedHits.map { it.section }.distinct(),
+          actualUseState = "PLANNED_ONLY"
         )
       }
 
@@ -568,23 +657,25 @@ object PsychiatrySpecialtyAuditEngine {
         }
       }
       if (bgHits.isNotEmpty()) {
-        return PropositionRecord(
+        return buildPropositionWithAttrs(
           id = id,
           label = label,
           status = PropositionStatus.NOT_REPORTED,
           clarification = "BACKGROUND_OR_DISCUSSION_MENTION_ONLY_NOT_LOCATED_IN_METHODS",
-          sourceAnchors = bgHits.take(1),
-          sectionNames = bgHits.mapNotNull { it.section }.distinct()
+          anchors = bgHits.take(1),
+          sections = bgHits.mapNotNull { it.section }.distinct(),
+          actualUseState = "MENTION_ONLY"
         )
       }
 
-      return PropositionRecord(
+      return buildPropositionWithAttrs(
         id = id,
         label = label,
         status = PropositionStatus.NOT_REPORTED,
         clarification = "NOT_LOCATED_IN_SUPPLIED_MATERIAL",
-        sourceAnchors = emptyList(),
-        sectionNames = emptyList()
+        anchors = emptyList(),
+        sections = emptyList(),
+        actualUseState = "NOT_REPORTED"
       )
     }
 

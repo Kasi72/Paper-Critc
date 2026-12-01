@@ -837,16 +837,16 @@ class ReviewRepository(
         basePayload["scoreValue"] = null
         basePayload["compositeScore"] = null
       } else {
-        val resolvedAssessedStatus = if (rubric.scoreStatus == ScoreStatus.EXPERT_CALIBRATED.name &&
+        val isCalibrated = rubric.scoreStatus == ScoreStatus.EXPERT_CALIBRATED.name &&
           review.serverAttestationJson.isNotBlank()
-        ) {
+        val resolvedAssessedStatus = if (isCalibrated) {
           ScoreStatus.EXPERT_CALIBRATED.name
         } else {
           ScoreStatus.AI_PROVISIONAL.name
         }
         basePayload["scoreStatus"] = resolvedAssessedStatus
-        basePayload["scoreValue"] = authoritativeComposite.toInt()
-        basePayload["compositeScore"] = authoritativeComposite.toInt()
+        basePayload["scoreValue"] = if (isCalibrated) authoritativeComposite.toInt() else null
+        basePayload["compositeScore"] = if (isCalibrated) authoritativeComposite.toInt() else null
       }
       if (review.engineManifestJson.isNotBlank()) {
         basePayload["engineManifestJson"] = review.engineManifestJson.trim().take(8000)

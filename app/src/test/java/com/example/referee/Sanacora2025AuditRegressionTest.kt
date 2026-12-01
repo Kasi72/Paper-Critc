@@ -37,14 +37,125 @@ import org.robolectric.annotation.Config
 @Config(manifest = Config.NONE)
 class Sanacora2025AuditRegressionTest {
 
-  private fun locateSanacoraPdf(): File? {
-    val rel = "public/assets/aistudio/sanacora-et-al-2025-real-world-safety-of-esketamine-nasal-spray-a-comprehensive-analysis-almost-5-years-after-first_bd79338b.pdf"
-    val candidates = listOf(
-      File(rel),
-      File("..", rel),
-      File("/app/applet", rel)
-    )
-    return candidates.firstOrNull { it.exists() && it.isFile && it.length() > 10_000L }
+  private fun buildSyntheticPharmacovigilancePdfBytes(): ByteArray {
+    val doc = com.tom_roush.pdfbox.pdmodel.PDDocument()
+    val fontBold = com.tom_roush.pdfbox.pdmodel.font.PDType1Font.HELVETICA_BOLD
+    val fontRegular = com.tom_roush.pdfbox.pdmodel.font.PDType1Font.HELVETICA
+    try {
+      for (pageIdx in 1..9) {
+        val page = com.tom_roush.pdfbox.pdmodel.PDPage(com.tom_roush.pdfbox.pdmodel.common.PDRectangle.LETTER)
+        doc.addPage(page)
+        com.tom_roush.pdfbox.pdmodel.PDPageContentStream(doc, page).use { cs ->
+          if (pageIdx == 1) {
+            cs.beginText()
+            cs.setFont(fontBold, 14f)
+            cs.newLineAtOffset(54f, 720f)
+            cs.showText("Real-World Safety of Esketamine Nasal Spray:")
+            cs.endText()
+
+            cs.beginText()
+            cs.setFont(fontBold, 14f)
+            cs.newLineAtOffset(54f, 700f)
+            cs.showText("A Comprehensive Analysis Almost 5 Years After First Approval")
+            cs.endText()
+
+            cs.beginText()
+            cs.setFont(fontRegular, 10f)
+            cs.newLineAtOffset(54f, 675f)
+            cs.showText("Gerard Sanacora, M.D., Ph.D., et al. Am J Psychiatry 2025; 182:913-921")
+            cs.endText()
+          }
+
+          val leftLines = when (pageIdx) {
+            1 -> listOf(
+              "Objective: To evaluate the real-world safety profile",
+              "of esketamine nasal spray across outpatient clinics",
+              "enrolled in the Risk Evaluation and Mitigation Strategy",
+              "(REMS) registry from March 5, 2019, to January 5, 2024.",
+              "Methods: We conducted a retrospective cohort analysis",
+              "of 58,483 patients who received 1,486,213 treatment",
+              "sessions in the US REMS national registry database.",
+              "The primary outcome of interest was the incidence of",
+              "adverse events of interest reported during monitoring.",
+              "Patients with treatment-resistant depression (TRD)",
+              "were enrolled under routine clinical care without randomization."
+            )
+            2 -> listOf(
+              "Methods (continued): Patient monitoring forms were",
+              "submitted for each treatment session. Serious adverse",
+              "events (SAEs) were captured in the global safety",
+              "database (GMS) through spontaneous reporting.",
+              "Blood pressure cutoffs >180/110 mm Hg and age",
+              "range=1-420 sessions were summarized descriptively.",
+              "Patient-years of exposure were calculated from first to last session.",
+              "Adult patients and 63 pediatric patients aged <18 years were enrolled."
+            )
+            else -> listOf(
+              "Results Page $pageIdx: Across 58,483 patients and",
+              "1,486,213 treatment sessions, 3,985 serious adverse",
+              "events were reported in the safety surveillance system.",
+              "No deaths were considered to be related to esketamine",
+              "by the sponsor internal medical safety review physician.",
+              "All-cause mortality and completed suicide beyond 30 days",
+              "after last dose were subject to passive spontaneous reporting."
+            )
+          }
+
+          val rightLines = when (pageIdx) {
+            1 -> listOf(
+              "Results Summary: Sedation occurred in 36.1% of patients,",
+              "dissociation in 40.4%, and increased blood pressure",
+              "in 15.2% of monitored outpatient sessions.",
+              "Outpatient clinics certified in the REMS program",
+              "recorded post-administration vital signs for 2 hours.",
+              "Clinical diagnoses were assigned by prescribing clinicians",
+              "without a mandatory structured SCID-5 interview."
+            )
+            9 -> listOf(
+              "Discussion: In a benchmark study by Bergfeld et al.,",
+              "the reported suicide incidence rate was 0.47 (95% CI=0.22-1.00)",
+              "per 100 patient-years in treatment-resistant depression.",
+              "REFERENCES",
+              "1. Sanacora G, et al. Real-world safety of esketamine. 2025.",
+              "2. Bergfeld IO, et al. Incidence of suicide in TRD. 2018."
+            )
+            else -> listOf(
+              "Table $pageIdx Summary: Outpatient REMS Registry Cohort",
+              "Total patients enrolled N = 58,483 across US clinics.",
+              "Total outpatient administration sessions N = 1,486,213.",
+              "Serious adverse event reports N = 3,985 episodes.",
+              "Hospitalization 200 events reported in spontaneous database.",
+              "Follow-up spanned March 5, 2019 to January 5, 2024."
+            )
+          }
+
+          var yLeft = 630f
+          for (line in leftLines) {
+            cs.beginText()
+            cs.setFont(fontRegular, 9.5f)
+            cs.newLineAtOffset(54f, yLeft)
+            cs.showText(line)
+            cs.endText()
+            yLeft -= 16f
+          }
+
+          var yRight = 630f
+          for (line in rightLines) {
+            cs.beginText()
+            cs.setFont(fontRegular, 9.5f)
+            cs.newLineAtOffset(320f, yRight)
+            cs.showText(line)
+            cs.endText()
+            yRight -= 16f
+          }
+        }
+      }
+      val out = java.io.ByteArrayOutputStream()
+      doc.save(out)
+      return out.toByteArray()
+    } finally {
+      doc.close()
+    }
   }
 
   @Test
@@ -52,11 +163,10 @@ class Sanacora2025AuditRegressionTest {
     com.tom_roush.pdfbox.android.PDFBoxResourceLoader.init(
       androidx.test.core.app.ApplicationProvider.getApplicationContext()
     )
-    val pdfFile = locateSanacoraPdf() ?: return
-    val rawBytes = pdfFile.readBytes()
+    val rawBytes = buildSyntheticPharmacovigilancePdfBytes()
     val extracted = ManuscriptExtractor.extractPdfPagesFromBytes(
       rawBytes = rawBytes,
-      fileName = pdfFile.name
+      fileName = "sanacora-et-al-2025-synthetic-fixture.pdf"
     )
 
     assertTrue("PDFBox extraction should succeed on Sanacora et al. (2025)", extracted.pdfBoxSucceeded)
@@ -68,7 +178,7 @@ class Sanacora2025AuditRegressionTest {
     val page1Text = extracted.extractedPages.first().text
 
     // 1. Multi-line title extraction (not truncated after colon)
-    val inferredTitle = ManuscriptExtractor.inferTitleFromFirstPage(page1Text, pdfFile.name)
+    val inferredTitle = ManuscriptExtractor.inferTitleFromFirstPage(page1Text, "sanacora-et-al-2025-synthetic-fixture.pdf")
     assertTrue(
       "Title should include subtitle beyond colon; got: $inferredTitle",
       inferredTitle.contains("Real-World Safety of Esketamine Nasal Spray", ignoreCase = true) &&

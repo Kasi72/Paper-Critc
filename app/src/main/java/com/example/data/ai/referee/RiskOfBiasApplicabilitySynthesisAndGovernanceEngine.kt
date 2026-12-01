@@ -552,6 +552,24 @@ enum class ClinicalApplicabilityCategory(val displayBadge: String) {
   APPLICABILITY_UNCERTAIN("APPLICABILITY UNCERTAIN")
 }
 
+data class TransportabilityDimensionEvidenceRecord(
+  val dimension: String,
+  val reported: Boolean,
+  val adequateForTransportability: Boolean,
+  val sourceAnchorId: String? = null,
+  val detailSummary: String = "",
+  val evidenceGapReason: String = ""
+) {
+  fun toJson(): JSONObject = JSONObject().apply {
+    put("dimension", dimension)
+    put("reported", reported)
+    put("adequateForTransportability", adequateForTransportability)
+    put("sourceAnchorId", sourceAnchorId ?: JSONObject.NULL)
+    put("detailSummary", detailSummary)
+    put("evidenceGapReason", evidenceGapReason)
+  }
+}
+
 data class ClinicalApplicabilityAssessment(
   val category: ClinicalApplicabilityCategory,
   val representativenessAssessed: Boolean,
@@ -568,7 +586,9 @@ data class ClinicalApplicabilityAssessment(
   val applicabilityToPsychiatricPractice: String,
   val limitingFactors: List<String>,
   val humanTransportabilityApproved: Boolean = false,
-  val missingDimensions: List<String> = emptyList()
+  val missingDimensions: List<String> = emptyList(),
+  val inadequateDimensions: List<String> = emptyList(),
+  val transportabilityEvidenceRecords: List<TransportabilityDimensionEvidenceRecord> = emptyList()
 ) {
   fun toJson(): JSONObject = JSONObject().apply {
     put("category", category.name)
@@ -585,6 +605,8 @@ data class ClinicalApplicabilityAssessment(
     put("culturalAndHealthSystemTransferable", culturalAndHealthSystemTransferable)
     put("humanTransportabilityApproved", humanTransportabilityApproved)
     put("missingDimensions", JSONArray(missingDimensions))
+    put("inadequateDimensions", JSONArray(inadequateDimensions))
+    put("transportabilityEvidenceRecords", JSONArray(transportabilityEvidenceRecords.map { it.toJson() }))
     put("applicabilityToPsychiatricPractice", applicabilityToPsychiatricPractice)
     put("limitingFactors", JSONArray(limitingFactors))
   }
@@ -1172,19 +1194,101 @@ object BoundedMedicalAuditorOrchestrator {
     stats: MultiPassStatisticalAuditReport,
     humanTransportabilityApproved: Boolean = false
   ): ClinicalApplicabilityAssessment {
-    val execText = PsychiatrySpecialtyAuditEngine.splitManuscriptSections(manuscriptText)
-      .executionSegments.joinToString("\n") { it.body }
+    val split = PsychiatrySpecialtyAuditEngine.splitManuscriptSections(manuscriptText)
+    val execText = split.executionSegments.joinToString("\n") { it.body }
+    val docSha = TamperEvidentAuditLog.sha256Hex(manuscriptText)
     val elderlyOrComorbidExcluded = psychiatry.diagnosticAudit.complexOrHighRiskPatientsExcluded ||
       Regex("\\b(?:excluded.*?(?:older\\s+adults|elderly|age\\s*>\\s*65|comorbid|suicid\\w*|substance\\s+use)|(?:older\\s+adults|elderly|comorbid|substance\\s+use)[^.\\n]*?\\bwere\\s+excluded|exclusion\\s+criteria\\s+included\\s+.*?(?:comorbid|older|suicid))\\b", RegexOption.IGNORE_CASE).containsMatchIn(execText)
     val complexExcluded = elderlyOrComorbidExcluded || psychiatry.suicideSafetyAudit.highRiskParticipantsExcludedAtBaseline
 
-    val populationReported = Regex("\\b(?:adult|adolescent|pediatric|outpatient|inpatient|aged\\s+\\d+|years\\s+old|n\\s*=\\s*\\d+)\\b", RegexOption.IGNORE_CASE).containsMatchIn(execText)
-    val settingReported = Regex("\\b(?:inpatient|outpatient|primary\\s+care|community\\s+clinic|multicenter|university\\s+hospital|registry)\\b", RegexOption.IGNORE_CASE).containsMatchIn(execText)
-    val interventionReported = Regex("\\b(?:mg/day|dose|weekly\\s+sessions|cognitive\\s+behavioral|escitalopram|sertraline|placebo|intervention|treatment)\\b", RegexOption.IGNORE_CASE).containsMatchIn(execText)
-    val comparatorReported = Regex("\\b(?:placebo|control\\s+group|treatment\\s+as\\s+usual|tau|active\\s+comparator|standard\\s+of\\s+care)\\b", RegexOption.IGNORE_CASE).containsMatchIn(execText)
-    val outcomesReported = Regex("\\b(?:primary\\s+outcome|endpoint|mortality|remission|response|score|odds\\s+ratio|hazard\\s+ratio)\\b", RegexOption.IGNORE_CASE).containsMatchIn(execText)
-    val followUpReported = Regex("\\b(?:week\\s+\\d+|weeks|months|years|follow[\\s-]?up)\\b", RegexOption.IGNORE_CASE).containsMatchIn(execText)
-    val exclusionsReported = Regex("\\b(?:exclu(?:ded|sion)|inclusion\\s+criteria)\\b", RegexOption.IGNORE_CASE).containsMatchIn(execText)
+    fun evaluateDimension(
+      dimension: String,
+      presenceRegex: Regex,
+      adequacyRegex: Regex,
+      inadequacyReason: String
+    ): TransportabilityDimensionEvidenceRecord {
+      var anchorId: String? = null
+      var quote = ""
+      for (seg in split.executionSegments) {
+        val m = presenceRegex.find(seg.body) ?: continue
+        val sentRange = StudyDesignRouter.expandToSentence(seg.body, m.range.first, m.range.last + 1)
+        quote = seg.body.substring(sentRange.first, sentRange.last).trim()
+        val absStart = seg.startOffset + sentRange.first
+        val absEnd = seg.startOffset + sentRange.last
+        val page = StudyDesignRouter.resolvePageNumber(manuscriptText, absStart)
+        val qSha = TamperEvidentAuditLog.sha256Hex(quote)
+        anchorId = TypedEvidenceAnchor.computeAnchorId(docSha, page, seg.section, absStart, absEnd, qSha)
+        break
+      }
+      val reported = anchorId != null
+      val adequate = reported && (adequacyRegex.containsMatchIn(quote) || adequacyRegex.containsMatchIn(execText))
+      return TransportabilityDimensionEvidenceRecord(
+        dimension = dimension,
+        reported = reported,
+        adequateForTransportability = adequate,
+        sourceAnchorId = anchorId,
+        detailSummary = quote.take(220),
+        evidenceGapReason = when {
+          !reported -> "Dimension '$dimension' not reported in execution sections."
+          !adequate -> inadequacyReason
+          else -> ""
+        }
+      )
+    }
+
+    val evidenceRecords = listOf(
+      evaluateDimension(
+        dimension = "population",
+        presenceRegex = Regex("\\b(?:adult|adolescent|pediatric|outpatient|inpatient|aged\\s+\\d+|years\\s+old|n\\s*=\\s*\\d+|patients\\s+with)\\b", RegexOption.IGNORE_CASE),
+        adequacyRegex = Regex("\\b(?:aged\\s+\\d+|mean\\s+age|\\d+\\s*(?:to|–|-)\\s*\\d+\\s*years|dsm[\\s-]?5|icd[\\s-]?1[01]|baseline\\s+(?:madrs|ham[\\s-]?d|phq[\\s-]?9|panss|ymrs|severity)|comorbid\\w*|concomitant|treatment[\\s-]?resistant)\\b", RegexOption.IGNORE_CASE),
+        inadequacyReason = "Population mention lacks baseline severity, diagnostic/comorbidity context, or demographic specificity."
+      ),
+      evaluateDimension(
+        dimension = "setting",
+        presenceRegex = Regex("\\b(?:inpatient|outpatient|primary\\s+care|community\\s+clinic|multicenter|university\\s+hospital|academic\\s+medical|registry|tertiary\\s+care)\\b", RegexOption.IGNORE_CASE),
+        adequacyRegex = Regex("\\b(?:inpatient|outpatient|primary\\s+care|community\\s+(?:mental\\s+health|clinic)|multicenter|academic\\s+(?:medical\\s+center|hospital)|university\\s+hospital|specialty\\s+clinic|national\\s+registry|rems\\s+program)\\b", RegexOption.IGNORE_CASE),
+        inadequacyReason = "Setting mention lacks care-level or health-system context."
+      ),
+      evaluateDimension(
+        dimension = "intervention",
+        presenceRegex = Regex("\\b(?:mg/day|mg\\b|dose|weekly\\s+sessions|cognitive\\s+behavioral|escitalopram|sertraline|esketamine|lithium|quetiapine|intervention|treatment\\s+arm)\\b", RegexOption.IGNORE_CASE),
+        adequacyRegex = Regex("\\b(?:\\d+\\s*(?:mg(?:/day)?|mcg|sessions)|twice\\s+weekly|weekly\\s+sessions|manualized|titrat\\w*|fixed[\\s-]?dose|flexible[\\s-]?dose|intranasal|oral\\s+antidepressant)\\b", RegexOption.IGNORE_CASE),
+        inadequacyReason = "Intervention mention lacks dosing, schedule, route, or manualization specificity."
+      ),
+      evaluateDimension(
+        dimension = "comparator",
+        presenceRegex = Regex("\\b(?:placebo|control\\s+group|treatment\\s+as\\s+usual|tau\\b|active\\s+comparator|standard\\s+of\\s+care|wait[\\s-]?list|comparator)\\b", RegexOption.IGNORE_CASE),
+        adequacyRegex = Regex("\\b(?:matched\\s+placebo|active\\s+comparator|active[\\s-]?control|treatment\\s+as\\s+usual|standard\\s+of\\s+care|oral\\s+antidepressant\\s+plus\\s+placebo|sham[\\s-]?controlled)\\b", RegexOption.IGNORE_CASE),
+        inadequacyReason = "Comparator arm is named generically without defining control or standard-of-care rigor."
+      ),
+      evaluateDimension(
+        dimension = "outcomes",
+        presenceRegex = Regex("\\b(?:primary\\s+(?:outcome|endpoint)|secondary\\s+endpoint|mortality|remission|response|madrs|ham[\\s-]?d|phq[\\s-]?9|panss|ymrs|c[\\s-]?ssrs|odds\\s+ratio|hazard\\s+ratio)\\b", RegexOption.IGNORE_CASE),
+        adequacyRegex = Regex("\\b(?:primary\\s+(?:efficacy\\s+)?(?:outcome|endpoint)|change\\s+from\\s+baseline\\s+in\\s+(?:madrs|ham[\\s-]?d|phq[\\s-]?9|panss|ymrs)|remission\\s+defined\\s+as|all[\\s-]?cause\\s+mortality|suicid\\w*\\s+ideation\\s+and\\s+behavior)\\b", RegexOption.IGNORE_CASE),
+        inadequacyReason = "Outcomes are mentioned without an explicit primary patient-important endpoint definition."
+      ),
+      evaluateDimension(
+        dimension = "followUp",
+        presenceRegex = Regex("\\b(?:week(?:s)?\\s+\\d+|\\d+\\s*(?:days?|weeks?|months?|years?)|follow[\\s-]?up)\\b", RegexOption.IGNORE_CASE),
+        adequacyRegex = Regex("\\b(?:\\d+\\s*(?:-\\s*)?(?:day|week|month|year)s?\\b|week\\s+\\d+\\b)", RegexOption.IGNORE_CASE),
+        inadequacyReason = "Follow-up is mentioned without a concrete numeric duration."
+      ),
+      evaluateDimension(
+        dimension = "exclusions",
+        presenceRegex = Regex("\\b(?:exclu(?:ded|sion)|inclusion\\s+criteria|eligibility\\s+criteria)\\b", RegexOption.IGNORE_CASE),
+        adequacyRegex = Regex("\\b(?:exclusion\\s+criteria|were\\s+excluded\\s+if|excluding\\s+(?:patients|participants)|inclusion\\s+criteria\\s+required|eligible\\s+(?:patients|participants)\\s+were)\\b", RegexOption.IGNORE_CASE),
+        inadequacyReason = "Eligibility/exclusion criteria are not substantively specified in the execution text."
+      )
+    )
+
+    val byDim = evidenceRecords.associateBy { it.dimension }
+    val populationReported = byDim["population"]?.reported == true
+    val settingReported = byDim["setting"]?.reported == true
+    val interventionReported = byDim["intervention"]?.reported == true
+    val comparatorReported = byDim["comparator"]?.reported == true
+    val outcomesReported = byDim["outcomes"]?.reported == true
+    val followUpReported = byDim["followUp"]?.reported == true
+    val exclusionsReported = byDim["exclusions"]?.reported == true
 
     val missingDimensions = buildList {
       if (!populationReported) add("populationReported")
@@ -1195,6 +1299,9 @@ object BoundedMedicalAuditorOrchestrator {
       if (!followUpReported) add("followUpReported")
       if (!exclusionsReported) add("exclusionsReported")
     }
+    val inadequateDimensions = evidenceRecords
+      .filter { !it.adequateForTransportability || it.sourceAnchorId == null }
+      .map { it.dimension }
 
     val limitingFactors = buildList {
       if (elderlyOrComorbidExcluded) add("Older adults and/or patients with significant psychiatric or medical comorbidity were excluded.")
@@ -1214,37 +1321,42 @@ object BoundedMedicalAuditorOrchestrator {
         category = ClinicalApplicabilityCategory.PARTIALLY_APPLICABLE
         rationale = "Applicability is limited because ${limitingFactors.joinToString(" ")}"
       }
-      missingDimensions.isNotEmpty() || routing.confidence < 0.6 || routing.designUncertaintyAbstention || !humanTransportabilityApproved -> {
+      missingDimensions.isNotEmpty() || inadequateDimensions.isNotEmpty() || routing.confidence < 0.6 || routing.designUncertaintyAbstention || !humanTransportabilityApproved -> {
         category = ClinicalApplicabilityCategory.APPLICABILITY_UNDETERMINED
-        rationale = if (missingDimensions.isNotEmpty()) {
-          "Clinical applicability is UNDETERMINED because structured transportability evidence is incomplete (${missingDimensions.joinToString(", ")})."
-        } else {
-          "Clinical applicability remains APPLICABILITY_UNDETERMINED pending human transportability checklist sign-off (population, setting, intervention, comparator, outcomes, follow-up, exclusions)."
+        rationale = when {
+          missingDimensions.isNotEmpty() ->
+            "Clinical applicability is UNDETERMINED because structured transportability evidence is missing (${missingDimensions.joinToString(", ")})."
+          inadequateDimensions.isNotEmpty() ->
+            "Clinical applicability is UNDETERMINED because reported transportability dimensions lack anchored substantive clinical detail (${inadequateDimensions.joinToString(", ")})."
+          else ->
+            "Clinical applicability remains APPLICABILITY_UNDETERMINED pending human transportability checklist sign-off (population, setting, intervention, comparator, outcomes, follow-up, exclusions)."
         }
       }
       else -> {
         category = ClinicalApplicabilityCategory.DIRECTLY_APPLICABLE
-        rationale = "All 7 structured transportability dimensions verified and human-confirmed."
+        rationale = "All 7 structured transportability dimensions verified with anchored clinical detail and human-confirmed."
       }
     }
 
     return ClinicalApplicabilityAssessment(
       category = category,
-      representativenessAssessed = populationReported && exclusionsReported,
+      representativenessAssessed = byDim["population"]?.adequateForTransportability == true && byDim["exclusions"]?.adequateForTransportability == true,
       complexPatientsExcluded = complexExcluded,
       elderlyOrComorbidExcluded = elderlyOrComorbidExcluded,
-      realWorldFeasibilityAdequate = settingReported && !elderlyOrComorbidExcluded,
-      interventionAvailableInRoutinePractice = interventionReported,
-      comparatorRealistic = psychiatry.treatmentTrialAudit.tauControlExplicitlyDefined || comparatorReported,
+      realWorldFeasibilityAdequate = byDim["setting"]?.adequateForTransportability == true && !elderlyOrComorbidExcluded,
+      interventionAvailableInRoutinePractice = byDim["intervention"]?.adequateForTransportability == true,
+      comparatorRealistic = psychiatry.treatmentTrialAudit.tauControlExplicitlyDefined || byDim["comparator"]?.adequateForTransportability == true,
       outcomePatientImportant = stats.clinicalImportance.isPatientImportantOutcome,
-      followUpDurationAdequate = stats.clinicalImportance.durabilityReported,
+      followUpDurationAdequate = stats.clinicalImportance.durabilityReported && byDim["followUp"]?.adequateForTransportability == true,
       harmsAcceptableForSetting = psychiatry.suicideSafetyAudit.safetyStatus == "PROSPECTIVELY_ASCERTAINED",
-      resourceRequirementsFeasible = settingReported,
+      resourceRequirementsFeasible = byDim["setting"]?.adequateForTransportability == true,
       culturalAndHealthSystemTransferable = !Regex("\\bsingle[\\s-]?center\\b", RegexOption.IGNORE_CASE).containsMatchIn(execText),
       applicabilityToPsychiatricPractice = rationale,
       limitingFactors = limitingFactors,
       humanTransportabilityApproved = humanTransportabilityApproved,
-      missingDimensions = missingDimensions
+      missingDimensions = missingDimensions,
+      inadequateDimensions = inadequateDimensions,
+      transportabilityEvidenceRecords = evidenceRecords
     )
   }
 

@@ -549,10 +549,10 @@ enum class LedgerLoadState(val displayLabel: String) {
 
 /**
  * Explicit score calibration status:
- * - [NOT_ASSESSED]: Manuscript blocked by readiness/abstention gate prior to scoring (`scoreValue = null`, `compositeScore = null`, legacy integer scores `0`).
+ * - [NOT_ASSESSED]: Manuscript blocked by readiness/abstention gate or incomplete model output prior to scoring (`scoreValue = null`, `compositeScore = null`, legacy integer scores `0`).
  * - [SCREENING_SIGNAL]: Automated screening signals only with numeric scores explicitly withheld (`scoreValue = null`, `compositeScore = null`, legacy integer scores `0`).
- * - [AI_PROVISIONAL]: Automated AI + deterministic forensic rubric scores (`scoreValue in 1..100`, `compositeScore in 1..100`, 6 axes in `1..10`), clearly distinguished from human peer-reviewed scores.
- * - [EXPERT_CALIBRATED]: Human-adjudicated and externally benchmark-calibrated review (`scoreValue in 1..100`, `compositeScore in 1..100`, 6 axes in `1..10`).
+ * - [AI_PROVISIONAL]: Automated AI + deterministic forensic provisional scorecard ([AiProvisionalScorecard], with calibrated `scoreValue = null` and `compositeScore = null`), clearly separated from human peer-reviewed scores.
+ * - [EXPERT_CALIBRATED]: Human-adjudicated and externally benchmark-calibrated review ([ExpertCalibratedScorecard], with `scoreValue in 1..100`, `compositeScore in 1..100`, 6 axes in `1..10`).
  */
 enum class ScoreStatus {
   NOT_ASSESSED,
@@ -570,11 +570,39 @@ enum class ScoreStatus {
 }
 
 /**
+ * Distinct AI-provisional scorecard (uncalibrated automated screening + forensic rubric).
+ * Never populates calibrated [PaperReview.scoreValue] or [PaperReview.compositeScore].
+ */
+data class AiProvisionalScorecard(
+  val methodology: Int,
+  val significance: Int,
+  val clarity: Int,
+  val originality: Int,
+  val mathematicalRigor: Int,
+  val reproducibility: Int,
+  val provisionalComposite: Int
+)
+
+/**
+ * Distinct server-attested human-calibrated scorecard.
+ * Populates calibrated [PaperReview.scoreValue] and [PaperReview.compositeScore].
+ */
+data class ExpertCalibratedScorecard(
+  val methodology: Int,
+  val significance: Int,
+  val clarity: Int,
+  val originality: Int,
+  val mathematicalRigor: Int,
+  val reproducibility: Int,
+  val calibratedComposite: Int,
+  val serverAttested: Boolean = true
+)
+
+/**
  * Structured evaluation rubric for critical journal paper review.
- * Captures quantitative ratings (1–10 when [scoreStatus] == `EXPERT_CALIBRATED`, or null/0 when
- * [scoreStatus] is `NOT_ASSESSED` or `SCREENING_SIGNAL`) and qualitative referee justifications
- * across core peer-review dimensions: Methodology, Significance, Clarity,
- * Originality, Mathematical Rigor, and Reproducibility.
+ * Separates [aiProvisionalScorecard] (`scoreStatus == AI_PROVISIONAL`, where calibrated [scoreValue]
+ * and [compositeScore] remain strictly `null`) from [expertCalibratedScorecard] (`scoreStatus == EXPERT_CALIBRATED`,
+ * where [scoreValue] and [compositeScore] are populated).
  */
 data class PaperReviewRubric(
   val methodology: Int = 7,
@@ -595,8 +623,10 @@ data class PaperReviewRubric(
   val recommendedVerdict: String = "SOUND_WITH_CAVEATS",
   val isAssessed: Boolean = true,
   val scoreStatus: String = if (isAssessed) ScoreStatus.EXPERT_CALIBRATED.name else ScoreStatus.NOT_ASSESSED.name,
-  val scoreValue: Int? = if (isAssessed && overallCredibilityScore in 1..100) overallCredibilityScore else null,
-  val compositeScore: Int? = if (isAssessed && overallCredibilityScore in 1..100) overallCredibilityScore else null,
+  val scoreValue: Int? = if (isAssessed && scoreStatus == ScoreStatus.EXPERT_CALIBRATED.name && overallCredibilityScore in 1..100) overallCredibilityScore else null,
+  val compositeScore: Int? = if (isAssessed && scoreStatus == ScoreStatus.EXPERT_CALIBRATED.name && overallCredibilityScore in 1..100) overallCredibilityScore else null,
+  val aiProvisionalScorecard: AiProvisionalScorecard? = null,
+  val expertCalibratedScorecard: ExpertCalibratedScorecard? = null,
   val scoreValues: Map<String, Int?> = if (isAssessed) {
     mapOf(
       "methodology" to methodology.takeIf { it in 1..10 },
@@ -803,6 +833,12 @@ data class PaperReviewRubric(
           mathematicalRigor = review.mathRigorScore,
           reproducibility = review.reproducibilityScore
         )
+        val isProvisional = resolvedStatus == ScoreStatus.AI_PROVISIONAL
+        val calibratedCompositeVal = if (isProvisional) {
+          null
+        } else {
+          review.scoreValue ?: review.compositeScore ?: exactComposite
+        }
         return PaperReviewRubric(
           methodology = review.methodologyScore,
           methodologyJustification = review.methodologyJustification.ifBlank {
@@ -833,13 +869,36 @@ data class PaperReviewRubric(
           overallCredibilityScore = exactComposite,
           recommendedVerdict = review.verdict,
           isAssessed = true,
-          scoreStatus = if (resolvedStatus == ScoreStatus.AI_PROVISIONAL) {
+          scoreStatus = if (isProvisional) {
             ScoreStatus.AI_PROVISIONAL.name
           } else {
             ScoreStatus.EXPERT_CALIBRATED.name
           },
-          scoreValue = review.scoreValue ?: review.compositeScore ?: exactComposite,
-          compositeScore = review.compositeScore ?: exactComposite,
+          scoreValue = calibratedCompositeVal,
+          compositeScore = calibratedCompositeVal,
+          aiProvisionalScorecard = if (isProvisional) {
+            AiProvisionalScorecard(
+              methodology = review.methodologyScore,
+              significance = review.significanceScore,
+              clarity = review.clarityScore,
+              originality = review.originalityScore,
+              mathematicalRigor = review.mathRigorScore,
+              reproducibility = review.reproducibilityScore,
+              provisionalComposite = exactComposite
+            )
+          } else null,
+          expertCalibratedScorecard = if (!isProvisional) {
+            ExpertCalibratedScorecard(
+              methodology = review.methodologyScore,
+              significance = review.significanceScore,
+              clarity = review.clarityScore,
+              originality = review.originalityScore,
+              mathematicalRigor = review.mathRigorScore,
+              reproducibility = review.reproducibilityScore,
+              calibratedComposite = calibratedCompositeVal ?: exactComposite,
+              serverAttested = review.serverAttestationJson.isNotBlank()
+            )
+          } else null,
           scoreValues = mapOf(
             "methodology" to review.methodologyScore,
             "significance" to review.significanceScore,
@@ -891,6 +950,7 @@ data class PaperReviewRubric(
         return cleaned?.take(260) ?: fallback
       }
 
+      val isProvisionalLegacy = resolvedStatus == ScoreStatus.AI_PROVISIONAL
       return PaperReviewRubric(
         methodology = methodologyScore,
         methodologyJustification = review.methodologyJustification.ifBlank {
@@ -939,13 +999,36 @@ data class PaperReviewRubric(
         overallCredibilityScore = exactComposite,
         recommendedVerdict = review.verdict,
         isAssessed = true,
-        scoreStatus = if (resolvedStatus == ScoreStatus.AI_PROVISIONAL) {
+        scoreStatus = if (isProvisionalLegacy) {
           ScoreStatus.AI_PROVISIONAL.name
         } else {
           ScoreStatus.EXPERT_CALIBRATED.name
         },
-        scoreValue = exactComposite,
-        compositeScore = exactComposite,
+        scoreValue = if (isProvisionalLegacy) null else exactComposite,
+        compositeScore = if (isProvisionalLegacy) null else exactComposite,
+        aiProvisionalScorecard = if (isProvisionalLegacy) {
+          AiProvisionalScorecard(
+            methodology = methodologyScore,
+            significance = significanceScore,
+            clarity = clarityScore,
+            originality = originalityScore,
+            mathematicalRigor = mathScore,
+            reproducibility = reproScore,
+            provisionalComposite = exactComposite
+          )
+        } else null,
+        expertCalibratedScorecard = if (!isProvisionalLegacy) {
+          ExpertCalibratedScorecard(
+            methodology = methodologyScore,
+            significance = significanceScore,
+            clarity = clarityScore,
+            originality = originalityScore,
+            mathematicalRigor = mathScore,
+            reproducibility = reproScore,
+            calibratedComposite = exactComposite,
+            serverAttested = review.serverAttestationJson.isNotBlank()
+          )
+        } else null,
         scoreValues = mapOf(
           "methodology" to methodologyScore,
           "significance" to significanceScore,

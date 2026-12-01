@@ -1331,19 +1331,19 @@ class Reviewer2PipelineService {
       0.93f
     )
 
-    val rawNoveltyScore = pass2Json.optInt("noveltyScore", 7).coerceIn(1, 10)
-    val rawMethodologyScore = pass2Json.optInt("methodologyScore", 7).coerceIn(1, 10)
-    val pass2MathScore = pass2Json.optInt("mathRigorScore", 7).coerceIn(1, 10)
-    val specialistQuantScore = quantJsonOrNull?.optInt("quantitativeRigorScore", -1)?.takeIf { it in 1..10 }
-    val reconciledMathScore = if (specialistQuantScore != null) {
-      ((pass2MathScore + specialistQuantScore * 2) / 3.0).roundToInt().coerceIn(1, 10)
-    } else {
-      pass2MathScore
-    }
-    val rawReproducibilityScore = pass2Json.optInt("reproducibilityScore", 6).coerceIn(1, 10)
-    val rawClarityScore = pass2Json.optInt("clarityScore", 8).coerceIn(1, 10)
-    val rawSignificanceScore = pass2Json.optInt("significanceScore", 7).coerceIn(1, 10)
-    val refereeConfidence = pass2Json.optInt("refereeConfidence", 4).coerceIn(1, 5)
+    val scorecardValidation = parseAndValidateModelScorecard(
+      pass2Json = pass2Json,
+      quantJsonOrNull = quantJsonOrNull,
+      pass2WasRepaired = pass2Result.wasRepaired
+    )
+    val rawNoveltyScore = scorecardValidation.noveltyScore ?: 0
+    val rawMethodologyScore = scorecardValidation.methodologyScore ?: 0
+    val reconciledMathScore = scorecardValidation.reconciledMathScore ?: 0
+    val rawReproducibilityScore = scorecardValidation.reproducibilityScore ?: 0
+    val rawClarityScore = scorecardValidation.clarityScore ?: 0
+    val rawSignificanceScore = scorecardValidation.significanceScore ?: 0
+    val refereeConfidence = scorecardValidation.refereeConfidence ?: 1
+    val hasCompleteModelScorecard = scorecardValidation.isComplete
 
     // Parse LLM structuredFindings and run deterministic cross-pass adjudication + strict source-quote verification
     val rawStructuredFindings = parseStructuredFindingsFromJson(pass2Json.optJSONArray("structuredFindings"))
@@ -1730,7 +1730,12 @@ class Reviewer2PipelineService {
       appendLine(stage02cBlueTeamDefense.trim())
     }.trim()
 
-    val isNotAssessed = verdict == "INSUFFICIENT_EVIDENCE_FOR_ASSESSMENT"
+    val isNotAssessed = verdict == "INSUFFICIENT_EVIDENCE_FOR_ASSESSMENT" || !hasCompleteModelScorecard
+    val effectiveVerdict = if (!hasCompleteModelScorecard) {
+      "INSUFFICIENT_EVIDENCE_FOR_ASSESSMENT"
+    } else {
+      verdict
+    }
     val finalMethodologyScore = if (isNotAssessed) 0 else adjudicated.methodologyScore.coerceIn(1, 10)
     val finalSignificanceScore = if (isNotAssessed) 0 else adjudicated.significanceScore.coerceIn(1, 10)
     val finalClarityScore = if (isNotAssessed) 0 else adjudicated.clarityScore.coerceIn(1, 10)
@@ -1794,9 +1799,13 @@ class Reviewer2PipelineService {
     }
     val compiledEditorAndReviewerNote = buildString {
       if (isNotAssessed) {
+        val reason = if (!hasCompleteModelScorecard) {
+          "Not assessed because model response omitted required rubric score fields or rationales (${scorecardValidation.missingFields.joinToString(", ")})"
+        } else {
+          "Not assessed due to document readiness or evidence insufficiency"
+        }
         appendLine(
-          "[6-AXIS PROVISIONAL SCORECARD: Score Status=$resolvedScoreStatus — " +
-            "Not assessed due to document readiness or evidence insufficiency]"
+          "[6-AXIS PROVISIONAL SCORECARD: Score Status=$resolvedScoreStatus — $reason]"
         )
       } else {
         appendLine(
@@ -1823,7 +1832,7 @@ class Reviewer2PipelineService {
           alignEditorNoteWithVerdictAndMode(
             rawEditorNote = stage08aTo08bAlchemistEditorNote.trim(),
             findings = adjudicated.adjudicatedFindings,
-            resolvedVerdict = verdict,
+            resolvedVerdict = effectiveVerdict,
             reviewMode = options.reviewMode
           )
         )
@@ -1853,7 +1862,7 @@ class Reviewer2PipelineService {
       mathRigorScore = finalMathRigorScore,
       reproducibilityScore = finalReproducibilityScore,
       clarityScore = finalClarityScore,
-      verdict = verdict,
+      verdict = effectiveVerdict,
       forensicReport = forensicReport,
       abstractSummary = abstractSummary,
       researchQuestion = researchQuestion,
@@ -1880,7 +1889,7 @@ class Reviewer2PipelineService {
       venueOrCitation = resolvedVenue,
       isEmpirical = options.isEmpirical,
       credibilityScore = finalCompositeScore.toLong(),
-      verdict = verdict,
+      verdict = effectiveVerdict,
       methodologyScore = finalMethodologyScore,
       significanceScore = finalSignificanceScore,
       clarityScore = finalClarityScore,
@@ -1912,7 +1921,7 @@ class Reviewer2PipelineService {
       copyeditSuggestions = copyeditSuggestions,
       reviewerQuestions = fortifyReviewerQuestions,
       formattedDossier = formattedDossier,
-      refereeDecision = refereeOutput.decision.name,
+      refereeDecision = if (isNotAssessed) "INSUFFICIENT_EVIDENCE" else refereeOutput.decision.name,
       analysisManifestJson = refereeOutput.manifest.toJson(),
       abstentionSummaryJson = refereeOutput.abstentionResult.toJson(),
       readinessSummaryJson = refereeReadiness.toJson(),
@@ -1921,8 +1930,8 @@ class Reviewer2PipelineService {
       refereeCoverageJson = refereeOutput.coverageMetrics.toJson(),
       serverAttestationJson = "",
       scoreStatus = resolvedScoreStatus,
-      scoreValue = if (isNotAssessed) null else finalCompositeScore,
-      compositeScore = if (isNotAssessed) null else finalCompositeScore,
+      scoreValue = null,
+      compositeScore = null,
       engineManifestJson = boundedMedicalAudit.engineManifest.toJson().toString(),
       engineManifestSha256 = boundedMedicalAudit.engineManifestSha256,
       medicalAuditDossierJson = boundedMedicalAudit.toJson().toString(),
@@ -6699,6 +6708,102 @@ class Reviewer2PipelineService {
       }
     }
 
+    data class ModelScorecardValidationResult(
+      val isComplete: Boolean,
+      val resolvedScoreStatus: ScoreStatus,
+      val noveltyScore: Int?,
+      val methodologyScore: Int?,
+      val mathRigorScore: Int?,
+      val reconciledMathScore: Int?,
+      val reproducibilityScore: Int?,
+      val clarityScore: Int?,
+      val significanceScore: Int?,
+      val refereeConfidence: Int?,
+      val missingFields: List<String>
+    )
+
+    /**
+     * Strictly parses and validates all required 6-axis rubric scores, confidence, and rationales
+     * from the model response without ever inventing favorable default scores when fields are omitted.
+     */
+    fun parseAndValidateModelScorecard(
+      pass2Json: JSONObject,
+      quantJsonOrNull: JSONObject? = null,
+      pass2WasRepaired: Boolean = false
+    ): ModelScorecardValidationResult {
+      fun parseScoreAxis(json: JSONObject, key: String, min: Int, max: Int): Int? {
+        if (!json.has(key) || json.isNull(key)) return null
+        val raw = json.opt(key) ?: return null
+        val parsed = when (raw) {
+          is Number -> raw.toInt()
+          is String -> raw.trim().toIntOrNull()
+          else -> null
+        } ?: return null
+        return parsed.takeIf { it in min..max }
+      }
+
+      val rawNovelty = parseScoreAxis(pass2Json, "noveltyScore", 1, 10)
+      val rawMethodology = parseScoreAxis(pass2Json, "methodologyScore", 1, 10)
+      val rawMath = parseScoreAxis(pass2Json, "mathRigorScore", 1, 10)
+      val rawRepro = parseScoreAxis(pass2Json, "reproducibilityScore", 1, 10)
+      val rawClarity = parseScoreAxis(pass2Json, "clarityScore", 1, 10)
+      val rawSignificance = parseScoreAxis(pass2Json, "significanceScore", 1, 10)
+      val rawConfidence = parseScoreAxis(pass2Json, "refereeConfidence", 1, 5)
+      val quantMath = quantJsonOrNull?.let { parseScoreAxis(it, "calibratedQuantScore", 1, 10) }
+
+      val missing = mutableListOf<String>()
+      if (rawNovelty == null) missing += "noveltyScore"
+      if (rawMethodology == null) missing += "methodologyScore"
+      if (rawMath == null) missing += "mathRigorScore"
+      if (rawRepro == null) missing += "reproducibilityScore"
+      if (rawClarity == null) missing += "clarityScore"
+      if (rawSignificance == null) missing += "significanceScore"
+      if (rawConfidence == null) missing += "refereeConfidence"
+
+      val rationaleSummary = pass2Json.optString("rubricRationaleSummary", "").trim()
+      val stage04aEssay = pass2Json.optString("stage04aIsItCredibleEssay", "").trim()
+      val hasRationaleEvidence = rationaleSummary.length >= 20 || stage04aEssay.length >= 40
+      if (!hasRationaleEvidence) {
+        missing += "rubricRationaleSummary"
+      }
+
+      if (missing.isNotEmpty() || (pass2WasRepaired && missing.isNotEmpty())) {
+        return ModelScorecardValidationResult(
+          isComplete = false,
+          resolvedScoreStatus = ScoreStatus.NOT_ASSESSED,
+          noveltyScore = null,
+          methodologyScore = null,
+          mathRigorScore = null,
+          reconciledMathScore = null,
+          reproducibilityScore = null,
+          clarityScore = null,
+          significanceScore = null,
+          refereeConfidence = null,
+          missingFields = missing
+        )
+      }
+
+      val reconciledMath = if (quantMath != null && rawMath != null) {
+        minOf(rawMath, quantMath).coerceIn(1, 10)
+      } else {
+        rawMath
+      }
+
+      return ModelScorecardValidationResult(
+        isComplete = true,
+        resolvedScoreStatus = ScoreStatus.AI_PROVISIONAL,
+        noveltyScore = rawNovelty,
+        methodologyScore = rawMethodology,
+        mathRigorScore = rawMath,
+        reconciledMathScore = reconciledMath,
+        reproducibilityScore = rawRepro,
+        clarityScore = rawClarity,
+        significanceScore = rawSignificance,
+        refereeConfidence = rawConfidence,
+        missingFields = emptyList()
+      )
+    }
+
     fun renderPlainTextDossier(
       title: String,
       authors: String,
@@ -6706,11 +6811,11 @@ class Reviewer2PipelineService {
       venueOrCitation: String,
       isEmpirical: Boolean,
       credibilityScore: Long,
-      noveltyScore: Int = 7,
-      methodologyScore: Int = 7,
-      mathRigorScore: Int = 7,
-      reproducibilityScore: Int = 7,
-      clarityScore: Int = 8,
+      noveltyScore: Int = 0,
+      methodologyScore: Int = 0,
+      mathRigorScore: Int = 0,
+      reproducibilityScore: Int = 0,
+      clarityScore: Int = 0,
       verdict: String,
       forensicReport: ForensicPreFlightReport? = null,
       abstractSummary: String,

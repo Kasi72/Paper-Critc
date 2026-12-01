@@ -412,6 +412,23 @@ test("Strict schema & attestation trust boundary: rejects unattested VERIFIED/AD
         mathRigorScore: 5,
         reproducibilityScore: 4,
         credibilityScore: 64,
+        scoreValue: null,
+        compositeScore: null,
+      })
+    )
+  );
+  // Reject AI_PROVISIONAL if client populates calibrated scoreValue or compositeScore
+  await assertFails(
+    reviewsCol.doc("bad_ai_provisional_calibrated_fields").set(
+      buildFullV5ReviewPayload(ALICE_UID, created, {
+        scoreStatus: "AI_PROVISIONAL",
+        methodologyScore: 6,
+        significanceScore: 8,
+        clarityScore: 7,
+        originalityScore: 7,
+        mathRigorScore: 5,
+        reproducibilityScore: 4,
+        credibilityScore: 64,
         scoreValue: 64,
         compositeScore: 64,
       })
@@ -429,8 +446,8 @@ test("Strict schema & attestation trust boundary: rejects unattested VERIFIED/AD
         mathRigorScore: 5,
         reproducibilityScore: 4,
         credibilityScore: 92,
-        scoreValue: 92,
-        compositeScore: 92,
+        scoreValue: null,
+        compositeScore: null,
       })
     )
   );
@@ -1204,19 +1221,58 @@ test("Referee provenance, manifest, abstention, auditCommitment immutability, an
     await ctx.firestore()
       .collection("users").doc(ALICE_UID)
       .collection("reviews").doc("rev_bounded_med_01")
+      .collection("human_adjudications").doc("adj_srv_confidential_1")
+      .set({
+        adjudicationId: "adj_srv_confidential_1",
+        userId: ALICE_UID,
+        ownerUid: ALICE_UID,
+        primaryReviewerUid: BOB_UID,
+        primaryReviewerCoiStatement: "No conflicts of interest.",
+      });
+    await ctx.firestore()
+      .collection("users").doc(ALICE_UID)
+      .collection("reviews").doc("rev_bounded_med_01")
+      .collection("redacted_adjudications").doc("adj_srv_redacted_1")
+      .set({
+        adjudicationId: "adj_srv_redacted_1",
+        userId: ALICE_UID,
+        ownerUid: ALICE_UID,
+        status: "HUMAN_CONFIRMED",
+        promotedEvidenceState: "HUMAN_CONFIRMED",
+        revisionVersion: 2,
+        primaryReviewerPseudonym: "REV-a1b2c3d4",
+        redactedRationale: "Primary methodology critique independently verified against Table 2.",
+      });
+    await ctx.firestore()
+      .collection("users").doc(ALICE_UID)
+      .collection("reviews").doc("rev_bounded_med_01")
       .collection("reviewer_sessions").doc("rsess_srv_1")
-      .set({ sessionId: "rsess_srv_1", ownerUid: ALICE_UID });
+      .set({ sessionId: "rsess_srv_1", ownerUid: ALICE_UID, reviewerUid: BOB_UID });
     await ctx.firestore()
       .collection("users").doc(ALICE_UID)
       .collection("adjudication_audit_events").doc("evt_srv_1")
-      .set({ eventId: "evt_srv_1", ownerUid: ALICE_UID });
+      .set({ eventId: "evt_srv_1", ownerUid: ALICE_UID, actorPseudonym: "REV-a1b2c3d4" });
     await ctx.firestore()
       .collection("benchmark_validations").doc("bench_srv_1")
-      .set({ active: true, domain: "psychiatry" });
+      .set({ active: true, domain: "psychiatry", heldOutStatus: "BLINDED_HELD_OUT_VERIFIED" });
   });
-  await assertSucceeds(boundedMedicalRef.collection("reviewer_sessions").doc("rsess_srv_1").get());
-  await assertFails(
+  // P0: Manuscript owner MUST NOT read or list raw human_adjudications or reviewer_sessions
+  await assertFails(boundedMedicalRef.collection("human_adjudications").doc("adj_srv_confidential_1").get());
+  await assertFails(boundedMedicalRef.collection("human_adjudications").get());
+  await assertFails(boundedMedicalRef.collection("reviewer_sessions").doc("rsess_srv_1").get());
+  await assertFails(boundedMedicalRef.collection("reviewer_sessions").get());
+  // Assigned reviewer (Bob) CAN get his own reviewer session by ID, but cannot list all sessions or read owner's redacted adjudication
+  await assertSucceeds(
     bobDb.collection("users").doc(ALICE_UID).collection("reviews").doc("rev_bounded_med_01").collection("reviewer_sessions").doc("rsess_srv_1").get()
+  );
+  await assertFails(
+    bobDb.collection("users").doc(ALICE_UID).collection("reviews").doc("rev_bounded_med_01").collection("reviewer_sessions").get()
+  );
+  // Manuscript owner CAN read and list redacted_adjudications; non-owners cannot
+  await assertSucceeds(boundedMedicalRef.collection("redacted_adjudications").doc("adj_srv_redacted_1").get());
+  await assertSucceeds(boundedMedicalRef.collection("redacted_adjudications").get());
+  await assertFails(
+    bobDb.collection("users").doc(ALICE_UID).collection("reviews").doc("rev_bounded_med_01").collection("redacted_adjudications").doc("adj_srv_redacted_1").get()
   );
   await assertSucceeds(
     aliceDb.collection("users").doc(ALICE_UID).collection("adjudication_audit_events").doc("evt_srv_1").get()
@@ -1224,7 +1280,9 @@ test("Referee provenance, manifest, abstention, auditCommitment immutability, an
   await assertFails(
     bobDb.collection("users").doc(ALICE_UID).collection("adjudication_audit_events").doc("evt_srv_1").get()
   );
-  await assertSucceeds(aliceDb.collection("benchmark_validations").doc("bench_srv_1").get());
+  // P1: Benchmark validation metadata is strictly server-only (client reads denied)
+  await assertFails(aliceDb.collection("benchmark_validations").doc("bench_srv_1").get());
+  await assertFails(bobDb.collection("benchmark_validations").doc("bench_srv_1").get());
 
   await assertSucceeds(
     aliceDb.collection("users").doc(ALICE_UID).collection("reviews").doc("rev_code_token_screened").delete()

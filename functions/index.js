@@ -19,6 +19,9 @@ const {
 const {
   submitServerHumanAdjudication,
   issueReviewerSession,
+  assignReviewerSession,
+  revokeReviewerSession,
+  submitAdjudicationAppealOrCorrection,
   recordAdjudicationAuditEvent,
 } = require("./src/humanAdjudicationService");
 
@@ -658,6 +661,198 @@ async function handleSubmitHumanAdjudicationHttp(req, res, deps = {}) {
 }
 
 /**
+ * Protected editor/admin HTTP handler to assign a single-use reviewer session.
+ * Verifies Firebase Auth ID token, Firebase App Check token, and editor_admins role.
+ */
+async function handleAssignReviewerSessionHttp(req, res, deps = {}) {
+  if (req.method !== "POST") {
+    res.status(405).json({ error: "METHOD_NOT_ALLOWED" });
+    return;
+  }
+
+  const body = req.body && typeof req.body === "object" ? req.body : {};
+  const ownerUid = String(body.ownerUid || body.userId || "").trim();
+  const db = deps.db || getFirestore(admin.app(), DATABASE_ID);
+  const store = deps.store || createAdminStore(db);
+  const nowMs = typeof deps.nowMs === "number" ? deps.nowMs : Date.now();
+  const verifyIdTokenFn =
+    deps.verifyIdToken || ((token) => admin.auth().verifyIdToken(token, true));
+  const verifyAppCheckTokenFn =
+    deps.verifyAppCheckToken || ((token) => admin.appCheck().verifyToken(token));
+
+  const authHeader =
+    (typeof req.get === "function" ? req.get("Authorization") : null) ||
+    req.headers?.authorization ||
+    req.headers?.Authorization ||
+    "";
+  const bearerMatch = /^Bearer\s+(.+)$/i.exec(String(authHeader).trim());
+  if (!bearerMatch || !bearerMatch[1]) {
+    res.status(401).json({
+      error: "UNAUTHENTICATED",
+      message: "Authorization: Bearer <Firebase ID token> header is required",
+    });
+    return;
+  }
+
+  let verifiedAuth;
+  try {
+    verifiedAuth = await verifyIdTokenFn(bearerMatch[1].trim());
+  } catch {
+    res.status(401).json({
+      error: "UNAUTHENTICATED",
+      message: "Invalid or expired Firebase ID token",
+    });
+    return;
+  }
+
+  const authenticatedEditorUid = String(verifiedAuth?.uid || "").trim();
+  if (!authenticatedEditorUid) {
+    res.status(401).json({ error: "UNAUTHENTICATED", message: "Verified token lacks uid" });
+    return;
+  }
+
+  const appCheckHeader =
+    (typeof req.get === "function" ? req.get("X-Firebase-AppCheck") : null) ||
+    req.headers?.["x-firebase-appcheck"] ||
+    req.headers?.["X-Firebase-AppCheck"] ||
+    "";
+  if (!String(appCheckHeader).trim()) {
+    res.status(403).json({
+      error: "APP_CHECK_REQUIRED",
+      message: "X-Firebase-AppCheck header is required",
+    });
+    return;
+  }
+
+  try {
+    await verifyAppCheckTokenFn(String(appCheckHeader).trim());
+  } catch {
+    res.status(403).json({
+      error: "APP_CHECK_INVALID",
+      message: "Invalid or expired Firebase App Check token",
+    });
+    return;
+  }
+
+  try {
+    const result = await assignReviewerSession({
+      store,
+      authenticatedEditorUid,
+      appCheckVerified: true,
+      ownerUid,
+      reviewId: body.reviewId,
+      findingId: body.findingId,
+      reviewerUid: body.reviewerUid,
+      role: body.role,
+      requiredDomain: body.requiredDomain || "",
+      ttlMs: body.ttlMs,
+      nowMs,
+    });
+    res.status(200).json(result);
+  } catch (err) {
+    const status = Number(err?.httpStatus || 400);
+    res.status(status).json({
+      error: err && err.code ? err.code : "ASSIGN_REVIEWER_SESSION_FAILED",
+      message: err && err.message ? err.message : "Reviewer session assignment failed",
+    });
+  }
+}
+
+/**
+ * Protected editor/admin HTTP handler to revoke an unused reviewer session.
+ */
+async function handleRevokeReviewerSessionHttp(req, res, deps = {}) {
+  if (req.method !== "POST") {
+    res.status(405).json({ error: "METHOD_NOT_ALLOWED" });
+    return;
+  }
+
+  const body = req.body && typeof req.body === "object" ? req.body : {};
+  const ownerUid = String(body.ownerUid || body.userId || "").trim();
+  const db = deps.db || getFirestore(admin.app(), DATABASE_ID);
+  const store = deps.store || createAdminStore(db);
+  const nowMs = typeof deps.nowMs === "number" ? deps.nowMs : Date.now();
+  const verifyIdTokenFn =
+    deps.verifyIdToken || ((token) => admin.auth().verifyIdToken(token, true));
+  const verifyAppCheckTokenFn =
+    deps.verifyAppCheckToken || ((token) => admin.appCheck().verifyToken(token));
+
+  const authHeader =
+    (typeof req.get === "function" ? req.get("Authorization") : null) ||
+    req.headers?.authorization ||
+    req.headers?.Authorization ||
+    "";
+  const bearerMatch = /^Bearer\s+(.+)$/i.exec(String(authHeader).trim());
+  if (!bearerMatch || !bearerMatch[1]) {
+    res.status(401).json({
+      error: "UNAUTHENTICATED",
+      message: "Authorization: Bearer <Firebase ID token> header is required",
+    });
+    return;
+  }
+
+  let verifiedAuth;
+  try {
+    verifiedAuth = await verifyIdTokenFn(bearerMatch[1].trim());
+  } catch {
+    res.status(401).json({
+      error: "UNAUTHENTICATED",
+      message: "Invalid or expired Firebase ID token",
+    });
+    return;
+  }
+
+  const authenticatedEditorUid = String(verifiedAuth?.uid || "").trim();
+  if (!authenticatedEditorUid) {
+    res.status(401).json({ error: "UNAUTHENTICATED", message: "Verified token lacks uid" });
+    return;
+  }
+
+  const appCheckHeader =
+    (typeof req.get === "function" ? req.get("X-Firebase-AppCheck") : null) ||
+    req.headers?.["x-firebase-appcheck"] ||
+    req.headers?.["X-Firebase-AppCheck"] ||
+    "";
+  if (!String(appCheckHeader).trim()) {
+    res.status(403).json({
+      error: "APP_CHECK_REQUIRED",
+      message: "X-Firebase-AppCheck header is required",
+    });
+    return;
+  }
+
+  try {
+    await verifyAppCheckTokenFn(String(appCheckHeader).trim());
+  } catch {
+    res.status(403).json({
+      error: "APP_CHECK_INVALID",
+      message: "Invalid or expired Firebase App Check token",
+    });
+    return;
+  }
+
+  try {
+    const result = await revokeReviewerSession({
+      store,
+      authenticatedEditorUid,
+      appCheckVerified: true,
+      ownerUid,
+      reviewId: body.reviewId,
+      sessionId: body.sessionId,
+      reason: body.reason || "Editorial revocation",
+      nowMs,
+    });
+    res.status(200).json(result);
+  } catch (err) {
+    const status = Number(err?.httpStatus || 400);
+    res.status(status).json({
+      error: err && err.code ? err.code : "REVOKE_REVIEWER_SESSION_FAILED",
+      message: err && err.message ? err.message : "Reviewer session revocation failed",
+    });
+  }
+}
+
+/**
  * Server-enforced human adjudication endpoint: verifies Firebase Auth ID token, App Check token,
  * server-issued single-use reviewer session, COI declaration, reviewer independence, and
  * server-derived double-review quorum before minting a newly attested review version.
@@ -668,6 +863,16 @@ exports.submitHumanAdjudication = onRequest(
   },
   (req, res) => handleSubmitHumanAdjudicationHttp(req, res)
 );
+
+/**
+ * Protected editor/admin reviewer session assignment endpoint.
+ */
+exports.assignReviewerSession = onRequest({}, (req, res) => handleAssignReviewerSessionHttp(req, res));
+
+/**
+ * Protected editor/admin reviewer session revocation endpoint.
+ */
+exports.revokeReviewerSession = onRequest({}, (req, res) => handleRevokeReviewerSessionHttp(req, res));
 
 // Direct export alias so GitHub Actions CI workflows checking `fn.processAnalysisJob` pass cleanly.
 exports.processAnalysisJob = exports.onAnalysisJobCreated;
@@ -682,5 +887,10 @@ exports._internals = {
   verifyAttestationAgainstManifest,
   submitServerHumanAdjudication,
   issueReviewerSession,
+  assignReviewerSession,
+  revokeReviewerSession,
+  submitAdjudicationAppealOrCorrection,
   handleSubmitHumanAdjudicationHttp,
+  handleAssignReviewerSessionHttp,
+  handleRevokeReviewerSessionHttp,
 };

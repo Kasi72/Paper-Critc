@@ -281,9 +281,40 @@ function extractSectionNegationAwareProposition({
     regex.flags.includes("g") ? regex.flags : `${regex.flags}g`
   );
 
+  const PLANNED_ONLY_SENTENCE_RE =
+    /\b(?:will\s+be\s+(?:administered|assessed|evaluated|used|collected|performed)|planned\s+to\s+(?:use|administer|assess|evaluate|collect)|intended\s+to\s+(?:assess|administer|evaluate|use)\b|protocol\s+specified\s+that[^.\n]*?\bwould\s+be|scheduled\s+to\s+be\s+(?:administered|assessed)|were\s+to\s+be\s+(?:administered|assessed)\s+but)\b/i;
+
+  const extractAttributesFromAnchor = (anchor, actualUseState) => {
+    const q = String((anchor && anchor.exactQuote) || "");
+    const verMatch = q.match(
+      /\b(DSM-5-TR|DSM-5|DSM-IV(?:-TR)?|ICD-11|ICD-10|SCID-5(?:-[A-Z]+)?|M\.?I\.?N\.?I\.?(?:\s*\d+(?:\.\d+)?)?|HAM-D(?:-\d+)?|HDRS(?:-\d+)?|MADRS|PHQ-9|BDI-II|PANSS|YMRS|GAD-7|CAPS-5|Y-BOCS|C-SSRS|CGI-[SI]|MMRM|LOCF)\b/i
+    );
+    const timeMatch = q.match(
+      /\b(at\s+baseline|baseline(?:\s+and\s+week\s+\d+)?|week(?:s)?\s+\d+(?:\s*(?:to|through|and|-)\s*\d+)?|day(?:s)?\s+\d+|month(?:s)?\s+\d+|every\s+(?:study\s+)?visit|each\s+visit|post-treatment|follow-up|screening|endpoint)\b/i
+    );
+    const qualMatch = q.match(
+      /\b(board-certified\s+psychiatrist\w*|trained\s+(?:independent\s+)?(?:rater|clinician|assessor|interviewer)\w*|blinded\s+(?:independent\s+)?(?:rater|clinician|assessor|adjudicator)\w*|independent\s+(?:blinded\s+)?adjudicat\w*|certified\s+rater\w*|self-report(?:ed)?|patient-reported)\b/i
+    );
+    const popMatch = q.match(
+      /\b((?:adult|adolescent|pediatric|elderly|outpatient|inpatient|treatment-resistant|major\s+depressive|bipolar|schizophrenia)\s+(?:patients|participants|subjects|adults|cohort|sample)|n\s*=\s*\d+)\b/i
+    );
+    return {
+      actualUseState,
+      version: verMatch ? verMatch[1] : "UNSPECIFIED",
+      timepoint: timeMatch ? timeMatch[1] : "UNSPECIFIED",
+      assessorQualification: qualMatch ? qualMatch[1] : "UNSPECIFIED",
+      population: popMatch ? popMatch[1] : "UNSPECIFIED",
+      completionAnchor:
+        actualUseState === "ADMINISTERED_AND_ANALYZED" || actualUseState === "ADMINISTERED"
+          ? anchor
+          : null,
+    };
+  };
+
   const classifySegments = (segs) => {
     const affirmativeAnchors = [];
     const negatedAnchors = [];
+    const plannedOnlyAnchors = [];
     for (const seg of segs) {
       globalRegex.lastIndex = 0;
       for (const m of seg.body.matchAll(globalRegex)) {
@@ -300,18 +331,22 @@ function extractSectionNegationAwareProposition({
         if (polarity === "NEGATED") {
           negatedAnchors.push(anchor);
         } else if (polarity === "AFFIRMATIVE") {
-          affirmativeAnchors.push(anchor);
+          if (PLANNED_ONLY_SENTENCE_RE.test(sentence)) {
+            plannedOnlyAnchors.push(anchor);
+          } else {
+            affirmativeAnchors.push(anchor);
+          }
         }
       }
     }
-    return { affirmativeAnchors, negatedAnchors };
+    return { affirmativeAnchors, negatedAnchors, plannedOnlyAnchors };
   };
 
   const execRes = classifySegments(sectionSplit.executionSegments);
   const bgRes = classifySegments(sectionSplit.backgroundSegments);
   const absRes = checkAbstractContradiction
     ? classifySegments(sectionSplit.abstractSegments || [])
-    : { affirmativeAnchors: [], negatedAnchors: [] };
+    : { affirmativeAnchors: [], negatedAnchors: [], plannedOnlyAnchors: [] };
 
   // Contradiction: e.g. Abstract/Discussion affirmatively claims X was done, while Methods explicitly says X was NOT done
   if (
@@ -325,6 +360,7 @@ function extractSectionNegationAwareProposition({
       absRes.affirmativeAnchors[0] ||
       bgRes.affirmativeAnchors[0];
     const neg = execRes.negatedAnchors[0];
+    const attrs = extractAttributesFromAnchor(neg, "NEGATED");
     return {
       propositionId,
       domain,
@@ -337,10 +373,13 @@ function extractSectionNegationAwareProposition({
       conflictingSections: [pos.section, neg.section],
       sourceAnchor: neg,
       conflictingAnchors: [pos, neg],
+      ...attrs,
     };
   }
 
   if (execRes.negatedAnchors.length > 0) {
+    const neg = execRes.negatedAnchors[0];
+    const attrs = extractAttributesFromAnchor(neg, "NEGATED");
     return {
       propositionId,
       domain,
@@ -349,14 +388,21 @@ function extractSectionNegationAwareProposition({
       clarification: "EXPLICITLY_REPORTED_NOT_DONE",
       reportedPositive: false,
       explicitlyNegated: true,
-      section: execRes.negatedAnchors[0].section,
+      section: neg.section,
       conflictingSections: [],
-      sourceAnchor: execRes.negatedAnchors[0],
+      sourceAnchor: neg,
       conflictingAnchors: [],
+      ...attrs,
     };
   }
 
   if (execRes.affirmativeAnchors.length > 0) {
+    const hasResultsAnchor = execRes.affirmativeAnchors.some((a) => a.section === "RESULTS");
+    const primaryAnchor =
+      execRes.affirmativeAnchors.find((a) => a.section === "RESULTS") ||
+      execRes.affirmativeAnchors[0];
+    const useState = hasResultsAnchor ? "ADMINISTERED_AND_ANALYZED" : "ADMINISTERED";
+    const attrs = extractAttributesFromAnchor(primaryAnchor, useState);
     return {
       propositionId,
       domain,
@@ -365,15 +411,37 @@ function extractSectionNegationAwareProposition({
       clarification: "AFFIRMATIVE_EXECUTION_ANCHORED",
       reportedPositive: true,
       explicitlyNegated: false,
-      section: execRes.affirmativeAnchors[0].section,
+      section: primaryAnchor.section,
       conflictingSections: [],
-      sourceAnchor: execRes.affirmativeAnchors[0],
+      sourceAnchor: primaryAnchor,
       conflictingAnchors: [],
+      ...attrs,
+    };
+  }
+
+  if (execRes.plannedOnlyAnchors && execRes.plannedOnlyAnchors.length > 0) {
+    const plannedAnchor = execRes.plannedOnlyAnchors[0];
+    const attrs = extractAttributesFromAnchor(plannedAnchor, "PLANNED_ONLY");
+    return {
+      propositionId,
+      domain,
+      claim,
+      status: PROPOSITION_STATUSES.UNCLEAR,
+      clarification: "PLANNED_OR_PROTOCOL_MENTION_ONLY_NOT_CONFIRMED_ADMINISTERED",
+      reportedPositive: false,
+      explicitlyNegated: false,
+      section: plannedAnchor.section,
+      conflictingSections: [],
+      sourceAnchor: plannedAnchor,
+      conflictingAnchors: [],
+      ...attrs,
     };
   }
 
   // Only mentioned in Introduction/Discussion, never in Methods/Results: do NOT count as executed!
   if (bgRes.affirmativeAnchors.length > 0) {
+    const bgAnchor = bgRes.affirmativeAnchors[0];
+    const attrs = extractAttributesFromAnchor(bgAnchor, "MENTION_ONLY");
     return {
       propositionId,
       domain,
@@ -382,10 +450,11 @@ function extractSectionNegationAwareProposition({
       clarification: "BACKGROUND_OR_DISCUSSION_MENTION_ONLY_NOT_LOCATED_IN_METHODS",
       reportedPositive: false,
       explicitlyNegated: false,
-      section: bgRes.affirmativeAnchors[0].section,
+      section: bgAnchor.section,
       conflictingSections: [],
-      sourceAnchor: bgRes.affirmativeAnchors[0],
+      sourceAnchor: bgAnchor,
       conflictingAnchors: [],
+      ...attrs,
     };
   }
 
@@ -401,6 +470,12 @@ function extractSectionNegationAwareProposition({
     conflictingSections: [],
     sourceAnchor: null,
     conflictingAnchors: [],
+    actualUseState: "NOT_REPORTED",
+    version: "UNSPECIFIED",
+    timepoint: "UNSPECIFIED",
+    assessorQualification: "UNSPECIFIED",
+    population: "UNSPECIFIED",
+    completionAnchor: null,
   };
 }
 
@@ -1428,6 +1503,7 @@ function evaluateClinicalApplicabilityServer({
   humanTransportabilityApproved = false,
 }) {
   const fullText = String(manuscriptText || "");
+  const docSha = sha256Hex(fullText);
   const sectionSplit = splitManuscriptSectionsForAudit(fullText);
   const execText = sectionSplit.executionSegments.map((s) => s.body).join("\n");
 
@@ -1440,26 +1516,130 @@ function evaluateClinicalApplicabilityServer({
     /\b(?:surrogate\s+endpoint|biomarker\s+endpoint|serum\s+bdnf|cortisol\s+level)\b/i.test(execText) &&
     !/\b(?:mortality|hospitalization|remission|response|phq[\s-]?9|madrs|ham[\s-]?d)\b/i.test(execText);
 
-  const populationReported = /\b(?:adult|adolescent|pediatric|outpatient|inpatient|aged\s+\d+|years\s+old|n\s*=\s*\d+)\b/i.test(execText);
-  const settingReported = /\b(?:inpatient|outpatient|primary\s+care|community\s+clinic|multicenter|university\s+hospital|registry)\b/i.test(execText);
-  const interventionReported = /\b(?:mg\/day|dose|weekly\s+sessions|cognitive\s+behavioral|escitalopram|sertraline|placebo|intervention|treatment)\b/i.test(execText);
-  const comparatorReported = /\b(?:placebo|control\s+group|treatment\s+as\s+usual|tau|active\s+comparator|standard\s+of\s+care)\b/i.test(execText);
-  const outcomesReported = /\b(?:primary\s+outcome|endpoint|mortality|remission|response|score|odds\s+ratio|hazard\s+ratio)\b/i.test(execText);
-  const followUpReported = /\b(?:week\s+\d+|weeks|months|years|follow[\s-]?up)\b/i.test(execText);
-  const exclusionsReported = /\b(?:exclu(?:ded|sion)|inclusion\s+criteria)\b/i.test(execText);
+  const evaluateDimensionEvidence = ({
+    dimension,
+    presenceRe,
+    adequacyRe,
+    inadequacyReason,
+  }) => {
+    let matchedAnchor = null;
+    let matchedSentence = "";
+    for (const seg of sectionSplit.executionSegments) {
+      const m = seg.body.match(presenceRe);
+      if (m && typeof m.index === "number") {
+        const absStart = seg.startOffset + m.index;
+        const absEnd = absStart + m[0].length;
+        const [sStart, sEnd] = expandToSentenceBounds(fullText, absStart, absEnd);
+        matchedSentence = fullText.slice(sStart, sEnd);
+        matchedAnchor = buildSectionAnchor(fullText, docSha, seg.section, sStart, sEnd);
+        break;
+      }
+    }
+    const reported = Boolean(matchedAnchor);
+    const adequate =
+      reported &&
+      (adequacyRe.test(matchedSentence) || adequacyRe.test(execText));
+    return {
+      dimension,
+      reported,
+      adequateForTransportability: Boolean(adequate && matchedAnchor),
+      sourceAnchor: matchedAnchor,
+      detailSummary: matchedAnchor ? matchedAnchor.exactQuote.slice(0, 220) : "",
+      evidenceGapReason: !reported
+        ? `Dimension '${dimension}' not reported in execution sections.`
+        : !adequate
+          ? inadequacyReason
+          : "",
+    };
+  };
+
+  const dimensionSpecs = [
+    {
+      dimension: "population",
+      presenceRe: /\b(?:adult|adolescent|pediatric|outpatient|inpatient|aged\s+\d+|years\s+old|n\s*=\s*\d+|patients\s+with)\b/i,
+      adequacyRe:
+        /\b(?:aged\s+\d+|mean\s+age|\d+\s*(?:to|–|-)\s*\d+\s*years|dsm[\s-]?5|icd[\s-]?1[01]|baseline\s+(?:madrs|ham[\s-]?d|phq[\s-]?9|panss|ymrs|severity)|comorbid\w*|concomitant|treatment[\s-]?resistant)\b/i,
+      inadequacyReason:
+        "Population mention lacks baseline severity, diagnostic criteria/comorbidity, or age/demographic context required for clinical transportability.",
+    },
+    {
+      dimension: "setting",
+      presenceRe: /\b(?:inpatient|outpatient|primary\s+care|community\s+clinic|multicenter|university\s+hospital|academic\s+medical|registry|tertiary\s+care)\b/i,
+      adequacyRe:
+        /\b(?:inpatient|outpatient|primary\s+care|community\s+(?:mental\s+health|clinic)|multicenter|academic\s+(?:medical\s+center|hospital)|university\s+hospital|specialty\s+clinic|national\s+registry|rems\s+program)\b/i,
+      inadequacyReason:
+        "Care setting or health-system delivery context is not described with sufficient specificity.",
+    },
+    {
+      dimension: "intervention",
+      presenceRe: /\b(?:mg\/day|mg\b|dose|weekly\s+sessions|cognitive\s+behavioral|escitalopram|sertraline|esketamine|lithium|quetiapine|intervention|treatment\s+arm)\b/i,
+      adequacyRe:
+        /\b(?:\d+\s*(?:mg(?:\/day)?|mcg|sessions)|twice\s+weekly|weekly\s+sessions|manualized|titrat\w*|fixed[\s-]?dose|flexible[\s-]?dose|intranasal|oral\s+antidepressant)\b/i,
+      inadequacyReason:
+        "Intervention mention lacks dose, schedule, route, or manualization details required for clinical replication.",
+    },
+    {
+      dimension: "comparator",
+      presenceRe: /\b(?:placebo|control\s+group|treatment\s+as\s+usual|tau\b|active\s+comparator|standard\s+of\s+care|wait[\s-]?list|comparator)\b/i,
+      adequacyRe:
+        /\b(?:matched\s+placebo|active\s+comparator|active[\s-]?control|treatment\s+as\s+usual|standard\s+of\s+care|oral\s+antidepressant\s+plus\s+placebo|sham[\s-]?controlled)\b/i,
+      inadequacyReason:
+        "Comparator arm is named only generically without defining standard-of-care or control rigor.",
+    },
+    {
+      dimension: "outcomes",
+      presenceRe: /\b(?:primary\s+(?:outcome|endpoint)|secondary\s+endpoint|mortality|remission|response|madrs|ham[\s-]?d|phq[\s-]?9|panss|ymrs|c[\s-]?ssrs|odds\s+ratio|hazard\s+ratio)\b/i,
+      adequacyRe:
+        /\b(?:primary\s+(?:efficacy\s+)?(?:outcome|endpoint)|change\s+from\s+baseline\s+in\s+(?:madrs|ham[\s-]?d|phq[\s-]?9|panss|ymrs)|remission\s+defined\s+as|all[\s-]?cause\s+mortality|suicid\w*\s+ideation\s+and\s+behavior)\b/i,
+      inadequacyReason:
+        "Outcomes are mentioned without an explicit primary patient-important endpoint definition.",
+    },
+    {
+      dimension: "followUp",
+      presenceRe: /\b(?:week(?:s)?\s+\d+|\d+\s*(?:days?|weeks?|months?|years?)|follow[\s-]?up)\b/i,
+      adequacyRe: /\b(?:\d+\s*(?:-\s*)?(?:day|week|month|year)s?\b|week\s+\d+\b)/i,
+      inadequacyReason:
+        "Follow-up is mentioned without a concrete numeric duration or assessment time horizon.",
+    },
+    {
+      dimension: "exclusions",
+      presenceRe: /\b(?:exclu(?:ded|sion)|inclusion\s+criteria|eligibility\s+criteria)\b/i,
+      adequacyRe:
+        /\b(?:exclusion\s+criteria|were\s+excluded\s+if|excluding\s+(?:patients|participants)|inclusion\s+criteria\s+required|eligible\s+(?:patients|participants)\s+were)\b/i,
+      inadequacyReason:
+        "Eligibility/exclusion criteria are not substantively specified in the execution text.",
+    },
+  ];
+
+  const transportabilityEvidenceRecords = dimensionSpecs.map(evaluateDimensionEvidence);
+  const byDim = Object.fromEntries(
+    transportabilityEvidenceRecords.map((r) => [r.dimension, r])
+  );
 
   const checklist = {
-    populationReported,
-    settingReported,
-    interventionReported,
-    comparatorReported,
-    outcomesReported,
-    followUpReported,
-    exclusionsReported,
+    populationReported: byDim.population.reported,
+    settingReported: byDim.setting.reported,
+    interventionReported: byDim.intervention.reported,
+    comparatorReported: byDim.comparator.reported,
+    outcomesReported: byDim.outcomes.reported,
+    followUpReported: byDim.followUp.reported,
+    exclusionsReported: byDim.exclusions.reported,
+  };
+  const adequacyChecklist = {
+    populationAdequate: byDim.population.adequateForTransportability,
+    settingAdequate: byDim.setting.adequateForTransportability,
+    interventionAdequate: byDim.intervention.adequateForTransportability,
+    comparatorAdequate: byDim.comparator.adequateForTransportability,
+    outcomesAdequate: byDim.outcomes.adequateForTransportability,
+    followUpAdequate: byDim.followUp.adequateForTransportability,
+    exclusionsAdequate: byDim.exclusions.adequateForTransportability,
   };
   const missingFields = Object.entries(checklist)
     .filter(([, ok]) => !ok)
     .map(([k]) => k);
+  const inadequateTransportabilityFields = transportabilityEvidenceRecords
+    .filter((r) => !r.adequateForTransportability || !r.sourceAnchor)
+    .map((r) => r.dimension);
 
   let category;
   let rationale;
@@ -1469,15 +1649,22 @@ function evaluateClinicalApplicabilityServer({
   } else if (elderlyOrComorbidExcluded) {
     category = "PARTIALLY_APPLICABLE";
     rationale = "Applicability is limited because older adults and patients with significant comorbidity were excluded.";
-  } else if (missingFields.length > 0 || routing.designUncertaintyAbstention || !humanTransportabilityApproved) {
+  } else if (
+    missingFields.length > 0 ||
+    inadequateTransportabilityFields.length > 0 ||
+    routing.designUncertaintyAbstention ||
+    !humanTransportabilityApproved
+  ) {
     category = "APPLICABILITY_UNDETERMINED";
     rationale =
       missingFields.length > 0
-        ? `Clinical applicability is UNDETERMINED because structured transportability evidence is incomplete (${missingFields.join(", ")}).`
-        : "Clinical applicability remains APPLICABILITY_UNDETERMINED pending human transportability checklist sign-off (population, setting, intervention, comparator, outcomes, follow-up, exclusions).";
+        ? `Clinical applicability is UNDETERMINED because structured transportability evidence is missing (${missingFields.join(", ")}).`
+        : inadequateTransportabilityFields.length > 0
+          ? `Clinical applicability is UNDETERMINED because reported transportability dimensions lack anchored substantive clinical detail (${inadequateTransportabilityFields.join(", ")}).`
+          : "Clinical applicability remains APPLICABILITY_UNDETERMINED pending human transportability checklist sign-off (population, setting, intervention, comparator, outcomes, follow-up, exclusions).";
   } else {
     category = "DIRECTLY_APPLICABLE";
-    rationale = "All 7 structured transportability dimensions verified and human-confirmed.";
+    rationale = "All 7 structured transportability dimensions verified with anchored clinical detail and human-confirmed.";
   }
 
   return {
@@ -1486,7 +1673,10 @@ function evaluateClinicalApplicabilityServer({
     isSurrogateOutcome,
     humanTransportabilityApproved: Boolean(humanTransportabilityApproved),
     checklist,
+    adequacyChecklist,
     missingFields,
+    inadequateTransportabilityFields,
+    transportabilityEvidenceRecords,
     applicabilityToPsychiatricPractice: rationale,
   };
 }

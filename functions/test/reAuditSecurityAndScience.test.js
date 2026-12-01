@@ -865,3 +865,284 @@ test("AST/lockfile/sandbox gating separates CODE_TOKEN_SCREENED, CODE_PARSED, CO
     ALLOWED_CODE_REPRO_STATES.CODE_REPRODUCED
   );
 });
+
+test("Reviewer confidentiality, protected assignReviewerSession/revokeReviewerSession endpoints, and superseding appeals preserve blinded peer review", async () => {
+  const nowMs = 1_760_200_000_000;
+  const { privateKey } = generateTestKeyPair();
+  const signerConfig = { privateKeyPem: privateKey, keyId: "k-conf-1", issuer: "paper-critic-backend" };
+  const ownerUid = "owner-confidential-1";
+  const revId = "rev-confidential-1";
+  const {
+    handleAssignReviewerSessionHttp,
+    handleRevokeReviewerSessionHttp,
+    submitAdjudicationAppealOrCorrection,
+  } = _internals;
+
+  const store = createInMemoryStore({
+    [`users/${ownerUid}/reviews/${revId}`]: makeBaseReviewDoc(ownerUid, revId, "JOURNAL_REFEREE"),
+    "editor_admins/editor-chief-1": { active: true, canAssignReviewers: true, role: "CHIEF_EDITOR" },
+    "expert_reviewers/rev-psych-1": makeVerifiedReviewer("rev-psych-1", "Board-Certified Psychiatrist"),
+    "expert_reviewers/rev-stat-2": makeVerifiedReviewer("rev-stat-2", "Clinical Biostatistician"),
+    "expert_reviewers/rev-incompatible-3": makeVerifiedReviewer("rev-incompatible-3", "Astrophysics"),
+    "benchmark_validations/bench-psych-1": makeValidBenchmarkDoc("psychiatry", nowMs + 86_400_000),
+  });
+
+  // 1. Non-editor attempting to assign a reviewer session -> 403 EDITOR_ROLE_REQUIRED
+  {
+    const res = makeMockRes();
+    await handleAssignReviewerSessionHttp(
+      {
+        method: "POST",
+        headers: { authorization: "Bearer non-editor", "x-firebase-appcheck": "ac-ok" },
+        body: { ownerUid, reviewId: revId, findingId: "F-01", reviewerUid: "rev-psych-1", role: "PRIMARY" },
+      },
+      res,
+      {
+        store,
+        nowMs,
+        verifyIdToken: async () => ({ uid: "random-non-editor-uid" }),
+        verifyAppCheckToken: async () => ({ appId: "app-1" }),
+      }
+    );
+    assert.equal(res.statusCode, 403);
+    assert.equal(res.body.error, "EDITOR_ROLE_REQUIRED");
+  }
+
+  // 2. Editor assigning a reviewer with incompatible specialty -> 403 REVIEWER_SPECIALTY_MISMATCH
+  {
+    const res = makeMockRes();
+    await handleAssignReviewerSessionHttp(
+      {
+        method: "POST",
+        headers: { authorization: "Bearer editor", "x-firebase-appcheck": "ac-ok" },
+        body: { ownerUid, reviewId: revId, findingId: "F-01", reviewerUid: "rev-incompatible-3", role: "PRIMARY" },
+      },
+      res,
+      {
+        store,
+        nowMs,
+        verifyIdToken: async () => ({ uid: "editor-chief-1" }),
+        verifyAppCheckToken: async () => ({ appId: "app-1" }),
+      }
+    );
+    assert.equal(res.statusCode, 403);
+    assert.equal(res.body.error, "REVIEWER_SPECIALTY_MISMATCH");
+  }
+
+  // 3. Editor assigns PRIMARY and SECONDARY sessions, then revokes PRIMARY session and issues a replacement
+  const resAssign1 = makeMockRes();
+  await handleAssignReviewerSessionHttp(
+    {
+      method: "POST",
+      headers: { authorization: "Bearer editor", "x-firebase-appcheck": "ac-ok" },
+      body: { ownerUid, reviewId: revId, findingId: "F-01", reviewerUid: "rev-psych-1", role: "PRIMARY" },
+    },
+    resAssign1,
+    {
+      store,
+      nowMs,
+      verifyIdToken: async () => ({ uid: "editor-chief-1" }),
+      verifyAppCheckToken: async () => ({ appId: "app-1" }),
+    }
+  );
+  assert.equal(resAssign1.statusCode, 200);
+  assert.ok(resAssign1.body.reviewerPseudonym.startsWith("REV-"));
+
+  const resRevoke = makeMockRes();
+  await handleRevokeReviewerSessionHttp(
+    {
+      method: "POST",
+      headers: { authorization: "Bearer editor", "x-firebase-appcheck": "ac-ok" },
+      body: { ownerUid, reviewId: revId, sessionId: resAssign1.body.sessionId, reason: "Reassigned due to schedule conflict" },
+    },
+    resRevoke,
+    {
+      store,
+      nowMs: nowMs + 10,
+      verifyIdToken: async () => ({ uid: "editor-chief-1" }),
+      verifyAppCheckToken: async () => ({ appId: "app-1" }),
+    }
+  );
+  assert.equal(resRevoke.statusCode, 200);
+  assert.equal(resRevoke.body.revoked, true);
+
+  // Attempting to use revoked session fails with 409 SESSION_REVOKED
+  const resUseRevoked = makeMockRes();
+  await handleSubmitHumanAdjudicationHttp(
+    {
+      method: "POST",
+      headers: { authorization: "Bearer rev1", "x-firebase-appcheck": "ac-ok" },
+      body: {
+        ownerUid,
+        reviewId: revId,
+        findingId: "F-01",
+        sessionId: resAssign1.body.sessionId,
+        nonce: "nonce_revoked_1",
+        idempotencyKey: "idem_revoked_1",
+        humanRationale: "Attempting to submit with a revoked reviewer session.",
+      },
+    },
+    resUseRevoked,
+    {
+      store,
+      signerConfig,
+      nowMs: nowMs + 20,
+      verifyIdToken: async () => ({ uid: "rev-psych-1" }),
+      verifyAppCheckToken: async () => ({ appId: "app-1" }),
+    }
+  );
+  assert.equal(resUseRevoked.statusCode, 403);
+  assert.equal(resUseRevoked.body.error, "SESSION_REVOKED");
+
+  // Re-issue active PRIMARY and SECONDARY sessions and complete adjudication
+  const activePrimary = await issueReviewerSession({
+    store,
+    ownerUid,
+    reviewId: revId,
+    findingId: "F-01",
+    reviewerUid: "rev-psych-1",
+    role: "PRIMARY",
+    nowMs: nowMs + 30,
+  });
+  const activeSecondary = await issueReviewerSession({
+    store,
+    ownerUid,
+    reviewId: revId,
+    findingId: "F-01",
+    reviewerUid: "rev-stat-2",
+    role: "SECONDARY",
+    nowMs: nowMs + 30,
+  });
+
+  await submitServerHumanAdjudication({
+    store,
+    ownerUid,
+    authenticatedActorUid: "rev-psych-1",
+    appCheckVerified: true,
+    sessionId: activePrimary.sessionId,
+    nonce: "nonce_conf_p1",
+    idempotencyKey: "idem_conf_p1",
+    reviewId: revId,
+    findingId: "F-01",
+    rationale: "Primary reviewer Dr. rev-psych-1 (rev-psych-1@clinic.org) confirmed 2x2 counts.",
+    signerConfig,
+    nowMs: nowMs + 40,
+  });
+
+  const committed = await submitServerHumanAdjudication({
+    store,
+    ownerUid,
+    authenticatedActorUid: "rev-stat-2",
+    appCheckVerified: true,
+    sessionId: activeSecondary.sessionId,
+    nonce: "nonce_conf_s2",
+    idempotencyKey: "idem_conf_s2",
+    reviewId: revId,
+    findingId: "F-01",
+    rationale: "Secondary reviewer rev-stat-2 verified OR and held-out benchmark receipt.",
+    calibratedScores: { methodologyScore: 8, significanceScore: 8, clarityScore: 8, originalityScore: 7, mathRigorScore: 8, reproducibilityScore: 7 },
+    benchmarkValidationId: "bench-psych-1",
+    signerConfig,
+    nowMs: nowMs + 50,
+  });
+
+  // Verify owner-visible redacted_adjudications record and new review version contain ZERO reviewer UIDs, emails, COI statements, or session IDs
+  const redactedDoc = store.docs.get(committed.redactedAdjudicationPath);
+  assert.ok(redactedDoc, "Owner-facing redacted adjudication record must be created");
+  const redactedSerialized = JSON.stringify(redactedDoc);
+  assert.ok(!redactedSerialized.includes("rev-psych-1"), "Redacted adjudication must not leak primaryReviewerUid");
+  assert.ok(!redactedSerialized.includes("rev-stat-2"), "Redacted adjudication must not leak secondaryReviewerUid");
+  assert.ok(!redactedSerialized.includes("clinic.org"), "Redacted rationale must scrub reviewer email addresses");
+  assert.equal("primaryReviewerUid" in redactedDoc, false);
+  assert.equal("secondaryReviewerUid" in redactedDoc, false);
+  assert.equal("primaryReviewerCoiStatement" in redactedDoc, false);
+  assert.equal("secondaryReviewerCoiStatement" in redactedDoc, false);
+  assert.equal("primaryReviewerSessionId" in redactedDoc, false);
+  assert.ok(redactedDoc.benchmarkReceiptSha256 && redactedDoc.benchmarkReceiptSha256.length === 64);
+
+  const promotedReview = store.docs.get(`users/${ownerUid}/reviews/${committed.newReviewVersionId}`);
+  assert.ok(!promotedReview.structuredFindingsJson.includes("rev-psych-1"));
+  assert.ok(!promotedReview.structuredFindingsJson.includes("rev-stat-2"));
+  const promotedManifest = JSON.parse(promotedReview.analysisManifestJson);
+  assert.equal("corpusVersion" in promotedManifest, false);
+  assert.equal(promotedManifest.benchmarkReceiptSha256.length, 64);
+
+  // Verify confidential_reviewer_ledger contains retention metadata
+  const priorAdjudicationId = committed.adjudicationPath.split("/").pop();
+  const ledgerDoc = store.docs.get(`confidential_reviewer_ledger/${revId}_${priorAdjudicationId}`);
+  assert.ok(ledgerDoc);
+  assert.equal(ledgerDoc.retentionPolicyId, "reviewer-governance-retention-v1");
+  assert.equal(ledgerDoc.anonymityPreservedPostPublication, true);
+
+  // Verify superseding appeal/correction preserves prior adjudication record immutably
+  const appealRes = await submitAdjudicationAppealOrCorrection({
+    store,
+    authenticatedEditorUid: "editor-chief-1",
+    appCheckVerified: true,
+    ownerUid,
+    reviewId: revId,
+    priorAdjudicationId,
+    findingId: "F-01",
+    appealReason: "Post-publication erratum clarified denominator count and requires superseding quorum.",
+    nowMs: nowMs + 500,
+  });
+  assert.equal(appealRes.status, "OPEN_FOR_SUPERSEDING_QUORUM");
+  assert.ok(store.docs.get(committed.adjudicationPath), "Prior adjudication record must remain immutable");
+});
+
+test("Statistical method ontology v2 tracks distinct method families, mention-only vs execution, unknown detectors, and proposition/transportability attributes", async () => {
+  const manuscriptText = `[PAGE 1]
+Title: Randomized Trial of Esketamine With Mixed-Effects and Survival Analysis
+Abstract
+We conducted a double-blind randomized trial.
+Introduction
+Previous trials have used propensity score matching and network meta-analysis to compare antidepressants.
+Methods
+Eligible adult patients with treatment-resistant depression (DSM-5-TR, aged 18 to 64 years, baseline MADRS >= 28) were enrolled at 12 academic medical center outpatient clinics (n = 200).
+Patients were randomized to intranasal esketamine 56 mg twice weekly plus oral antidepressant versus oral antidepressant plus matched placebo for 8 weeks of follow-up.
+Exclusion criteria required excluding patients with psychotic disorder or active substance use disorder.
+The primary efficacy endpoint was change from baseline in MADRS total score at week 8, assessed by blinded independent raters.
+The CAPS-5 trauma scale will be administered in a planned future extension sub-study.
+Longitudinal MADRS scores were analyzed using MMRM (mixed-effects model for repeated measures) and ANCOVA, time-to-relapse was analyzed via Cox proportional hazards regression and Kaplan-Meier curves, and binary remission was analyzed using multivariable logistic regression and 2x2 contingency tables.
+We also applied quantum topological persistent spline (QTPS) to exploratory biomarkers.
+Results
+In the esketamine arm, 48/100 (48.0%) vs 25/100 (25.0%) achieved remission (OR = 2.77, 95% CI 1.52 to 5.05, p = 0.0008).
+Mean MADRS change was -15.4 vs -10.2 (MD = -5.2, 95% CI -7.8 to -2.6, p = 0.0001).`;
+
+  const adjudication = await runServerRefereeAdjudication({
+    job: { userId: "stat-u1", jobId: "job-stat-v2", reviewMode: "CLINICAL_EVIDENCE_APPRAISAL" },
+    uploadDoc: { title: "Stat Ontology v2 Test", authors: "Lee et al.", publicationYear: "2025", venueOrCitation: "Journal" },
+    manuscriptText,
+    replicationCodeText: "",
+    recomputedManuscriptSha256: sha256Hex(manuscriptText),
+    recomputedReplicationCodeSha256: "",
+    recomputedPdfVisionDigestSha256: "",
+  });
+
+  const dossier = JSON.parse(adjudication.medicalAuditDossierJson);
+  const cov = dossier.statisticalMethodCoverage;
+  assert.equal(cov.ontologyVersion, "stat-method-ontology-v2");
+  assert.ok(cov.verifiedMethodsCount >= 2, "Multiple distinct reconstructable method families must be counted separately, never collapsed into 1");
+  assert.ok(cov.unsupportedNotAssessedCount >= 3, "MMRM, Cox PH, Kaplan-Meier, ANCOVA, logistic regression must be tracked individually");
+  assert.ok(cov.mentionOnlyMethodsCount >= 1, "Introduction mentions (propensity score, network meta-analysis) must be classified as METHOD_MENTION_ONLY");
+  assert.ok(cov.claimCoverageRatio >= 0 && cov.claimCoverageRatio <= 1);
+  assert.ok(cov.coverageLowerBound95 >= 0 && cov.coverageLowerBound95 <= cov.coverageRatio);
+  assert.equal(cov.completenessAbstentionRequired, true);
+
+  // Verify planned-only psychiatric proposition detection and structured attributes
+  const props = dossier.psychiatryAudit.propositionRecords;
+  const blindingProp = props.find((p) => p.propositionId === "PSY-PROP-DIAGNOSTIC-BLINDING");
+  assert.ok(blindingProp);
+  assert.ok(["ADMINISTERED", "ADMINISTERED_AND_ANALYZED"].includes(blindingProp.actualUseState));
+  const plannedInterviewProp = props.find((p) => p.propositionId === "PSY-PROP-STRUCTURED-INTERVIEW");
+  assert.ok(plannedInterviewProp);
+  assert.equal(plannedInterviewProp.actualUseState, "PLANNED_ONLY");
+  assert.equal(plannedInterviewProp.reportedPositive, false);
+
+  // Verify evidence-anchored transportability records
+  const app = dossier.clinicalApplicability;
+  assert.ok(Array.isArray(app.transportabilityEvidenceRecords));
+  assert.equal(app.transportabilityEvidenceRecords.length, 7);
+  assert.ok(app.transportabilityEvidenceRecords.every((r) => r.reported && r.sourceAnchor));
+});
+

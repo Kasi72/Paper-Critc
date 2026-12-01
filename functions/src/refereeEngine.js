@@ -1289,45 +1289,210 @@ async function runServerRefereeAdjudication({
     }
   }
 
-  // Statistical Method Coverage Accounting (explicit NOT_ASSESSED for unsupported advanced methods)
+  // Statistical Method & Claim Coverage Inventory (Ontology V2: distinct method tracking, no collapsed arithmetic bucket)
   const supportedCheckedCount =
     consistentArithmeticChecks + majorStatisticalDiscrepancies + indeterminateStatisticalChecks;
-  const unsupportedSpecs = [
-    { method: "Cox Proportional Hazards", pattern: /\b(?:cox\s+proportional|coxph|cox\s+regression|kaplan[\s-]?meier)\b/i },
-    { method: "MMRM / Mixed-Effects Model", pattern: /\b(?:mmrm|mixed[\s-]?effects?|linear\s+mixed\s+model|lmer|hierarchical\s+linear)\b/i },
-    { method: "Generalized Estimating Equations (GEE)", pattern: /\b(?:generalized\s+estimating\s+equations?|\bgee\b)\b/i },
-    { method: "Bayesian / MCMC Modeling", pattern: /\b(?:bayesian|mcmc|stan|brms|credible\s+interval|posterior\s+probability)\b/i },
-    { method: "Network Meta-Analysis", pattern: /\b(?:network\s+meta[\s-]?analysis|sucra)\b/i },
-    { method: "Structural Equation / CFA Modeling", pattern: /\b(?:structural\s+equation|\bsem\b|confirmatory\s+factor\s+analysis|\bcfa\b)\b/i },
-    { method: "Item Response Theory (IRT)", pattern: /\b(?:item\s+response\s+theory|\birt\b|rasch\s+model)\b/i },
+  const ratioChecksCount = [...bodyText.matchAll(ratioCiRegex)].length;
+  const twoByTwoChecksCount = [...bodyText.matchAll(twoByTwoRegex)].length;
+  const sampleFlowChecksCount = flowMatch ? 1 : 0;
+  const percentageChecksCount = findings.filter((f) => String(f.id || "").startsWith("SRV-PCT-")).length;
+  const continuousEffectChecksCount = extractedContinuousEffects.length;
+
+  const supportedMethodCatalog = [
+    {
+      methodId: "METH_RATIO_CI_GEOMETRY",
+      method: "Ratio Effect-Size & Confidence Interval Null Geometry",
+      checksCount: ratioChecksCount,
+    },
+    {
+      methodId: "METH_2X2_CONTINGENCY_OR_RR",
+      method: "2x2 Contingency Table Odds/Risk Ratio Reconstruction",
+      checksCount: twoByTwoChecksCount,
+    },
+    {
+      methodId: "METH_SAMPLE_FLOW_ACCOUNTING",
+      method: "Participant Flow & Attrition Accounting",
+      checksCount: sampleFlowChecksCount,
+    },
+    {
+      methodId: "METH_BOUNDED_PROPORTION_CHECK",
+      method: "Bounded Proportion & Percentage Arithmetic",
+      checksCount: percentageChecksCount,
+    },
+    {
+      methodId: "METH_CONTINUOUS_MD_SMD_CI",
+      method: "Continuous Mean Difference / Hedges' g Interval Extraction",
+      checksCount: continuousEffectChecksCount,
+    },
   ];
-  const perMethodStatus = [];
-  if (supportedCheckedCount > 0) {
-    perMethodStatus.push({
-      method: "Reported Ratios / 2x2 / Sample Flow Arithmetic",
-      status: "ASSESSED",
-      checksCount: supportedCheckedCount,
-    });
+
+  const unsupportedSpecs = [
+    { methodId: "METH_COX_PH", method: "Cox Proportional Hazards", pattern: /\b(?:cox\s+proportional|coxph|cox\s+regression|kaplan[\s-]?meier)\b/gi },
+    { methodId: "METH_MMRM_LME", method: "MMRM / Mixed-Effects Model", pattern: /\b(?:mmrm|mixed[\s-]?effects?|linear\s+mixed\s+model|lmer|hierarchical\s+linear)\b/gi },
+    { methodId: "METH_GEE", method: "Generalized Estimating Equations (GEE)", pattern: /\b(?:generalized\s+estimating\s+equations?|\bgee\b)\b/gi },
+    { methodId: "METH_BAYESIAN_MCMC", method: "Bayesian / MCMC Modeling", pattern: /\b(?:bayesian|mcmc|stan|brms|credible\s+interval|posterior\s+probability)\b/gi },
+    { methodId: "METH_NMA", method: "Network Meta-Analysis", pattern: /\b(?:network\s+meta[\s-]?analysis|sucra)\b/gi },
+    { methodId: "METH_SEM_CFA", method: "Structural Equation / CFA Modeling", pattern: /\b(?:structural\s+equation|\bsem\b|confirmatory\s+factor\s+analysis|\bcfa\b)\b/gi },
+    { methodId: "METH_IRT", method: "Item Response Theory (IRT)", pattern: /\b(?:item\s+response\s+theory|\birt\b|rasch\s+model)\b/gi },
+    { methodId: "METH_GLM", method: "Generalized Linear Model (GLM / Logistic / Poisson / Negative Binomial)", pattern: /\b(?:generalized\s+linear\s+models?|\bglm\b|logistic\s+regression|poisson\s+regression|negative\s+binomial\s+regression|log[\s-]?binomial)\b/gi },
+    { methodId: "METH_FRAILTY_SURVIVAL", method: "Frailty Survival Model", pattern: /\b(?:frailty\s+model|shared\s+frailty|gamma\s+frailty)\b/gi },
+    { methodId: "METH_COMPETING_RISKS", method: "Competing-Risk Estimator (Fine-Gray / Cause-Specific Hazard)", pattern: /\b(?:fine[\s-]?gray|competing[\s-]?risks?|subdistribution\s+hazard|cumulative\s+incidence\s+function)\b/gi },
+    { methodId: "METH_MSM_IPTW", method: "Marginal Structural Model / IPTW", pattern: /\b(?:marginal\s+structural\s+models?|\bmsm\b|inverse\s+probability\s+of\s+treatment\s+weight\w*|\biptw\b)\b/gi },
+    { methodId: "METH_CAUSAL_MEDIATION", method: "Causal Mediation Analysis", pattern: /\b(?:causal\s+mediation|natural\s+indirect\s+effect|natural\s+direct\s+effect|baron[\s-]?kenny|sobel\s+test)\b/gi },
+    { methodId: "METH_INSTRUMENTAL_VARIABLE", method: "Instrumental Variables / Two-Stage Least Squares (2SLS)", pattern: /\b(?:instrumental\s+variables?|\b2sls\b|two[\s-]?stage\s+least\s+squares|mendelian\s+randomi[sz]ation)\b/gi },
+    { methodId: "METH_CLUSTER_TRIAL", method: "Cluster-Randomized Trial Mixed / Design-Effect Estimator", pattern: /\b(?:cluster[\s-]?randomi[sz]ed|intracluster\s+correlation|\bicc\b|design\s+effect)\b/gi },
+    { methodId: "METH_ITS_ARIMA", method: "Interrupted Time Series / Segmented ARIMA", pattern: /\b(?:interrupted\s+time\s+series|\barima\b|segmented\s+regression|autoregressive)\b/gi },
+    { methodId: "METH_ORDINAL_PROPORTIONAL_ODDS", method: "Ordinal Proportional Odds / Cumulative Link Model", pattern: /\b(?:proportional\s+odds|ordinal\s+logistic|cumulative\s+link\s+model|brant\s+test)\b/gi },
+    { methodId: "METH_PSYCHOMETRICS_OMEGA", method: "Item-Level Psychometrics (McDonald's Omega / Bifactor / Measurement Invariance)", pattern: /\b(?:mcdonald['’]?s\s+omega|cronbach['’]?s\s+alpha|measurement\s+invariance|bifactor\s+model|polychoric)\b/gi },
+    { methodId: "METH_SMALL_SAMPLE_CORRECTION", method: "Small-Sample Exact / Firth / Kenward-Roger Correction", pattern: /\b(?:kenward[\s-]?roger|satterthwaite|firth['’]?s?\s+penali[sz]ed|exact\s+logistic|clopper[\s-]?pearson)\b/gi },
+    { methodId: "METH_META_REGRESSION", method: "Random-Effects Meta-Analysis / Meta-Regression", pattern: /\b(?:dersimonian[\s-]?laird|restricted\s+maximum\s+likelihood|\breml\b|meta[\s-]?regression|hartung[\s-]?knapp|paule[\s-]?mandel)\b/gi },
+  ];
+
+  function computeWilsonLowerBound95(successes, total) {
+    if (!Number.isFinite(total) || total <= 0 || successes <= 0) return 0.0;
+    const n = Number(total);
+    const p = Math.min(1.0, Math.max(0.0, Number(successes) / n));
+    const z = 1.959963984540054;
+    const z2 = z * z;
+    const denom = 1.0 + z2 / n;
+    const center = p + z2 / (2.0 * n);
+    const margin = z * Math.sqrt((p * (1.0 - p)) / n + z2 / (4.0 * n * n));
+    return Number(Math.max(0.0, (center - margin) / denom).toFixed(3));
   }
+
+  const perMethodStatus = [];
+  let verifiedMethodsCount = 0;
+  for (const item of supportedMethodCatalog) {
+    if (item.checksCount > 0) {
+      verifiedMethodsCount++;
+      perMethodStatus.push({
+        methodId: item.methodId,
+        method: item.method,
+        status: "ASSESSED",
+        methodUseState: "METHOD_EXECUTION_VERIFIED",
+        checksCount: item.checksCount,
+      });
+    }
+  }
+
   let unsupportedNotAssessedCount = 0;
+  let mentionOnlyMethodsCount = 0;
+  const matchedMethodSpans = [];
   for (const spec of unsupportedSpecs) {
-    if (spec.pattern.test(bodyText)) {
+    const matches = [...bodyText.matchAll(spec.pattern)];
+    if (matches.length === 0) continue;
+    for (const m of matches) {
+      matchedMethodSpans.push([m.index, m.index + m[0].length]);
+    }
+    const sectionNames = matches.map((m) => resolveSectionForOffset(sections, m.index));
+    const usedInExecutionSection = sectionNames.some((sec) =>
+      ["METHODS", "RESULTS", "UNCLASSIFIED_BODY", "ABSTRACT"].includes(sec)
+    );
+    if (!usedInExecutionSection) {
+      mentionOnlyMethodsCount++;
+      perMethodStatus.push({
+        methodId: spec.methodId,
+        method: spec.method,
+        status: "MENTION_ONLY",
+        methodUseState: "METHOD_MENTION_ONLY",
+        sectionsDetected: [...new Set(sectionNames)],
+        reason: "Mentioned only in background/discussion prose; not part of the manuscript's executed statistical analysis.",
+      });
+    } else {
       unsupportedNotAssessedCount++;
       perMethodStatus.push({
+        methodId: spec.methodId,
         method: spec.method,
         status: "NOT_ASSESSED",
+        methodUseState: "METHOD_UNSUPPORTED_NOT_ASSESSED",
+        sectionsDetected: [...new Set(sectionNames)],
         reason: "Model-dependent likelihood/covariance reconstruction requires full individual-level data or execution sandbox.",
       });
     }
   }
-  const totalMethodsObserved = (supportedCheckedCount > 0 ? 1 : 0) + unsupportedNotAssessedCount;
+
+  // Unknown / Unrecognized Statistical Method Detector in Methods & Results sections
+  const genericMethodCandidateRe =
+    /\b((?:[a-z][a-z0-9-]{2,22}\s+){1,3}(?:regression|estimator|smoothing|spline|jackknife|permutation\s+test|rank\s+test|exact\s+test))\b/gi;
+  const knownMethodStopwords =
+    /\b(?:cox|logistic|poisson|negative\s+binomial|linear\s+mixed|segmented|meta|exact\s+logistic|multiple|multivariable|multivariate|univariate|simple|standard|reported|primary|secondary|sensitivity|post[\s-]?hoc)\b/i;
+  const seenUnknownMethods = new Set();
+  let unknownNotAssessedCount = 0;
+  for (const m of bodyText.matchAll(genericMethodCandidateRe)) {
+    const phrase = String(m[1] || "").trim();
+    const startIdx = m.index;
+    const endIdx = startIdx + m[0].length;
+    const overlapsKnown = matchedMethodSpans.some(([s, e]) => startIdx < e && endIdx > s);
+    if (overlapsKnown || knownMethodStopwords.test(phrase)) continue;
+    const sec = resolveSectionForOffset(sections, startIdx);
+    if (!["METHODS", "RESULTS", "UNCLASSIFIED_BODY"].includes(sec)) continue;
+    const normKey = phrase.toLowerCase().replace(/\s+/g, " ");
+    if (seenUnknownMethods.has(normKey)) continue;
+    seenUnknownMethods.add(normKey);
+    unknownNotAssessedCount++;
+    perMethodStatus.push({
+      methodId: `METH_UNKNOWN_${unknownNotAssessedCount}`,
+      method: `Unrecognized Method: ${phrase}`,
+      status: "UNKNOWN_NOT_ASSESSED",
+      methodUseState: "METHOD_UNKNOWN",
+      sectionsDetected: [sec],
+      reason: "Unrecognized statistical estimator or test outside verified ontology; automated reconstruction abstains.",
+    });
+  }
+
+  // Count additional model-dependent statistical claims in Results (e.g., standalone p-values, chi-square, t, F, beta coefficients)
+  const standaloneStatClaimRe =
+    /\b(?:p\s*[<=>≤≥]\s*0?\.\d+|t\s*\(\s*\d+\s*\)\s*=\s*-?\d+(?:\.\d+)?|F\s*\(\s*\d+\s*,\s*\d+\s*\)\s*=\s*\d+(?:\.\d+)?|chi[\s-]?square\s*=\s*\d+(?:\.\d+)?|r\s*=\s*-?0?\.\d+)\b/gi;
+  const allDetectedStatTokens = [...bodyText.matchAll(standaloneStatClaimRe)].length;
+  const totalStatisticalClaimsInventoryCount = Math.max(
+    claimsDiscovered + unsupportedNotAssessedCount + unknownNotAssessedCount,
+    allDetectedStatTokens
+  );
+  const unreconstructedClaimsCount = Math.max(
+    0,
+    totalStatisticalClaimsInventoryCount - claimsReconstructed
+  );
+
+  const totalMethodsObserved =
+    verifiedMethodsCount + unsupportedNotAssessedCount + unknownNotAssessedCount;
+  const methodCoverageRatio =
+    totalMethodsObserved === 0
+      ? 0.0
+      : Number((verifiedMethodsCount / totalMethodsObserved).toFixed(3));
+  const methodCoverageLowerBound95 = computeWilsonLowerBound95(
+    verifiedMethodsCount,
+    totalMethodsObserved
+  );
+  const claimCoverageRatio =
+    totalStatisticalClaimsInventoryCount === 0
+      ? 0.0
+      : Number((claimsReconstructed / totalStatisticalClaimsInventoryCount).toFixed(3));
+  const claimCoverageLowerBound95 = computeWilsonLowerBound95(
+    claimsReconstructed,
+    totalStatisticalClaimsInventoryCount
+  );
+  const completenessAbstentionRequired =
+    unsupportedNotAssessedCount > 0 || unknownNotAssessedCount > 0;
+
   const statisticalMethodCoverage = {
+    ontologyVersion: "stat-method-ontology-v2",
     supportedCheckedCount,
+    verifiedMethodsCount,
     unsupportedNotAssessedCount,
-    coverageRatio:
-      totalMethodsObserved === 0
-        ? 0.0
-        : Number((((supportedCheckedCount > 0 ? 1 : 0) / totalMethodsObserved)).toFixed(3)),
+    unknownNotAssessedCount,
+    mentionOnlyMethodsCount,
+    totalUsedMethodsCount: totalMethodsObserved,
+    coverageRatio: methodCoverageRatio,
+    coverageLowerBound95: methodCoverageLowerBound95,
+    claimsDiscoveredCount: totalStatisticalClaimsInventoryCount,
+    claimsReconstructedCount: claimsReconstructed,
+    unreconstructedClaimsCount,
+    claimCoverageRatio,
+    claimCoverageLowerBound95,
+    completenessAbstentionRequired,
+    completenessDisclosure: completenessAbstentionRequired
+      ? `Automated statistical verification covered ${verifiedMethodsCount}/${totalMethodsObserved} distinct statistical methods (95% lower bound ${methodCoverageLowerBound95}) and ${claimsReconstructed}/${totalStatisticalClaimsInventoryCount} statistical claims; completeness claims are withheld for ${unsupportedNotAssessedCount + unknownNotAssessedCount} model-dependent or unrecognized method(s).`
+      : `Automated statistical verification covered ${verifiedMethodsCount}/${totalMethodsObserved} distinct statistical methods and ${claimsReconstructed}/${totalStatisticalClaimsInventoryCount} statistical claims.`,
     perMethodStatus,
   };
 

@@ -312,29 +312,59 @@ data class ExtractedContinuousEffect(
 }
 
 data class StatisticalMethodCoverageItem(
+  val methodId: String = "",
   val method: String,
-  val status: String, // ASSESSED, NOT_ASSESSED
+  val status: String, // ASSESSED, NOT_ASSESSED, UNKNOWN_NOT_ASSESSED, MENTION_ONLY
+  val methodUseState: String = "", // METHOD_EXECUTION_VERIFIED, METHOD_UNSUPPORTED_NOT_ASSESSED, METHOD_UNKNOWN, METHOD_MENTION_ONLY
   val checksCount: Int = 0,
   val reason: String = ""
 ) {
   fun toJson(): JSONObject = JSONObject().apply {
+    if (methodId.isNotBlank()) put("methodId", methodId)
     put("method", method)
     put("status", status)
+    if (methodUseState.isNotBlank()) put("methodUseState", methodUseState)
     if (checksCount > 0) put("checksCount", checksCount)
     if (reason.isNotBlank()) put("reason", reason)
   }
 }
 
 data class StatisticalMethodCoverageSummary(
+  val ontologyVersion: String = "stat-method-ontology-v2",
   val supportedCheckedCount: Int = 0,
+  val verifiedMethodsCount: Int = 0,
   val unsupportedNotAssessedCount: Int = 0,
+  val unknownNotAssessedCount: Int = 0,
+  val mentionOnlyMethodsCount: Int = 0,
+  val totalUsedMethodsCount: Int = 0,
   val coverageRatio: Double = 0.0,
+  val coverageLowerBound95: Double = 0.0,
+  val claimsDiscoveredCount: Int = 0,
+  val claimsReconstructedCount: Int = 0,
+  val unreconstructedClaimsCount: Int = 0,
+  val claimCoverageRatio: Double = 0.0,
+  val claimCoverageLowerBound95: Double = 0.0,
+  val completenessAbstentionRequired: Boolean = false,
+  val completenessDisclosure: String = "",
   val perMethodStatus: List<StatisticalMethodCoverageItem> = emptyList()
 ) {
   fun toJson(): JSONObject = JSONObject().apply {
+    put("ontologyVersion", ontologyVersion)
     put("supportedCheckedCount", supportedCheckedCount)
+    put("verifiedMethodsCount", verifiedMethodsCount)
     put("unsupportedNotAssessedCount", unsupportedNotAssessedCount)
+    put("unknownNotAssessedCount", unknownNotAssessedCount)
+    put("mentionOnlyMethodsCount", mentionOnlyMethodsCount)
+    put("totalUsedMethodsCount", totalUsedMethodsCount)
     put("coverageRatio", coverageRatio)
+    put("coverageLowerBound95", coverageLowerBound95)
+    put("claimsDiscoveredCount", claimsDiscoveredCount)
+    put("claimsReconstructedCount", claimsReconstructedCount)
+    put("unreconstructedClaimsCount", unreconstructedClaimsCount)
+    put("claimCoverageRatio", claimCoverageRatio)
+    put("claimCoverageLowerBound95", claimCoverageLowerBound95)
+    put("completenessAbstentionRequired", completenessAbstentionRequired)
+    if (completenessDisclosure.isNotBlank()) put("completenessDisclosure", completenessDisclosure)
     put("perMethodStatus", JSONArray(perMethodStatus.map { it.toJson() }))
   }
 }
@@ -1391,43 +1421,165 @@ object TypedStatisticalExtractionAndReconstructionEngine {
     val supportedCheckedCount = typedClaims.count {
       it.reconstructionStatus != StatisticalReconstructionOutcome.NOT_RECONSTRUCTABLE
     }
-    val unsupportedSpecs = listOf(
-      "Cox Proportional Hazards" to Regex("\\b(?:cox\\s+proportional|coxph|cox\\s+regression|kaplan[\\s-]?meier)\\b", RegexOption.IGNORE_CASE),
-      "MMRM / Mixed-Effects Model" to Regex("\\b(?:mmrm|mixed[\\s-]?effects?|linear\\s+mixed\\s+model|lmer|hierarchical\\s+linear)\\b", RegexOption.IGNORE_CASE),
-      "Generalized Estimating Equations (GEE)" to Regex("\\b(?:generalized\\s+estimating\\s+equations?|\\bgee\\b)\\b", RegexOption.IGNORE_CASE),
-      "Bayesian / MCMC Modeling" to Regex("\\b(?:bayesian|mcmc|stan|brms|credible\\s+interval|posterior\\s+probability)\\b", RegexOption.IGNORE_CASE),
-      "Network Meta-Analysis" to Regex("\\b(?:network\\s+meta[\\s-]?analysis|sucra)\\b", RegexOption.IGNORE_CASE),
-      "Structural Equation / CFA Modeling" to Regex("\\b(?:structural\\s+equation|\\bsem\\b|confirmatory\\s+factor\\s+analysis|\\bcfa\\b)\\b", RegexOption.IGNORE_CASE),
-      "Item Response Theory (IRT)" to Regex("\\b(?:item\\s+response\\s+theory|\\birt\\b|rasch\\s+model)\\b", RegexOption.IGNORE_CASE)
-    )
-    val perMethodStatus = mutableListOf<StatisticalMethodCoverageItem>()
-    if (supportedCheckedCount > 0) {
-      perMethodStatus.add(
-        StatisticalMethodCoverageItem(
-          method = "Reported Ratios / 2x2 / Sample Flow Arithmetic",
-          status = "ASSESSED",
-          checksCount = supportedCheckedCount
-        )
-      )
+    val ratioChecksCount = typedClaims.count {
+      it.claimType.contains("RATIO", ignoreCase = true) ||
+        it.claimType in setOf("HR", "OR", "RR", "IRR")
     }
+    val twoByTwoChecksCount = typedClaims.count {
+      it.claimType == "TWO_BY_TWO_CONTINGENCY"
+    }
+    val zTestPChecksCount = typedClaims.count {
+      it.claimType.contains("TEST_STATISTIC", ignoreCase = true) ||
+        it.claimType.contains("WALD", ignoreCase = true) ||
+        (it.claimType !in setOf("TWO_BY_TWO_CONTINGENCY", "HR", "OR", "RR", "IRR") &&
+          !it.claimType.contains("RATIO", ignoreCase = true) &&
+          it.reconstructionStatus != StatisticalReconstructionOutcome.NOT_RECONSTRUCTABLE)
+    }
+    val continuousEffectChecksCount = extractedContinuousEffects.size
+
+    val supportedMethodCatalog = listOf(
+      Triple("METH_RATIO_CI_GEOMETRY", "Ratio Effect-Size & Confidence Interval Null Geometry", ratioChecksCount),
+      Triple("METH_2X2_CONTINGENCY_OR_RR", "2x2 Contingency Table Odds/Risk Ratio Reconstruction", twoByTwoChecksCount),
+      Triple("METH_TEST_STAT_P_VALUE_DUALITY", "Test-Statistic / P-Value Duality & Interval Arithmetic", zTestPChecksCount),
+      Triple("METH_CONTINUOUS_MD_SMD_CI", "Continuous Mean Difference / Hedges' g Interval Extraction", continuousEffectChecksCount)
+    )
+
+    val unsupportedSpecs = listOf(
+      Triple("METH_COX_PH", "Cox Proportional Hazards", Regex("\\b(?:cox\\s+proportional|coxph|cox\\s+regression|kaplan[\\s-]?meier)\\b", RegexOption.IGNORE_CASE)),
+      Triple("METH_MMRM_LME", "MMRM / Mixed-Effects Model", Regex("\\b(?:mmrm|mixed[\\s-]?effects?|linear\\s+mixed\\s+model|lmer|hierarchical\\s+linear)\\b", RegexOption.IGNORE_CASE)),
+      Triple("METH_GEE", "Generalized Estimating Equations (GEE)", Regex("\\b(?:generalized\\s+estimating\\s+equations?|\\bgee\\b)\\b", RegexOption.IGNORE_CASE)),
+      Triple("METH_BAYESIAN_MCMC", "Bayesian / MCMC Modeling", Regex("\\b(?:bayesian|mcmc|stan|brms|credible\\s+interval|posterior\\s+probability)\\b", RegexOption.IGNORE_CASE)),
+      Triple("METH_NMA", "Network Meta-Analysis", Regex("\\b(?:network\\s+meta[\\s-]?analysis|sucra)\\b", RegexOption.IGNORE_CASE)),
+      Triple("METH_SEM_CFA", "Structural Equation / CFA Modeling", Regex("\\b(?:structural\\s+equation|\\bsem\\b|confirmatory\\s+factor\\s+analysis|\\bcfa\\b)\\b", RegexOption.IGNORE_CASE)),
+      Triple("METH_IRT", "Item Response Theory (IRT)", Regex("\\b(?:item\\s+response\\s+theory|\\birt\\b|rasch\\s+model)\\b", RegexOption.IGNORE_CASE)),
+      Triple("METH_GLM", "Generalized Linear Model (GLM / Logistic / Poisson / Negative Binomial)", Regex("\\b(?:generalized\\s+linear\\s+models?|\\bglm\\b|logistic\\s+regression|poisson\\s+regression|negative\\s+binomial\\s+regression|log[\\s-]?binomial)\\b", RegexOption.IGNORE_CASE)),
+      Triple("METH_FRAILTY_SURVIVAL", "Frailty Survival Model", Regex("\\b(?:frailty\\s+model|shared\\s+frailty|gamma\\s+frailty)\\b", RegexOption.IGNORE_CASE)),
+      Triple("METH_COMPETING_RISKS", "Competing-Risk Estimator (Fine-Gray / Cause-Specific Hazard)", Regex("\\b(?:fine[\\s-]?gray|competing[\\s-]?risks?|subdistribution\\s+hazard|cumulative\\s+incidence\\s+function)\\b", RegexOption.IGNORE_CASE)),
+      Triple("METH_MSM_IPTW", "Marginal Structural Model / IPTW", Regex("\\b(?:marginal\\s+structural\\s+models?|\\bmsm\\b|inverse\\s+probability\\s+of\\s+treatment\\s+weight\\w*|\\biptw\\b)\\b", RegexOption.IGNORE_CASE)),
+      Triple("METH_CAUSAL_MEDIATION", "Causal Mediation Analysis", Regex("\\b(?:causal\\s+mediation|natural\\s+indirect\\s+effect|natural\\s+direct\\s+effect|baron[\\s-]?kenny|sobel\\s+test)\\b", RegexOption.IGNORE_CASE)),
+      Triple("METH_INSTRUMENTAL_VARIABLE", "Instrumental Variables / Two-Stage Least Squares (2SLS)", Regex("\\b(?:instrumental\\s+variables?|\\b2sls\\b|two[\\s-]?stage\\s+least\\s+squares|mendelian\\s+randomi[sz]ation)\\b", RegexOption.IGNORE_CASE)),
+      Triple("METH_CLUSTER_TRIAL", "Cluster-Randomized Trial Mixed / Design-Effect Estimator", Regex("\\b(?:cluster[\\s-]?randomi[sz]ed|intracluster\\s+correlation|\\bicc\\b|design\\s+effect)\\b", RegexOption.IGNORE_CASE)),
+      Triple("METH_ITS_ARIMA", "Interrupted Time Series / Segmented ARIMA", Regex("\\b(?:interrupted\\s+time\\s+series|\\barima\\b|segmented\\s+regression|autoregressive)\\b", RegexOption.IGNORE_CASE)),
+      Triple("METH_ORDINAL_PROPORTIONAL_ODDS", "Ordinal Proportional Odds / Cumulative Link Model", Regex("\\b(?:proportional\\s+odds|ordinal\\s+logistic|cumulative\\s+link\\s+model|brant\\s+test)\\b", RegexOption.IGNORE_CASE)),
+      Triple("METH_PSYCHOMETRICS_OMEGA", "Item-Level Psychometrics (McDonald's Omega / Bifactor / Measurement Invariance)", Regex("\\b(?:mcdonald['’]?s\\s+omega|cronbach['’]?s\\s+alpha|measurement\\s+invariance|bifactor\\s+model|polychoric)\\b", RegexOption.IGNORE_CASE)),
+      Triple("METH_SMALL_SAMPLE_CORRECTION", "Small-Sample Exact / Firth / Kenward-Roger Correction", Regex("\\b(?:kenward[\\s-]?roger|satterthwaite|firth['’]?s?\\s+penali[sz]ed|exact\\s+logistic|clopper[\\s-]?pearson)\\b", RegexOption.IGNORE_CASE)),
+      Triple("METH_META_REGRESSION", "Random-Effects Meta-Analysis / Meta-Regression", Regex("\\b(?:dersimonian[\\s-]?laird|restricted\\s+maximum\\s+likelihood|\\breml\\b|meta[\\s-]?regression|hartung[\\s-]?knapp|paule[\\s-]?mandel)\\b", RegexOption.IGNORE_CASE))
+    )
+
+    fun computeWilsonLowerBound95(successes: Int, total: Int): Double {
+      if (total <= 0 || successes <= 0) return 0.0
+      val n = total.toDouble()
+      val p = (successes.toDouble() / n).coerceIn(0.0, 1.0)
+      val z = 1.959963984540054
+      val z2 = z * z
+      val denom = 1.0 + z2 / n
+      val center = p + z2 / (2.0 * n)
+      val margin = z * sqrt((p * (1.0 - p)) / n + z2 / (4.0 * n * n))
+      return (((center - margin) / denom).coerceAtLeast(0.0) * 1000.0).toInt() / 1000.0
+    }
+
+    val perMethodStatus = mutableListOf<StatisticalMethodCoverageItem>()
+    var verifiedMethodsCount = 0
+    for ((methodId, methodName, count) in supportedMethodCatalog) {
+      if (count > 0) {
+        verifiedMethodsCount++
+        perMethodStatus.add(
+          StatisticalMethodCoverageItem(
+            methodId = methodId,
+            method = methodName,
+            status = "ASSESSED",
+            methodUseState = "METHOD_EXECUTION_VERIFIED",
+            checksCount = count
+          )
+        )
+      }
+    }
+
     var unsupportedNotAssessedCount = 0
-    for ((methodName, pattern) in unsupportedSpecs) {
-      if (pattern.containsMatchIn(body)) {
+    val matchedSpans = mutableListOf<IntRange>()
+    for ((methodId, methodName, pattern) in unsupportedSpecs) {
+      val matches = pattern.findAll(body).toList()
+      if (matches.isNotEmpty()) {
+        matches.forEach { matchedSpans.add(it.range) }
         unsupportedNotAssessedCount++
         perMethodStatus.add(
           StatisticalMethodCoverageItem(
+            methodId = methodId,
             method = methodName,
             status = "NOT_ASSESSED",
+            methodUseState = "METHOD_UNSUPPORTED_NOT_ASSESSED",
             reason = "Model-dependent likelihood/covariance reconstruction requires full individual-level data or execution sandbox."
           )
         )
       }
     }
-    val totalMethodsObserved = (if (supportedCheckedCount > 0) 1 else 0) + unsupportedNotAssessedCount
+
+    val genericMethodCandidateRe = Regex(
+      "\\b((?:[a-z][a-z0-9-]{2,22}\\s+){1,3}(?:regression|estimator|smoothing|spline|jackknife|permutation\\s+test|rank\\s+test|exact\\s+test))\\b",
+      RegexOption.IGNORE_CASE
+    )
+    val knownMethodStopwords = Regex(
+      "\\b(?:cox|logistic|poisson|negative\\s+binomial|linear\\s+mixed|segmented|meta|exact\\s+logistic|multiple|multivariable|multivariate|univariate|simple|standard|reported|primary|secondary|sensitivity|post[\\s-]?hoc)\\b",
+      RegexOption.IGNORE_CASE
+    )
+    val seenUnknown = mutableSetOf<String>()
+    var unknownNotAssessedCount = 0
+    for (m in genericMethodCandidateRe.findAll(body)) {
+      val phrase = m.groupValues[1].trim()
+      val overlaps = matchedSpans.any { m.range.first <= it.last && m.range.last >= it.first }
+      if (overlaps || knownMethodStopwords.containsMatchIn(phrase)) continue
+      val norm = phrase.lowercase(Locale.US).replace(Regex("\\s+"), " ")
+      if (!seenUnknown.add(norm)) continue
+      unknownNotAssessedCount++
+      perMethodStatus.add(
+        StatisticalMethodCoverageItem(
+          methodId = "METH_UNKNOWN_$unknownNotAssessedCount",
+          method = "Unrecognized Method: $phrase",
+          status = "UNKNOWN_NOT_ASSESSED",
+          methodUseState = "METHOD_UNKNOWN",
+          reason = "Unrecognized statistical estimator or test outside verified ontology; automated reconstruction abstains."
+        )
+      )
+    }
+
+    val standaloneStatClaimCount = Regex(
+      "\\b(?:p\\s*[<=>≤≥]\\s*0?\\.\\d+|t\\s*\\(\\s*\\d+\\s*\\)\\s*=\\s*-?\\d+(?:\\.\\d+)?|F\\s*\\(\\s*\\d+\\s*,\\s*\\d+\\s*\\)\\s*=\\s*\\d+(?:\\.\\d+)?|chi[\\s-]?square\\s*=\\s*\\d+(?:\\.\\d+)?|r\\s*=\\s*-?0?\\.\\d+)\\b",
+      RegexOption.IGNORE_CASE
+    ).findAll(body).count()
+    val totalClaimsInventory = maxOf(
+      typedClaims.size + unsupportedNotAssessedCount + unknownNotAssessedCount,
+      standaloneStatClaimCount
+    )
+    val unreconstructedClaims = (totalClaimsInventory - supportedCheckedCount).coerceAtLeast(0)
+
+    val totalMethodsObserved = verifiedMethodsCount + unsupportedNotAssessedCount + unknownNotAssessedCount
+    val methodCoverageRatio = if (totalMethodsObserved == 0) 0.0 else (verifiedMethodsCount.toDouble() / totalMethodsObserved.toDouble())
+    val methodLowerBound95 = computeWilsonLowerBound95(verifiedMethodsCount, totalMethodsObserved)
+    val claimCoverageRatio = if (totalClaimsInventory == 0) 0.0 else (supportedCheckedCount.toDouble() / totalClaimsInventory.toDouble())
+    val claimLowerBound95 = computeWilsonLowerBound95(supportedCheckedCount, totalClaimsInventory)
+    val completenessAbstentionRequired = unsupportedNotAssessedCount > 0 || unknownNotAssessedCount > 0
+
     val statisticalMethodCoverage = StatisticalMethodCoverageSummary(
+      ontologyVersion = "stat-method-ontology-v2",
       supportedCheckedCount = supportedCheckedCount,
+      verifiedMethodsCount = verifiedMethodsCount,
       unsupportedNotAssessedCount = unsupportedNotAssessedCount,
-      coverageRatio = if (totalMethodsObserved == 0) 0.0 else ((if (supportedCheckedCount > 0) 1.0 else 0.0) / totalMethodsObserved.toDouble()),
+      unknownNotAssessedCount = unknownNotAssessedCount,
+      mentionOnlyMethodsCount = 0,
+      totalUsedMethodsCount = totalMethodsObserved,
+      coverageRatio = methodCoverageRatio,
+      coverageLowerBound95 = methodLowerBound95,
+      claimsDiscoveredCount = totalClaimsInventory,
+      claimsReconstructedCount = supportedCheckedCount,
+      unreconstructedClaimsCount = unreconstructedClaims,
+      claimCoverageRatio = claimCoverageRatio,
+      claimCoverageLowerBound95 = claimLowerBound95,
+      completenessAbstentionRequired = completenessAbstentionRequired,
+      completenessDisclosure = if (completenessAbstentionRequired) {
+        "Automated statistical verification covered $verifiedMethodsCount/$totalMethodsObserved distinct statistical methods (95% lower bound $methodLowerBound95) and $supportedCheckedCount/$totalClaimsInventory statistical claims; completeness claims are withheld for ${unsupportedNotAssessedCount + unknownNotAssessedCount} model-dependent or unrecognized method(s)."
+      } else {
+        "Automated statistical verification covered $verifiedMethodsCount/$totalMethodsObserved distinct statistical methods and $supportedCheckedCount/$totalClaimsInventory statistical claims."
+      },
       perMethodStatus = perMethodStatus
     )
 

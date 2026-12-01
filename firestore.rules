@@ -40,8 +40,8 @@ service cloud.firestore {
         d.reproducibilityScore is int && d.reproducibilityScore >= 1 && d.reproducibilityScore <= 10 &&
         d.credibilityScore is int && d.credibilityScore >= 10 && d.credibilityScore <= 100 &&
         d.credibilityScore * 10 >= weightedSum - 5 && d.credibilityScore * 10 <= weightedSum + 5 &&
-        d.get('scoreValue', null) == d.credibilityScore &&
-        d.get('compositeScore', null) == d.credibilityScore;
+        d.get('scoreValue', null) == null &&
+        d.get('compositeScore', null) == null;
       return (d.reviewMode + ':' + d.refereeDecision + ':' + d.verdict).matches(
                '^((POST_PUBLICATION_APPRAISAL|JOURNAL_REFEREE|CLINICAL_EVIDENCE_APPRAISAL):(INSUFFICIENT_EVIDENCE|OUT_OF_SCOPE):INSUFFICIENT_EVIDENCE_FOR_ASSESSMENT|(POST_PUBLICATION_APPRAISAL|JOURNAL_REFEREE|CLINICAL_EVIDENCE_APPRAISAL):PROVISIONAL_APPRAISAL:PROVISIONAL_APPRAISAL(_DESIGN_UNCERTAIN)?|POST_PUBLICATION_APPRAISAL:VERIFIED_NO_MAJOR_CONCERNS:(HIGH_CREDIBILITY|SOUND_WITH_CAVEATS)|POST_PUBLICATION_APPRAISAL:VERIFIED_WITH_MINOR_CONCERNS:SOUND_WITH_CAVEATS|POST_PUBLICATION_APPRAISAL:MATERIAL_CONCERNS:(SOUND_WITH_CAVEATS|REQUIRES_CORRECTION|MAJOR_CONCERNS|LOW_CREDIBILITY)|POST_PUBLICATION_APPRAISAL:MAJOR_UNRESOLVED_CONCERNS:(REQUIRES_CORRECTION|MAJOR_CONCERNS|LOW_CREDIBILITY)|JOURNAL_REFEREE:VERIFIED_NO_MAJOR_CONCERNS:(ACCEPT|MINOR_REVISION(_WITH_CAVEATS)?)|JOURNAL_REFEREE:VERIFIED_WITH_MINOR_CONCERNS:MINOR_REVISION(_WITH_CAVEATS)?|JOURNAL_REFEREE:MATERIAL_CONCERNS:(MINOR_REVISION_WITH_CAVEATS|MAJOR_REVISION|REJECT(_AND_RESUBMIT)?)|JOURNAL_REFEREE:MAJOR_UNRESOLVED_CONCERNS:(MAJOR_REVISION|REJECT(_AND_RESUBMIT)?)|CLINICAL_EVIDENCE_APPRAISAL:VERIFIED_NO_MAJOR_CONCERNS:(HIGH|MODERATE)_CERTAINTY|CLINICAL_EVIDENCE_APPRAISAL:VERIFIED_WITH_MINOR_CONCERNS:MODERATE_CERTAINTY|CLINICAL_EVIDENCE_APPRAISAL:MATERIAL_CONCERNS:(MODERATE|LOW|VERY_LOW)_CERTAINTY|CLINICAL_EVIDENCE_APPRAISAL:MAJOR_UNRESOLVED_CONCERNS:(LOW|VERY_LOW)_CERTAINTY)$'
              ) &&
@@ -386,26 +386,43 @@ service cloud.firestore {
         allow delete: if isOwner(userId) && isValidId(reviewId) && isValidId(chunkId) && (resource == null || resource.data.userId == request.auth.uid);
       }
 
-      // Server-only immutable human adjudication ledger:
-      // Clients can read their review's adjudication records, but ONLY the server Admin SDK
-      // (after verifying reviewer identity, role, qualification, COI, independence, and double-review quorum)
-      // can create or modify adjudication records.
+      // Server-only confidential human adjudication ledger (contains reviewer UIDs, COI disclosures, and session IDs):
+      // Strictly inaccessible to manuscript owners and all clients to preserve blinded peer-review confidentiality.
       match /human_adjudications/{adjudicationId} {
-        allow get: if isOwner(userId) && isValidId(reviewId) && isValidId(adjudicationId) && resource.data.userId == request.auth.uid;
+        allow read, write: if false;
+      }
+
+      // Server-generated owner-facing redacted adjudication summary:
+      // Exposes only status, decision, revisionVersion, attestation hashes, pseudonymized reviewer tags,
+      // and non-identifying redacted rationale. Never exposes reviewer UIDs, COI statements, or session IDs.
+      match /redacted_adjudications/{adjudicationId} {
+        allow get: if isOwner(userId) && isValidId(reviewId) && isValidId(adjudicationId) &&
+                      resource.data.userId == request.auth.uid &&
+                      !('primaryReviewerUid' in resource.data) &&
+                      !('secondaryReviewerUid' in resource.data) &&
+                      !('primaryReviewerCoiStatement' in resource.data) &&
+                      !('secondaryReviewerCoiStatement' in resource.data) &&
+                      !('primaryReviewerSessionId' in resource.data) &&
+                      !('secondaryReviewerSessionId' in resource.data);
         allow list: if isOwner(userId) && isValidId(reviewId);
         allow create, update, delete: if false;
       }
 
-      // Server-issued single-use reviewer assignment sessions: client writes strictly denied.
+      // Server-issued single-use reviewer assignment sessions:
+      // Readable ONLY by the assigned independent reviewer (never by the manuscript owner) and never listable.
       match /reviewer_sessions/{sessionId} {
         allow get: if request.auth != null && isValidId(reviewId) && isValidId(sessionId) &&
-                      (request.auth.uid == userId || resource.data.reviewerUid == request.auth.uid);
-        allow list: if isOwner(userId) && isValidId(reviewId);
-        allow create, update, delete: if false;
+                      resource.data.reviewerUid == request.auth.uid &&
+                      resource.data.ownerUid != request.auth.uid;
+        allow list, create, update, delete: if false;
       }
 
-      // Server-only adjudication idempotency records.
+      // Server-only adjudication idempotency records and superseding correction/appeal ledger.
       match /adjudication_idempotency/{idemKey} {
+        allow read, write: if false;
+      }
+
+      match /adjudication_appeals/{appealId} {
         allow read, write: if false;
       }
     }
@@ -416,10 +433,21 @@ service cloud.firestore {
       allow list, create, update, delete: if false;
     }
 
-    // Server-only immutable external benchmark provenance validations: client writes strictly denied.
-    match /benchmark_validations/{benchmarkValidationId} {
-      allow get: if request.auth != null && isValidId(benchmarkValidationId);
+    // Server-only editor/admin role registry for reviewer assignment workflow.
+    match /editor_admins/{editorUid} {
+      allow get: if request.auth != null && request.auth.uid == editorUid;
       allow list, create, update, delete: if false;
+    }
+
+    // Server-only confidential reviewer identity & COI governance vault with retention policy.
+    match /confidential_reviewer_ledger/{entryId} {
+      allow read, write: if false;
+    }
+
+    // Server-only immutable external benchmark provenance validations:
+    // Both client reads and writes are strictly denied to prevent benchmark leakage and validation ID enumeration.
+    match /benchmark_validations/{benchmarkValidationId} {
+      allow read, write: if false;
     }
 
     // Server-only internal pilot allowlist, per-actor rate limits, and global security audit events.
@@ -493,7 +521,11 @@ service cloud.firestore {
     }
 
     match /users/{userId}/adjudication_audit_events/{eventId} {
-      allow get: if isOwner(userId) && isValidId(eventId) && resource.data.ownerUid == request.auth.uid;
+      allow get: if isOwner(userId) && isValidId(eventId) &&
+                    resource.data.ownerUid == request.auth.uid &&
+                    !('actorUid' in resource.data) &&
+                    !('sessionId' in resource.data) &&
+                    !('reviewerUid' in resource.data);
       allow list: if isOwner(userId);
       allow write: if false;
     }

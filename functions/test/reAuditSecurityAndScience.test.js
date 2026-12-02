@@ -8,7 +8,11 @@ const path = require("node:path");
 
 const { sha256Hex, verifyAttestation, exportSpkiBase64FromPublicKey } = require("../src/attestationSigner");
 const { validateCanonicalReviewBeforeSigning } = require("../src/canonicalReviewValidator");
-const { issueReviewerSession, submitServerHumanAdjudication } = require("../src/humanAdjudicationService");
+const {
+  issueReviewerSession,
+  submitServerHumanAdjudication,
+  REVIEWER_ANONYMITY_POLICY,
+} = require("../src/humanAdjudicationService");
 const {
   ALLOWED_CODE_REPRO_STATES,
   PROPOSITION_STATUSES,
@@ -18,7 +22,10 @@ const {
   evaluateBlindedBenchmarkReport,
   buildBoundedMedicalAuditDossierServer,
 } = require("../src/medicalPsychiatryEngine");
-const { runServerRefereeAdjudication } = require("../src/refereeEngine");
+const {
+  runServerRefereeAdjudication,
+  recomputePdfVisionManifestDigest,
+} = require("../src/refereeEngine");
 const { _internals } = require("../index.js");
 
 const { handleSubmitHumanAdjudicationHttp } = _internals;
@@ -894,7 +901,14 @@ test("Reviewer confidentiality, protected assignReviewerSession/revokeReviewerSe
       {
         method: "POST",
         headers: { authorization: "Bearer non-editor", "x-firebase-appcheck": "ac-ok" },
-        body: { ownerUid, reviewId: revId, findingId: "F-01", reviewerUid: "rev-psych-1", role: "PRIMARY" },
+        body: {
+          ownerUid,
+          reviewId: revId,
+          findingId: "F-01",
+          reviewerUid: "rev-psych-1",
+          role: "PRIMARY",
+          assignmentReason: "Initial blinded psychiatry primary assignment.",
+        },
       },
       res,
       {
@@ -915,7 +929,14 @@ test("Reviewer confidentiality, protected assignReviewerSession/revokeReviewerSe
       {
         method: "POST",
         headers: { authorization: "Bearer editor", "x-firebase-appcheck": "ac-ok" },
-        body: { ownerUid, reviewId: revId, findingId: "F-01", reviewerUid: "rev-incompatible-3", role: "PRIMARY" },
+        body: {
+          ownerUid,
+          reviewId: revId,
+          findingId: "F-01",
+          reviewerUid: "rev-incompatible-3",
+          role: "PRIMARY",
+          assignmentReason: "Attempting assignment with mismatched specialty.",
+        },
       },
       res,
       {
@@ -935,7 +956,14 @@ test("Reviewer confidentiality, protected assignReviewerSession/revokeReviewerSe
     {
       method: "POST",
       headers: { authorization: "Bearer editor", "x-firebase-appcheck": "ac-ok" },
-      body: { ownerUid, reviewId: revId, findingId: "F-01", reviewerUid: "rev-psych-1", role: "PRIMARY" },
+      body: {
+        ownerUid,
+        reviewId: revId,
+        findingId: "F-01",
+        reviewerUid: "rev-psych-1",
+        role: "PRIMARY",
+        assignmentReason: "Matched board-certified psychiatrist for primary review.",
+      },
     },
     resAssign1,
     {
@@ -946,7 +974,7 @@ test("Reviewer confidentiality, protected assignReviewerSession/revokeReviewerSe
     }
   );
   assert.equal(resAssign1.statusCode, 200);
-  assert.ok(resAssign1.body.reviewerPseudonym.startsWith("REV-"));
+  assert.ok(resAssign1.body.reviewerPseudonym.startsWith("ADJ-TAG-"));
 
   const resRevoke = makeMockRes();
   await handleRevokeReviewerSessionHttp(
@@ -1121,8 +1149,11 @@ Mean MADRS change was -15.4 vs -10.2 (MD = -5.2, 95% CI -7.8 to -2.6, p = 0.0001
 
   const dossier = JSON.parse(adjudication.medicalAuditDossierJson);
   const cov = dossier.statisticalMethodCoverage;
-  assert.equal(cov.ontologyVersion, "stat-method-ontology-v2");
-  assert.ok(cov.verifiedMethodsCount >= 2, "Multiple distinct reconstructable method families must be counted separately, never collapsed into 1");
+  assert.equal(cov.ontologyVersion, "stat-method-ontology-v3");
+  assert.ok(cov.reconstructedMethodsCount >= 2, "Multiple distinct reconstructable method families must be counted separately, never collapsed into 1");
+  assert.equal(cov.executionVerifiedMethodsCount, 0, "Regex-based bounded arithmetic reconstruction must NEVER report executionVerifiedMethodsCount > 0");
+  assert.ok(cov.perMethodStatus.every((m) => m.methodUseState !== "METHOD_EXECUTION_VERIFIED"), "METHOD_EXECUTION_VERIFIED must never be emitted from regex checks");
+  assert.ok(cov.perMethodStatus.some((m) => m.methodUseState === "METHOD_RESULT_RECONSTRUCTED" && m.numericReconstructionPassed === true && m.executionReproduced === false && m.modelSpecificationVerified === false));
   assert.ok(cov.unsupportedNotAssessedCount >= 3, "MMRM, Cox PH, Kaplan-Meier, ANCOVA, logistic regression must be tracked individually");
   assert.ok(cov.mentionOnlyMethodsCount >= 1, "Introduction mentions (propensity score, network meta-analysis) must be classified as METHOD_MENTION_ONLY");
   assert.ok(cov.claimCoverageRatio >= 0 && cov.claimCoverageRatio <= 1);
@@ -1145,4 +1176,508 @@ Mean MADRS change was -15.4 vs -10.2 (MD = -5.2, 95% CI -7.8 to -2.6, p = 0.0001
   assert.equal(app.transportabilityEvidenceRecords.length, 7);
   assert.ok(app.transportabilityEvidenceRecords.every((r) => r.reported && r.sourceAnchor));
 });
+
+test("Opaque per-adjudication reviewer tags prevent cross-finding/revision/role correlation and owner audit events omit actorPseudonym", async () => {
+  const { publicKey, privateKey } = generateTestKeyPair();
+  const signerConfig = { keyId: "k-opaque-1", privateKeyPem: privateKey, publicKeyPem: publicKey };
+  const ownerUid = "owner-opaque-1";
+  const revId = "rev-opaque-1";
+  const nowMs = Date.UTC(2026, 11, 1, 16, 0, 0);
+
+  assert.equal(REVIEWER_ANONYMITY_POLICY, "DOUBLE_BLIND_OPAQUE_PER_ADJUDICATION_POST_PUBLICATION_PRESERVED");
+
+  const baseDoc = makeBaseReviewDoc(ownerUid, revId, "JOURNAL_REFEREE");
+  const baseFindings = JSON.parse(baseDoc.structuredFindingsJson);
+  baseFindings.push({ ...baseFindings[0], id: "F-02", title: "Secondary blinding check" });
+  baseDoc.structuredFindingsJson = JSON.stringify(baseFindings);
+
+  const store = createInMemoryStore({
+    [`users/${ownerUid}/reviews/${revId}`]: baseDoc,
+    "editor_admins/editor-1": { active: true, canAssignReviewers: true, role: "CHIEF_EDITOR" },
+    "expert_reviewers/rev-psych-1": makeVerifiedReviewer("rev-psych-1", "Board-Certified Psychiatrist"),
+    "expert_reviewers/rev-stat-2": makeVerifiedReviewer("rev-stat-2", "Clinical Biostatistician"),
+    "benchmark_validations/bench-psych-1": makeValidBenchmarkDoc("psychiatry", nowMs + 86_400_000),
+  });
+
+  // Same reviewer pair adjudicates F-01 (PRIMARY=rev-psych-1, SECONDARY=rev-stat-2) and F-02 (roles swapped)
+  const s1p = await issueReviewerSession({ store, ownerUid, reviewId: revId, findingId: "F-01", reviewerUid: "rev-psych-1", role: "PRIMARY", nowMs });
+  const s1s = await issueReviewerSession({ store, ownerUid, reviewId: revId, findingId: "F-01", reviewerUid: "rev-stat-2", role: "SECONDARY", nowMs });
+  await submitServerHumanAdjudication({
+    store, ownerUid, authenticatedActorUid: "rev-psych-1", appCheckVerified: true,
+    sessionId: s1p.sessionId, nonce: "n1p", idempotencyKey: "i1p", reviewId: revId, findingId: "F-01",
+    rationale: "Primary verification for finding F-01 completed.", signerConfig, nowMs: nowMs + 10,
+  });
+  const adj1 = await submitServerHumanAdjudication({
+    store, ownerUid, authenticatedActorUid: "rev-stat-2", appCheckVerified: true,
+    sessionId: s1s.sessionId, nonce: "n1s", idempotencyKey: "i1s", reviewId: revId, findingId: "F-01",
+    rationale: "Secondary verification for finding F-01 completed.",
+    calibratedScores: { methodologyScore: 8, significanceScore: 8, clarityScore: 8, originalityScore: 7, mathRigorScore: 8, reproducibilityScore: 7 },
+    benchmarkValidationId: "bench-psych-1", signerConfig, nowMs: nowMs + 20,
+  });
+
+  // Second finding on the newly promoted review version with the SAME reviewers (roles swapped)
+  const revId2 = adj1.newReviewVersionId;
+  const s2p = await issueReviewerSession({ store, ownerUid, reviewId: revId2, findingId: "F-02", reviewerUid: "rev-stat-2", role: "PRIMARY", nowMs: nowMs + 30 });
+  const s2s = await issueReviewerSession({ store, ownerUid, reviewId: revId2, findingId: "F-02", reviewerUid: "rev-psych-1", role: "SECONDARY", nowMs: nowMs + 30 });
+  await submitServerHumanAdjudication({
+    store, ownerUid, authenticatedActorUid: "rev-stat-2", appCheckVerified: true,
+    sessionId: s2p.sessionId, nonce: "n2p", idempotencyKey: "i2p", reviewId: revId2, findingId: "F-02",
+    rationale: "Primary verification for finding F-02 completed.", signerConfig, nowMs: nowMs + 40,
+  });
+  const adj2 = await submitServerHumanAdjudication({
+    store, ownerUid, authenticatedActorUid: "rev-psych-1", appCheckVerified: true,
+    sessionId: s2s.sessionId, nonce: "n2s", idempotencyKey: "i2s", reviewId: revId2, findingId: "F-02",
+    rationale: "Secondary verification for finding F-02 completed.",
+    calibratedScores: { methodologyScore: 8, significanceScore: 8, clarityScore: 8, originalityScore: 7, mathRigorScore: 8, reproducibilityScore: 7 },
+    benchmarkValidationId: "bench-psych-1", signerConfig, nowMs: nowMs + 50,
+  });
+
+  const red1 = store.docs.get(adj1.redactedAdjudicationPath);
+  const red2 = store.docs.get(adj2.redactedAdjudicationPath);
+  const tags = [
+    red1.primaryReviewerPseudonym,
+    red1.secondaryReviewerPseudonym,
+    red2.primaryReviewerPseudonym,
+    red2.secondaryReviewerPseudonym,
+  ];
+  assert.ok(tags.every((t) => /^ADJ-TAG-[0-9a-f]{16}$/.test(t)), `Expected opaque ADJ-TAG-<16hex>, got ${JSON.stringify(tags)}`);
+  assert.equal(new Set(tags).size, 4, "Same reviewer across findings/revisions/roles MUST receive distinct non-correlatable opaque tags");
+  assert.equal(red1.anonymityPolicy, REVIEWER_ANONYMITY_POLICY);
+
+  // Every owner-readable adjudication_audit_events/* document MUST omit actorPseudonym and actorUid
+  const ownerAuditEvents = [...store.docs.entries()].filter(([k]) => k.startsWith(`users/${ownerUid}/adjudication_audit_events/`));
+  assert.ok(ownerAuditEvents.length >= 2);
+  for (const [docPath, doc] of ownerAuditEvents) {
+    assert.equal("actorPseudonym" in doc, false, `${docPath} must not expose actorPseudonym to manuscript owner`);
+    assert.equal("actorUid" in doc, false, `${docPath} must not expose actorUid to manuscript owner`);
+  }
+});
+
+test("Editor assignment/revocation endpoints enforce payload limits, reason/TTL validation, active-slot uniqueness, idempotency, rate/swap quotas, and security alerts", async () => {
+  const ownerUid = "owner-hardening-1";
+  const revId = "rev-hardening-1";
+  const nowMs = Date.UTC(2026, 11, 1, 17, 0, 0);
+  const { handleAssignReviewerSessionHttp, handleRevokeReviewerSessionHttp } = _internals;
+
+  const store = createInMemoryStore({
+    [`users/${ownerUid}/reviews/${revId}`]: makeBaseReviewDoc(ownerUid, revId, "JOURNAL_REFEREE"),
+    "editor_admins/editor-1": { active: true, canAssignReviewers: true, role: "CHIEF_EDITOR" },
+    "expert_reviewers/rev-psych-1": makeVerifiedReviewer("rev-psych-1", "Board-Certified Psychiatrist"),
+    "expert_reviewers/rev-stat-2": makeVerifiedReviewer("rev-stat-2", "Clinical Biostatistician"),
+  });
+
+  const editorCtx = (ts) => ({
+    store,
+    nowMs: ts,
+    verifyIdToken: async () => ({ uid: "editor-1" }),
+    verifyAppCheckToken: async () => ({ appId: "app-1" }),
+  });
+
+  // 1. Payload size > 16KB -> 413 PAYLOAD_TOO_LARGE
+  {
+    const res = makeMockRes();
+    await handleAssignReviewerSessionHttp(
+      {
+        method: "POST",
+        headers: { authorization: "Bearer ed", "x-firebase-appcheck": "ac" },
+        body: { ownerUid, reviewId: revId, findingId: "F-01", reviewerUid: "rev-psych-1", role: "PRIMARY", assignmentReason: "x".repeat(20_000) },
+      },
+      res,
+      editorCtx(nowMs)
+    );
+    assert.equal(res.statusCode, 413);
+    assert.equal(res.body.error, "PAYLOAD_TOO_LARGE");
+  }
+
+  // 2. Missing/short assignmentReason -> 400 INVALID_ASSIGNMENT_REASON
+  {
+    const res = makeMockRes();
+    await handleAssignReviewerSessionHttp(
+      {
+        method: "POST",
+        headers: { authorization: "Bearer ed", "x-firebase-appcheck": "ac" },
+        body: { ownerUid, reviewId: revId, findingId: "F-01", reviewerUid: "rev-psych-1", role: "PRIMARY", assignmentReason: "short" },
+      },
+      res,
+      editorCtx(nowMs + 1)
+    );
+    assert.equal(res.statusCode, 400);
+    assert.equal(res.body.error, "INVALID_ASSIGNMENT_REASON");
+  }
+
+  // 3. Out-of-bounds ttlMs -> 400 INVALID_ASSIGNMENT_TTL
+  {
+    const res = makeMockRes();
+    await handleAssignReviewerSessionHttp(
+      {
+        method: "POST",
+        headers: { authorization: "Bearer ed", "x-firebase-appcheck": "ac" },
+        body: {
+          ownerUid, reviewId: revId, findingId: "F-01", reviewerUid: "rev-psych-1", role: "PRIMARY",
+          assignmentReason: "Valid blinded assignment reason for TTL check.",
+          ttlMs: 1000, // below 15 minutes
+        },
+      },
+      res,
+      editorCtx(nowMs + 2)
+    );
+    assert.equal(res.statusCode, 400);
+    assert.equal(res.body.error, "INVALID_ASSIGNMENT_TTL");
+  }
+
+  // 4. Valid assignment with idempotencyKey -> 200, and replay with same idempotencyKey returns identical sessionId
+  const resFirst = makeMockRes();
+  await handleAssignReviewerSessionHttp(
+    {
+      method: "POST",
+      headers: { authorization: "Bearer ed", "x-firebase-appcheck": "ac" },
+      body: {
+        ownerUid, reviewId: revId, findingId: "F-01", reviewerUid: "rev-psych-1", role: "PRIMARY",
+        assignmentReason: "Primary psychiatry verification for finding F-01.",
+        idempotencyKey: "assign_idem_001",
+      },
+    },
+    resFirst,
+    editorCtx(nowMs + 10)
+  );
+  assert.equal(resFirst.statusCode, 200);
+
+  const resReplay = makeMockRes();
+  await handleAssignReviewerSessionHttp(
+    {
+      method: "POST",
+      headers: { authorization: "Bearer ed", "x-firebase-appcheck": "ac" },
+      body: {
+        ownerUid, reviewId: revId, findingId: "F-01", reviewerUid: "rev-psych-1", role: "PRIMARY",
+        assignmentReason: "Primary psychiatry verification for finding F-01.",
+        idempotencyKey: "assign_idem_001",
+      },
+    },
+    resReplay,
+    editorCtx(nowMs + 11)
+  );
+  assert.equal(resReplay.statusCode, 200);
+  assert.equal(resReplay.body.idempotentReplay, true);
+  assert.equal(resReplay.body.sessionId, resFirst.body.sessionId);
+
+  // 5. Attempting a second active session for the same (findingId, role) without revoking -> 409 ACTIVE_SESSION_ALREADY_EXISTS
+  {
+    const resDup = makeMockRes();
+    await handleAssignReviewerSessionHttp(
+      {
+        method: "POST",
+        headers: { authorization: "Bearer ed", "x-firebase-appcheck": "ac" },
+        body: {
+          ownerUid, reviewId: revId, findingId: "F-01", reviewerUid: "rev-stat-2", role: "PRIMARY",
+          assignmentReason: "Attempting conflicting active primary slot.",
+          idempotencyKey: "assign_idem_dup",
+        },
+      },
+      resDup,
+      editorCtx(nowMs + 12)
+    );
+    assert.equal(resDup.statusCode, 409);
+    assert.equal(resDup.body.error, "ACTIVE_SESSION_ALREADY_EXISTS");
+  }
+
+  // 6. Repeatedly revoke and swap reviewers on F-01 -> triggers REPEATED_REVIEWER_SWAPPING alert (>=2 swaps) and 429 FINDING_SWAP_QUOTA_EXCEEDED once quota (4) is reached
+  let currentSessionId = resFirst.body.sessionId;
+  for (let swap = 1; swap <= 3; swap++) {
+    const revRes = makeMockRes();
+    await handleRevokeReviewerSessionHttp(
+      {
+        method: "POST",
+        headers: { authorization: "Bearer ed", "x-firebase-appcheck": "ac" },
+        body: { ownerUid, reviewId: revId, sessionId: currentSessionId, reason: `Schedule conflict swap #${swap}` },
+      },
+      revRes,
+      editorCtx(nowMs + 100 + swap * 10)
+    );
+    assert.equal(revRes.statusCode, 200);
+
+    const nextRes = makeMockRes();
+    await handleAssignReviewerSessionHttp(
+      {
+        method: "POST",
+        headers: { authorization: "Bearer ed", "x-firebase-appcheck": "ac" },
+        body: {
+          ownerUid, reviewId: revId, findingId: "F-01",
+          reviewerUid: swap % 2 === 1 ? "rev-stat-2" : "rev-psych-1",
+          role: "PRIMARY",
+          assignmentReason: `Replacement reviewer assignment swap #${swap}.`,
+          idempotencyKey: `assign_swap_${swap}`,
+        },
+      },
+      nextRes,
+      editorCtx(nowMs + 105 + swap * 10)
+    );
+    assert.equal(nextRes.statusCode, 200);
+    currentSessionId = nextRes.body.sessionId;
+  }
+
+  // Verify REPEATED_REVIEWER_SWAPPING security alert was recorded
+  const swapAlerts = [...store.docs.entries()].filter(
+    ([k, v]) => k.startsWith("security_alerts/") && v.alertType === "REPEATED_REVIEWER_SWAPPING"
+  );
+  assert.ok(swapAlerts.length >= 1, "Repeated reviewer swapping must emit a server-only REPEATED_REVIEWER_SWAPPING security alert");
+
+  // 4th revoke + swap attempt (5th total assignment on finding F-01) must hit 429 FINDING_SWAP_QUOTA_EXCEEDED
+  const revRes4 = makeMockRes();
+  await handleRevokeReviewerSessionHttp(
+    {
+      method: "POST",
+      headers: { authorization: "Bearer ed", "x-firebase-appcheck": "ac" },
+      body: { ownerUid, reviewId: revId, sessionId: currentSessionId, reason: "Fourth swap attempting reviewer shopping" },
+    },
+    revRes4,
+    editorCtx(nowMs + 200)
+  );
+  assert.equal(revRes4.statusCode, 200);
+
+  const resQuotaBlocked = makeMockRes();
+  await handleAssignReviewerSessionHttp(
+    {
+      method: "POST",
+      headers: { authorization: "Bearer ed", "x-firebase-appcheck": "ac" },
+      body: {
+        ownerUid, reviewId: revId, findingId: "F-01", reviewerUid: "rev-stat-2", role: "PRIMARY",
+        assignmentReason: "Exceeding per-finding swap quota.",
+        idempotencyKey: "assign_swap_4",
+      },
+    },
+    resQuotaBlocked,
+    editorCtx(nowMs + 205)
+  );
+  assert.equal(resQuotaBlocked.statusCode, 429);
+  assert.equal(resQuotaBlocked.body.error, "FINDING_SWAP_QUOTA_EXCEEDED");
+});
+
+test("Scientific method-use semantics treat Abstract as summary-only, UNCLASSIFIED_BODY and Results-only without Methods as METHOD_UNKNOWN, and distinguish METHOD_PLANNED vs METHOD_RESULT_LINKED", async () => {
+  const manuscriptText = `[PAGE 1]
+Title: Section-Aware Statistical Semantics Test
+Abstract
+We used Cox proportional hazards regression and Kaplan-Meier survival curves in this trial.
+Methods
+Binary remission was modeled with multivariable logistic regression.
+Results
+Logistic regression yielded significant remission differences. Marginal structural models (IPTW) showed balanced covariates.
+`;
+  const adjudication = await runServerRefereeAdjudication({
+    job: { userId: "sem-u1", jobId: "job-sem-1", reviewMode: "CLINICAL_EVIDENCE_APPRAISAL" },
+    uploadDoc: { title: "Section Semantics", authors: "Ng et al.", publicationYear: "2026", venueOrCitation: "Journal" },
+    manuscriptText,
+    replicationCodeText: "",
+    recomputedManuscriptSha256: sha256Hex(manuscriptText),
+    recomputedReplicationCodeSha256: "",
+    recomputedPdfVisionDigestSha256: "",
+  });
+
+  const dossier = JSON.parse(adjudication.medicalAuditDossierJson);
+  const cov = dossier.statisticalMethodCoverage;
+  const byId = Object.fromEntries(cov.perMethodStatus.map((m) => [m.methodId, m]));
+
+  // Abstract-only mentions must be METHOD_MENTION_ONLY, never execution
+  assert.equal(byId.METH_COX_PH.methodUseState, "METHOD_MENTION_ONLY");
+
+  // Methods + linked Results -> METHOD_RESULT_LINKED
+  assert.equal(byId.METH_GLM.methodUseState, "METHOD_RESULT_LINKED");
+
+  // Results-only without Methods specification -> METHOD_UNKNOWN
+  assert.equal(byId.METH_MSM_IPTW.methodUseState, "METHOD_UNKNOWN");
+
+  // Protocol / Methods-only manuscript without a Results section -> METHOD_PLANNED
+  const protocolText = `[PAGE 1]
+Title: Statistical Analysis Plan Protocol
+Methods
+Longitudinal outcomes will be analyzed using MMRM (mixed-effects model for repeated measures).`;
+  const protocolAdj = await runServerRefereeAdjudication({
+    job: { userId: "sem-u-proto", jobId: "job-sem-proto", reviewMode: "CLINICAL_EVIDENCE_APPRAISAL" },
+    uploadDoc: { title: "SAP Protocol", authors: "Ng et al.", publicationYear: "2026", venueOrCitation: "Journal" },
+    manuscriptText: protocolText,
+    replicationCodeText: "",
+    recomputedManuscriptSha256: sha256Hex(protocolText),
+    recomputedReplicationCodeSha256: "",
+    recomputedPdfVisionDigestSha256: "",
+  });
+  const protoCov = JSON.parse(protocolAdj.medicalAuditDossierJson).statisticalMethodCoverage;
+  assert.ok(protoCov.perMethodStatus.some((m) => m.methodId === "METH_MMRM_LME" && m.methodUseState === "METHOD_PLANNED"));
+
+  // Unclassified body text (no section headers) must NEVER count as verified execution -> METHOD_UNKNOWN
+  const unclassifiedText = "[PAGE 1]\nThis unstructured note mentions Cox proportional hazards regression and MMRM without section headers.";
+  const unclassifiedAdj = await runServerRefereeAdjudication({
+    job: { userId: "sem-u2", jobId: "job-sem-2", reviewMode: "CLINICAL_EVIDENCE_APPRAISAL" },
+    uploadDoc: { title: "Unclassified", authors: "Ng et al.", publicationYear: "2026", venueOrCitation: "Journal" },
+    manuscriptText: unclassifiedText,
+    replicationCodeText: "",
+    recomputedManuscriptSha256: sha256Hex(unclassifiedText),
+    recomputedReplicationCodeSha256: "",
+    recomputedPdfVisionDigestSha256: "",
+  });
+  const uncov = JSON.parse(unclassifiedAdj.medicalAuditDossierJson).statisticalMethodCoverage;
+  assert.ok(uncov.perMethodStatus.some((m) => m.methodId === "METH_COX_PH" && m.methodUseState === "METHOD_UNKNOWN"));
+  assert.equal(uncov.executionVerifiedMethodsCount, 0);
+});
+
+test("Visual & supplementary extraction coverage requires immutable anchors, sets real pagesOmitted/claimsSkipped, and enforces completenessAbstentionRequired", async () => {
+  const manuscriptText = `[PAGE 1]
+Title: Trial With Tables, Figures, Equations, and Supplementary Appendix
+Methods
+Randomized controlled trial of 200 adults. See Table 1, Table 2, Figure 1, Equation 1, Supplementary Table S1, and Appendix A for full stratified models.
+Results
+Remission occurred in 48/100 vs 25/100 patients (OR = 2.77, 95% CI 1.52 to 5.05, p = 0.0008).`;
+
+  const page1Hash = "1".repeat(64);
+  const page2Hash = "2".repeat(64);
+  const validManifest = JSON.stringify({
+    schema: "paper_critic_pdf_vision_manifest_v1",
+    totalDocumentPages: 4,
+    pages: [
+      { pageNumber: 1, imageSha256: page1Hash, width: 1200, height: 1600 },
+      { pageNumber: 2, imageSha256: page2Hash, width: 1200, height: 1600 },
+    ],
+    tableExtractions: [
+      {
+        tableId: "Table 1",
+        pageNumber: 2,
+        pageImageSha256: page2Hash,
+        cells: [
+          { rowIndex: 1, colIndex: 2, value: "48/100", boundingBox: { x: 0.1, y: 0.2, width: 0.2, height: 0.05 } },
+        ],
+      },
+    ],
+  });
+
+  const adj = await runServerRefereeAdjudication({
+    job: { userId: "vis-u1", jobId: "job-vis-1", reviewMode: "CLINICAL_EVIDENCE_APPRAISAL" },
+    uploadDoc: {
+      title: "Visual Coverage Test",
+      authors: "Kim et al.",
+      publicationYear: "2026",
+      venueOrCitation: "Journal",
+      pdfVisionManifestJson: validManifest,
+    },
+    manuscriptText,
+    replicationCodeText: "",
+    recomputedManuscriptSha256: sha256Hex(manuscriptText),
+    recomputedReplicationCodeSha256: "",
+    recomputedPdfVisionDigestSha256: recomputePdfVisionManifestDigest(validManifest),
+  });
+
+  const coverage = JSON.parse(adj.refereeCoverageJson);
+  const dossier = JSON.parse(adj.medicalAuditDossierJson);
+  const cov = dossier.statisticalMethodCoverage;
+  const vis = cov.visualAndSupplementaryCoverage;
+
+  assert.equal(cov.pagesOmitted, 2, "4-page PDF with 2 rendered pages must report pagesOmitted = 2");
+  assert.equal(coverage.pagesOmitted, 2);
+  assert.equal(vis.tables.detectedCount, 3);
+  assert.equal(vis.tables.extractedCount, 1);
+  assert.equal(vis.tables.omittedCount, 2);
+  assert.equal(vis.figures.omittedCount, 1);
+  assert.equal(vis.equations.omittedCount, 1);
+  assert.ok(vis.supplements.omittedCount >= 1);
+  assert.ok(vis.appendices.omittedCount >= 1);
+  assert.ok(coverage.claimsSkipped >= 5, "Omitted tables/figures/equations/supplements/appendices must populate real claimsSkipped");
+  assert.equal(coverage.completenessAbstentionRequired, true);
+  assert.equal(cov.completenessAbstentionRequired, true);
+
+  // Unanchored visual extraction (mismatched pageImageSha256) must fail closed with INVALID_VISUAL_ANCHOR
+  const badManifest = JSON.stringify({
+    schema: "paper_critic_pdf_vision_manifest_v1",
+    totalDocumentPages: 2,
+    pages: [{ pageNumber: 1, imageSha256: page1Hash, width: 1200, height: 1600 }],
+    tableExtractions: [
+      {
+        tableId: "Table 1",
+        pageNumber: 1,
+        pageImageSha256: "f".repeat(64), // mismatched page hash!
+        cells: [{ rowIndex: 1, colIndex: 1, value: "48/100", boundingBox: { x: 0.1, y: 0.2, width: 0.2, height: 0.05 } }],
+      },
+    ],
+  });
+  assert.throws(
+    () => recomputePdfVisionManifestDigest(badManifest),
+    /INVALID_VISUAL_ANCHOR/
+  );
+  await assert.rejects(
+    () =>
+      runServerRefereeAdjudication({
+        job: { userId: "vis-u2", jobId: "job-vis-2", reviewMode: "CLINICAL_EVIDENCE_APPRAISAL" },
+        uploadDoc: {
+          title: "Bad Visual Anchor",
+          authors: "Kim et al.",
+          publicationYear: "2026",
+          venueOrCitation: "Journal",
+          pdfVisionManifestJson: badManifest,
+        },
+        manuscriptText,
+        replicationCodeText: "",
+        recomputedManuscriptSha256: sha256Hex(manuscriptText),
+        recomputedReplicationCodeSha256: "",
+        recomputedPdfVisionDigestSha256: sha256Hex(badManifest),
+      }),
+    /INVALID_VISUAL_ANCHOR/
+  );
+
+  // Canonical validator must reject a dossier that claims completeness when visual/supplementary items are omitted
+  const tamperedDossier = {
+    ...dossier,
+    statisticalMethodCoverage: {
+      ...cov,
+      completenessAbstentionRequired: false,
+    },
+  };
+  const tamperedAdj = {
+    ...adj,
+    medicalAuditDossierJson: JSON.stringify(tamperedDossier),
+    refereeCoverageJson: JSON.stringify({
+      ...coverage,
+      completenessAbstentionRequired: false,
+      standardizedLabel: "Complete Quantitative Audit",
+    }),
+  };
+  const validationRes = validateCanonicalReviewBeforeSigning({
+    reviewDoc: tamperedAdj,
+    job: { userId: "vis-u1", jobId: "job-vis-1", reviewMode: "CLINICAL_EVIDENCE_APPRAISAL" },
+    manuscriptText,
+    recomputedManuscriptSha256: sha256Hex(manuscriptText),
+    recomputedReplicationCodeSha256: "",
+    recomputedPdfVisionDigestSha256: recomputePdfVisionManifestDigest(validManifest),
+  });
+  assert.equal(validationRes.valid, false);
+  assert.ok(
+    validationRes.errors.some((e) => /completenessAbstentionRequired|omitted/i.test(e)),
+    `Expected completeness abstention error, got: ${JSON.stringify(validationRes.errors)}`
+  );
+});
+
+test("Supply-chain lockfile reproducibility and repo-wide zero-PDF working tree invariants hold", () => {
+  const repoRoot = path.resolve(__dirname, "../..");
+  const pkgJsonPath = path.join(repoRoot, "functions", "package.json");
+  const lockfilePath = path.join(repoRoot, "functions", "package-lock.json");
+
+  assert.ok(fs.existsSync(lockfilePath), "functions/package-lock.json must be committed for reproducible npm ci builds");
+  const pkg = JSON.parse(fs.readFileSync(pkgJsonPath, "utf8"));
+  const lock = JSON.parse(fs.readFileSync(lockfilePath, "utf8"));
+  assert.ok(lock.lockfileVersion >= 2, "package-lock.json must use lockfileVersion >= 2");
+  const rootDeps = (lock.packages && lock.packages[""] && lock.packages[""].dependencies) || {};
+  for (const depName of Object.keys(pkg.dependencies || {})) {
+    assert.ok(depName in rootDeps, `functions/package-lock.json must lock dependency ${depName}`);
+  }
+
+  // Verify zero .pdf files exist anywhere in the repository working tree
+  const foundPdfs = [];
+  const skipDirs = new Set([".git", ".gradle", "build", "node_modules"]);
+  function walk(dir) {
+    for (const entry of fs.readdirSync(dir, { withFileTypes: true })) {
+      if (skipDirs.has(entry.name)) continue;
+      const full = path.join(dir, entry.name);
+      if (entry.isDirectory()) walk(full);
+      else if (entry.name.toLowerCase().endsWith(".pdf")) foundPdfs.push(path.relative(repoRoot, full));
+    }
+  }
+  walk(repoRoot);
+  assert.deepEqual(foundPdfs, [], `Working tree must contain zero PDF files, found: ${foundPdfs.join(", ")}`);
+});
+
 

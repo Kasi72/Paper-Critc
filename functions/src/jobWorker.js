@@ -748,6 +748,13 @@ async function processAnalysisJob({
       promptVersion: "v8-automated-screening",
       rulesetVersion: "referee-v8",
       appVersion: "backend-4.0",
+      canonicalContractVersion: "paper-critic-result-contract-v1",
+      sourceCommit: String(
+        resolvedEngineManifest?.sourceCommit ||
+          process.env.PAPER_CRITIC_SOURCE_COMMIT ||
+          process.env.GITHUB_SHA ||
+          "unpinned-local-build"
+      ),
       startedAtMs: nowMs,
       completedAtMs: nowMs,
       consentRecordPath: consentVerification.consentRecordPath,

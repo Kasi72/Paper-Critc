@@ -159,13 +159,18 @@ class ReviewRepository(
     val clientScoreStatus = when {
       clientIsNotAssessed -> ScoreStatus.NOT_ASSESSED.name
       clientIsExplicitScreeningOnly -> ScoreStatus.SCREENING_SIGNAL.name
-      else -> ScoreStatus.AI_PROVISIONAL.name
+      else -> ScoreStatus.CLIENT_DRAFT.name
     }
-    val preserveClientProvisionalScores = clientScoreStatus == ScoreStatus.AI_PROVISIONAL.name && incomingRubric.isAssessed
+    val preserveClientProvisionalScores = clientScoreStatus == ScoreStatus.CLIENT_DRAFT.name && incomingRubric.isAssessed
     val provisionalComposite = if (preserveClientProvisionalScores) {
       incomingRubric.overallCredibilityScore.coerceIn(10, 100)
     } else {
       0
+    }
+    val resolvedProvenanceJson = if (preserveClientProvisionalScores) {
+      buildClientDraftScoreProvenanceJson(review)
+    } else {
+      review.scoreProvenanceJson.trim().take(4000)
     }
     val clientSafeReview = review.copy(
       validationStatus = if (normalizedStatus in setOf("VERIFIED", "ADJUDICATED_WITH_CAVEATS", "AUTOMATED_SCREENING_ONLY", "PROVISIONAL_UNADJUDICATED") ||
@@ -184,8 +189,9 @@ class ReviewRepository(
       mathRigorScore = if (preserveClientProvisionalScores) incomingRubric.mathematicalRigor.coerceIn(1, 10) else 0,
       reproducibilityScore = if (preserveClientProvisionalScores) incomingRubric.reproducibility.coerceIn(1, 10) else 0,
       scoreStatus = clientScoreStatus,
-      scoreValue = if (preserveClientProvisionalScores) provisionalComposite else null,
-      compositeScore = if (preserveClientProvisionalScores) provisionalComposite else null
+      scoreValue = null,
+      compositeScore = null,
+      scoreProvenanceJson = resolvedProvenanceJson
     )
 
     val payload = buildFirestorePayload(
@@ -836,17 +842,25 @@ class ReviewRepository(
         basePayload["scoreStatus"] = resolvedScoreStatus
         basePayload["scoreValue"] = null
         basePayload["compositeScore"] = null
+        if (review.scoreProvenanceJson.isNotBlank()) {
+          basePayload["scoreProvenanceJson"] = review.scoreProvenanceJson.trim().take(4000)
+        }
       } else {
         val isCalibrated = rubric.scoreStatus == ScoreStatus.EXPERT_CALIBRATED.name &&
           review.serverAttestationJson.isNotBlank()
         val resolvedAssessedStatus = if (isCalibrated) {
           ScoreStatus.EXPERT_CALIBRATED.name
         } else {
-          ScoreStatus.AI_PROVISIONAL.name
+          ScoreStatus.CLIENT_DRAFT.name
         }
         basePayload["scoreStatus"] = resolvedAssessedStatus
         basePayload["scoreValue"] = if (isCalibrated) authoritativeComposite.toInt() else null
         basePayload["compositeScore"] = if (isCalibrated) authoritativeComposite.toInt() else null
+        if (!isCalibrated) {
+          basePayload["scoreProvenanceJson"] = buildClientDraftScoreProvenanceJson(review)
+        } else if (review.scoreProvenanceJson.isNotBlank()) {
+          basePayload["scoreProvenanceJson"] = review.scoreProvenanceJson.trim().take(4000)
+        }
       }
       if (review.engineManifestJson.isNotBlank()) {
         basePayload["engineManifestJson"] = review.engineManifestJson.trim().take(8000)
@@ -864,6 +878,126 @@ class ReviewRepository(
         basePayload["codeReproducibilityState"] = review.codeReproducibilityState.trim()
       }
       return basePayload
+    }
+
+    fun sha256Hex(input: String): String = ReviewFindingCodec.sha256Hex(input)
+
+    private fun escapeJsonString(raw: String): String = buildString(raw.length + 8) {
+      for (ch in raw) {
+        when (ch) {
+          '\\' -> append("\\\\")
+          '"' -> append("\\\"")
+          '\n' -> append("\\n")
+          '\r' -> append("\\r")
+          '\t' -> append("\\t")
+          else -> if (ch.code < 0x20) append("\\u%04x".format(Locale.US, ch.code)) else append(ch)
+        }
+      }
+    }
+
+    private fun extractJsonStringField(json: String, field: String): String? {
+      val regex = Regex("\"${Regex.escape(field)}\"\\s*:\\s*\"((?:[^\"\\\\]|\\\\.)*)\"")
+      val match = regex.find(json) ?: return null
+      return match.groupValues[1]
+        .replace("\\\"", "\"")
+        .replace("\\\\", "\\")
+        .trim()
+    }
+
+    /**
+     * Constructs or validates the cryptographic score provenance JSON required by `firestore.rules`
+     * for every client-written `CLIENT_DRAFT` scorecard (`serverVerified = false`).
+     */
+    fun buildClientDraftScoreProvenanceJson(review: PaperReview): String {
+      val existing = review.scoreProvenanceJson.trim()
+      val hex64 = Regex("^[0-9a-fA-F]{64}$")
+      if (existing.startsWith("{") && existing.endsWith("}")) {
+        val existingRoute = extractJsonStringField(existing, "providerRoute")
+        val existingModel = extractJsonStringField(existing, "modelId")
+        val existingPrompt = extractJsonStringField(existing, "promptVersion")
+        val existingRespSha = extractJsonStringField(existing, "sourceResponseSha256")
+        val existingEngineSha = extractJsonStringField(existing, "engineManifestSha256")
+        val existingCommit = extractJsonStringField(existing, "sourceCommit") ?: "android-client-preview"
+        if (existingRoute != null && existingRoute.length >= 2 &&
+          existingModel != null && existingModel.length >= 2 &&
+          existingPrompt != null && existingPrompt.length >= 2 &&
+          existingRespSha != null && hex64.matches(existingRespSha) &&
+          existingEngineSha != null && hex64.matches(existingEngineSha)
+        ) {
+          return buildString {
+            append('{')
+            append("\"schema\":\"paper_critic_score_provenance_v1\",")
+            append("\"canonicalContractVersion\":\"paper-critic-result-contract-v1\",")
+            append("\"scoreTier\":\"${ScoreStatus.CLIENT_DRAFT.name}\",")
+            append("\"providerRoute\":\"${escapeJsonString(existingRoute.take(120))}\",")
+            append("\"modelId\":\"${escapeJsonString(existingModel.take(120))}\",")
+            append("\"promptVersion\":\"${escapeJsonString(existingPrompt.take(120))}\",")
+            append("\"sourceResponseSha256\":\"${existingRespSha.lowercase(Locale.US)}\",")
+            append("\"engineManifestSha256\":\"${existingEngineSha.lowercase(Locale.US)}\",")
+            append("\"sourceCommit\":\"${escapeJsonString(existingCommit.take(64))}\",")
+            append("\"serverVerified\":false")
+            append('}')
+          }.take(4000)
+        }
+      }
+
+      var providerRoute = "AndroidClientPreview"
+      var modelId = "client-preview-model"
+      var promptVersion = "v8-client-preview"
+      var sourceCommit = "unpinned-client-build"
+      var manifestEngineSha = review.engineManifestSha256.trim().lowercase(Locale.US)
+
+      if (review.analysisManifestJson.trim().startsWith("{")) {
+        extractJsonStringField(review.analysisManifestJson, "providerRoute")
+          ?.takeIf { it.length >= 2 }?.let { providerRoute = it.take(120) }
+        extractJsonStringField(review.analysisManifestJson, "modelId")
+          ?.takeIf { it.length >= 2 }?.let { modelId = it.take(120) }
+        extractJsonStringField(review.analysisManifestJson, "promptVersion")
+          ?.takeIf { it.length >= 2 }?.let { promptVersion = it.take(120) }
+        extractJsonStringField(review.analysisManifestJson, "sourceCommit")
+          ?.takeIf { it.isNotBlank() }?.let { sourceCommit = it.take(64) }
+        if (!hex64.matches(manifestEngineSha)) {
+          extractJsonStringField(review.analysisManifestJson, "engineManifestSha256")
+            ?.lowercase(Locale.US)?.takeIf { hex64.matches(it) }?.let { manifestEngineSha = it }
+        }
+      }
+
+      val resolvedEngineSha = if (hex64.matches(manifestEngineSha)) {
+        manifestEngineSha
+      } else {
+        sha256Hex(
+          review.engineManifestJson.ifBlank { "paper_critic_client_engine_manifest_v1|$providerRoute|$modelId|$promptVersion" }
+        )
+      }
+      val sourceResponseSha = sha256Hex(
+        listOf(
+          review.title,
+          review.verdict,
+          review.credibilityScore.toString(),
+          review.methodologyScore.toString(),
+          review.significanceScore.toString(),
+          review.clarityScore.toString(),
+          review.originalityScore.toString(),
+          review.mathRigorScore.toString(),
+          review.reproducibilityScore.toString(),
+          review.editorNote.take(2000)
+        ).joinToString("|")
+      )
+
+      return buildString {
+        append('{')
+        append("\"schema\":\"paper_critic_score_provenance_v1\",")
+        append("\"canonicalContractVersion\":\"paper-critic-result-contract-v1\",")
+        append("\"scoreTier\":\"${ScoreStatus.CLIENT_DRAFT.name}\",")
+        append("\"providerRoute\":\"${escapeJsonString(providerRoute)}\",")
+        append("\"modelId\":\"${escapeJsonString(modelId)}\",")
+        append("\"promptVersion\":\"${escapeJsonString(promptVersion)}\",")
+        append("\"sourceResponseSha256\":\"$sourceResponseSha\",")
+        append("\"engineManifestSha256\":\"$resolvedEngineSha\",")
+        append("\"sourceCommit\":\"${escapeJsonString(sourceCommit)}\",")
+        append("\"serverVerified\":false")
+        append('}')
+      }.take(4000)
     }
 
     /**

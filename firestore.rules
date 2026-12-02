@@ -14,38 +14,51 @@ service cloud.firestore {
       return id is string && id.matches('^[a-zA-Z0-9_\\-]{1,128}$');
     }
 
+    function isValidClientDraftScoreProvenance(raw) {
+      return raw is string &&
+             raw.size() >= 80 &&
+             raw.size() <= 4000 &&
+             raw.matches('(?s)^\\{.*"providerRoute"\\s*:\\s*"[^"]{2,120}".*"modelId"\\s*:\\s*"[^"]{2,120}".*"promptVersion"\\s*:\\s*"[^"]{2,120}".*\\}$') &&
+             raw.matches('(?s)^\\{.*"sourceResponseSha256"\\s*:\\s*"[0-9a-fA-F]{64}".*"engineManifestSha256"\\s*:\\s*"[0-9a-fA-F]{64}".*"serverVerified"\\s*:\\s*false.*\\}$');
+    }
+
+    function isValidWithheldOrNotAssessed(d, status) {
+      return status in ['NOT_ASSESSED', 'SCREENING_SIGNAL'] &&
+             (status != 'NOT_ASSESSED' || d.verdict == 'INSUFFICIENT_EVIDENCE_FOR_ASSESSMENT') &&
+             d.get('scoreValue', null) == null &&
+             d.get('compositeScore', null) == null &&
+             d.credibilityScore == 0 &&
+             d.methodologyScore == 0 && d.significanceScore == 0 && d.clarityScore == 0 &&
+             d.originalityScore == 0 && d.mathRigorScore == 0 && d.reproducibilityScore == 0;
+    }
+
+    function isValidClientDraftScores(d) {
+      let weightedSum = d.methodologyScore * 25 + d.significanceScore * 20 +
+        d.clarityScore * 15 + d.originalityScore * 15 +
+        d.mathRigorScore * 15 + d.reproducibilityScore * 10;
+      return d.verdict != 'INSUFFICIENT_EVIDENCE_FOR_ASSESSMENT' &&
+             d.methodologyScore is int && d.methodologyScore >= 1 && d.methodologyScore <= 10 &&
+             d.significanceScore is int && d.significanceScore >= 1 && d.significanceScore <= 10 &&
+             d.clarityScore is int && d.clarityScore >= 1 && d.clarityScore <= 10 &&
+             d.originalityScore is int && d.originalityScore >= 1 && d.originalityScore <= 10 &&
+             d.mathRigorScore is int && d.mathRigorScore >= 1 && d.mathRigorScore <= 10 &&
+             d.reproducibilityScore is int && d.reproducibilityScore >= 1 && d.reproducibilityScore <= 10 &&
+             d.credibilityScore is int && d.credibilityScore >= 10 && d.credibilityScore <= 100 &&
+             d.credibilityScore * 10 >= weightedSum - 5 && d.credibilityScore * 10 <= weightedSum + 5 &&
+             d.get('scoreValue', null) == null &&
+             d.get('compositeScore', null) == null &&
+             isValidClientDraftScoreProvenance(d.get('scoreProvenanceJson', ''));
+    }
+
     function isValidV5RubricAndMode(d) {
-      let weightedSum = (d.methodologyScore is int ? d.methodologyScore : 0) * 25 +
-        (d.significanceScore is int ? d.significanceScore : 0) * 20 +
-        (d.clarityScore is int ? d.clarityScore : 0) * 15 +
-        (d.originalityScore is int ? d.originalityScore : 0) * 15 +
-        (d.mathRigorScore is int ? d.mathRigorScore : 0) * 15 +
-        (d.reproducibilityScore is int ? d.reproducibilityScore : 0) * 10;
-      let isWithheldOrNotAssessed =
-        d.get('scoreValue', null) == null &&
-        d.get('compositeScore', null) == null &&
-        d.credibilityScore == 0 &&
-        d.methodologyScore == 0 && d.significanceScore == 0 && d.clarityScore == 0 &&
-        d.originalityScore == 0 && d.mathRigorScore == 0 && d.reproducibilityScore == 0 &&
-        d.get('scoreStatus', 'SCREENING_SIGNAL') in ['NOT_ASSESSED', 'SCREENING_SIGNAL'] &&
-        (d.get('scoreStatus', 'SCREENING_SIGNAL') != 'NOT_ASSESSED' || d.verdict == 'INSUFFICIENT_EVIDENCE_FOR_ASSESSMENT');
-      let isValidAiProvisional =
-        d.get('scoreStatus', '') == 'AI_PROVISIONAL' &&
-        d.verdict != 'INSUFFICIENT_EVIDENCE_FOR_ASSESSMENT' &&
-        d.methodologyScore is int && d.methodologyScore >= 1 && d.methodologyScore <= 10 &&
-        d.significanceScore is int && d.significanceScore >= 1 && d.significanceScore <= 10 &&
-        d.clarityScore is int && d.clarityScore >= 1 && d.clarityScore <= 10 &&
-        d.originalityScore is int && d.originalityScore >= 1 && d.originalityScore <= 10 &&
-        d.mathRigorScore is int && d.mathRigorScore >= 1 && d.mathRigorScore <= 10 &&
-        d.reproducibilityScore is int && d.reproducibilityScore >= 1 && d.reproducibilityScore <= 10 &&
-        d.credibilityScore is int && d.credibilityScore >= 10 && d.credibilityScore <= 100 &&
-        d.credibilityScore * 10 >= weightedSum - 5 && d.credibilityScore * 10 <= weightedSum + 5 &&
-        d.get('scoreValue', null) == null &&
-        d.get('compositeScore', null) == null;
+      let status = d.get('scoreStatus', 'SCREENING_SIGNAL');
+      // Clients may NEVER write AI_PROVISIONAL, AI_PROVISIONAL_SERVER_RECEIPT, or EXPERT_CALIBRATED.
+      // Client-generated preview scorecards must be explicitly marked CLIENT_DRAFT with cryptographic
+      // provenance metadata and strictly null calibrated scoreValue/compositeScore.
       return (d.reviewMode + ':' + d.refereeDecision + ':' + d.verdict).matches(
                '^((POST_PUBLICATION_APPRAISAL|JOURNAL_REFEREE|CLINICAL_EVIDENCE_APPRAISAL):(INSUFFICIENT_EVIDENCE|OUT_OF_SCOPE):INSUFFICIENT_EVIDENCE_FOR_ASSESSMENT|(POST_PUBLICATION_APPRAISAL|JOURNAL_REFEREE|CLINICAL_EVIDENCE_APPRAISAL):PROVISIONAL_APPRAISAL:PROVISIONAL_APPRAISAL(_DESIGN_UNCERTAIN)?|POST_PUBLICATION_APPRAISAL:VERIFIED_NO_MAJOR_CONCERNS:(HIGH_CREDIBILITY|SOUND_WITH_CAVEATS)|POST_PUBLICATION_APPRAISAL:VERIFIED_WITH_MINOR_CONCERNS:SOUND_WITH_CAVEATS|POST_PUBLICATION_APPRAISAL:MATERIAL_CONCERNS:(SOUND_WITH_CAVEATS|REQUIRES_CORRECTION|MAJOR_CONCERNS|LOW_CREDIBILITY)|POST_PUBLICATION_APPRAISAL:MAJOR_UNRESOLVED_CONCERNS:(REQUIRES_CORRECTION|MAJOR_CONCERNS|LOW_CREDIBILITY)|JOURNAL_REFEREE:VERIFIED_NO_MAJOR_CONCERNS:(ACCEPT|MINOR_REVISION(_WITH_CAVEATS)?)|JOURNAL_REFEREE:VERIFIED_WITH_MINOR_CONCERNS:MINOR_REVISION(_WITH_CAVEATS)?|JOURNAL_REFEREE:MATERIAL_CONCERNS:(MINOR_REVISION_WITH_CAVEATS|MAJOR_REVISION|REJECT(_AND_RESUBMIT)?)|JOURNAL_REFEREE:MAJOR_UNRESOLVED_CONCERNS:(MAJOR_REVISION|REJECT(_AND_RESUBMIT)?)|CLINICAL_EVIDENCE_APPRAISAL:VERIFIED_NO_MAJOR_CONCERNS:(HIGH|MODERATE)_CERTAINTY|CLINICAL_EVIDENCE_APPRAISAL:VERIFIED_WITH_MINOR_CONCERNS:MODERATE_CERTAINTY|CLINICAL_EVIDENCE_APPRAISAL:MATERIAL_CONCERNS:(MODERATE|LOW|VERY_LOW)_CERTAINTY|CLINICAL_EVIDENCE_APPRAISAL:MAJOR_UNRESOLVED_CONCERNS:(LOW|VERY_LOW)_CERTAINTY)$'
              ) &&
-             (isWithheldOrNotAssessed || isValidAiProvisional);
+             (status == 'CLIENT_DRAFT' ? isValidClientDraftScores(d) : isValidWithheldOrNotAssessed(d, status));
     }
 
     // Strict Client-vs-Server Trust Boundary:
@@ -55,12 +68,17 @@ service cloud.firestore {
     function isAllowedClientValidationState(d) {
       return d.validationStatus is string &&
              d.validationStatus.matches('^(PARTIALLY_VALIDATED|PROVISIONAL|UNVERIFIED|LEGACY_UNVALIDATED|REQUIRES_REANALYSIS)$') &&
-             d.serverAttestationJson is string &&
              d.serverAttestationJson == '';
     }
 
     function isValidCreateReview(userId) {
       let d = request.resource.data;
+      let prov = d.get('scoreProvenanceJson', '');
+      let engJson = d.get('engineManifestJson', '');
+      let engSha = d.get('engineManifestSha256', '');
+      let medDossier = d.get('medicalAuditDossierJson', '');
+      let clinSummary = d.get('seniorClinicianSummary', '');
+      let codeState = d.get('codeReproducibilityState', 'CODE_NOT_SUPPLIED');
       return d.keys().hasOnly([
         'userId', 'title', 'authors', 'publicationYear', 'venueOrCitation',
         'isEmpirical', 'credibilityScore', 'verdict',
@@ -68,7 +86,7 @@ service cloud.firestore {
         'originalityScore', 'mathRigorScore', 'reproducibilityScore',
         'methodologyJustification', 'significanceJustification', 'clarityJustification',
         'originalityJustification', 'mathRigorJustification', 'reproducibilityJustification',
-        'scoreStatus', 'scoreValue', 'compositeScore',
+        'scoreStatus', 'scoreValue', 'compositeScore', 'scoreProvenanceJson',
         'refereeConfidence', 'extractionConfidence', 'reviewMode',
         'coverageDisclosure', 'validationStatus', 'structuredFindingsJson',
         'schemaVersion', 'findingsChunkCount', 'findingsChecksum',
@@ -90,13 +108,15 @@ service cloud.firestore {
       d.publicationYear is string && d.venueOrCitation is string &&
       d.isEmpirical is bool &&
       d.reviewMode is string &&
+      isAllowedClientValidationState(d) &&
       isValidV5RubricAndMode(d) &&
-      d.get('engineManifestJson', '') is string && d.get('engineManifestJson', '').size() <= 8000 &&
-      d.get('engineManifestSha256', '') is string && (d.get('engineManifestSha256', '') == '' || isValidSha256Hex(d.get('engineManifestSha256', ''))) &&
-      d.get('medicalAuditDossierJson', '') is string && d.get('medicalAuditDossierJson', '').size() <= 45000 &&
-      d.get('seniorClinicianSummary', '') is string && d.get('seniorClinicianSummary', '').size() <= 4000 &&
-      d.get('codeReproducibilityState', 'CODE_NOT_SUPPLIED') is string &&
-      d.get('codeReproducibilityState', 'CODE_NOT_SUPPLIED').matches('^CODE_(NOT_SUPPLIED|BOUND_NOT_EXECUTED|TOKEN_SCREENED|PARSED|STATIC_CHECKED|EXECUTED|REPRODUCED|REPRODUCTION_FAILED)$') &&
+      prov is string && prov.size() <= 4000 &&
+      engJson is string && engJson.size() <= 8000 &&
+      (engSha == '' || isValidSha256Hex(engSha)) &&
+      medDossier is string && medDossier.size() <= 45000 &&
+      clinSummary is string && clinSummary.size() <= 4000 &&
+      codeState is string &&
+      codeState.matches('^CODE_(NOT_SUPPLIED|BOUND_NOT_EXECUTED|TOKEN_SCREENED|PARSED|STATIC_CHECKED|EXECUTED|REPRODUCED|REPRODUCTION_FAILED)$') &&
       d.abstractSummary is string && d.abstractSummary.size() <= 5000 &&
       d.researchQuestion is string && d.keyMethodology is string && d.coreContributions is string &&
       d.redTeamCritique is string && d.blueTeamVerification is string &&
@@ -110,7 +130,6 @@ service cloud.firestore {
       d.refereeConfidence is int && d.refereeConfidence >= 1 && d.refereeConfidence <= 5 &&
       d.extractionConfidence is int && d.extractionConfidence >= 1 && d.extractionConfidence <= 5 &&
       d.coverageDisclosure is string && d.coverageDisclosure.size() <= 2000 &&
-      isAllowedClientValidationState(d) &&
       d.structuredFindingsJson is string && d.structuredFindingsJson.size() <= 60000 &&
       (d.structuredFindingsJson == '' || d.structuredFindingsJson.matches('(?s)^\\[.*\\]$')) &&
       d.findingsChunkCount is int && d.findingsChunkCount >= 0 && d.findingsChunkCount <= 64 &&
@@ -417,8 +436,20 @@ service cloud.firestore {
         allow list, create, update, delete: if false;
       }
 
-      // Server-only adjudication idempotency records and superseding correction/appeal ledger.
+      // Server-only adjudication idempotency, assignment quotas/idempotency/active slots, and superseding correction/appeal ledger.
       match /adjudication_idempotency/{idemKey} {
+        allow read, write: if false;
+      }
+
+      match /assignment_quotas/{quotaId} {
+        allow read, write: if false;
+      }
+
+      match /assignment_idempotency/{idemKey} {
+        allow read, write: if false;
+      }
+
+      match /active_reviewer_slots/{slotId} {
         allow read, write: if false;
       }
 
@@ -450,7 +481,7 @@ service cloud.firestore {
       allow read, write: if false;
     }
 
-    // Server-only internal pilot allowlist, per-actor rate limits, and global security audit events.
+    // Server-only internal pilot allowlist, per-actor rate limits, global security audit events, and anomaly alerts.
     match /internal_pilot_allowlist/{pilotUid} {
       allow read, write: if false;
     }
@@ -460,6 +491,10 @@ service cloud.firestore {
     }
 
     match /security_audit_events/{eventId} {
+      allow read, write: if false;
+    }
+
+    match /security_alerts/{alertId} {
       allow read, write: if false;
     }
 
@@ -524,6 +559,7 @@ service cloud.firestore {
       allow get: if isOwner(userId) && isValidId(eventId) &&
                     resource.data.ownerUid == request.auth.uid &&
                     !('actorUid' in resource.data) &&
+                    !('actorPseudonym' in resource.data) &&
                     !('sessionId' in resource.data) &&
                     !('reviewerUid' in resource.data);
       allow list: if isOwner(userId);

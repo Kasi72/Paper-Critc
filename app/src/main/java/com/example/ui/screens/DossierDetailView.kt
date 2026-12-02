@@ -884,10 +884,13 @@ fun DossierDetailView(
               PaperReviewRubric.resolveScoreStatus(review)
             }
             Text(
-              text = if (bannerScoreStatus == ScoreStatus.AI_PROVISIONAL) {
-                "Automated AI screening and deterministic forensic checks only. Numeric rubric scores below are AI-provisional estimates — independent human peer review is required for formal certification."
-              } else {
-                "Automated screening and bounded verification checks only. Calibrated numeric scores (1-10 and 0-100) are withheld until authenticated human expert adjudication is verified on the server."
+              text = when {
+                bannerScoreStatus == ScoreStatus.CLIENT_DRAFT ->
+                  "Unverified client-side AI preview draft (not server-attested). Numeric rubric scores below are provisional client estimates — submit for server screening and independent human peer review for formal certification."
+                bannerScoreStatus.isProvisionalOrDraft() ->
+                  "Automated AI screening and deterministic forensic checks only. Numeric rubric scores below are AI-provisional estimates — independent human peer review is required for formal certification."
+                else ->
+                  "Automated screening and bounded verification checks only. Calibrated numeric scores (1-10 and 0-100) are withheld until authenticated human expert adjudication is verified on the server."
               },
               style = MaterialTheme.typography.labelSmall,
               fontSize = 10.sp,
@@ -1289,7 +1292,11 @@ fun DossierDetailView(
           ) {
             IosCredibilityArcGauge(
               score = rubric.overallCredibilityScore,
-              label = if (headerScoreStatus == ScoreStatus.AI_PROVISIONAL) "PROVISIONAL" else "CREDIBILITY",
+              label = when {
+                headerScoreStatus == ScoreStatus.CLIENT_DRAFT -> "DRAFT"
+                headerScoreStatus.isProvisionalOrDraft() -> "PROVISIONAL"
+                else -> "CREDIBILITY"
+              },
               size = 78.dp,
               isAssessed = rubric.isAssessed
             )
@@ -1299,7 +1306,9 @@ fun DossierDetailView(
             ) {
               Text(
                 text = when {
-                  rubric.isAssessed && headerScoreStatus == ScoreStatus.AI_PROVISIONAL ->
+                  rubric.isAssessed && headerScoreStatus == ScoreStatus.CLIENT_DRAFT ->
+                    "CLIENT DRAFT (UNVERIFIED)"
+                  rubric.isAssessed && headerScoreStatus.isProvisionalOrDraft() ->
                     "AI PROVISIONAL COMPOSITE"
                   rubric.isAssessed -> "WEIGHTED CREDIBILITY SCORE"
                   headerScoreStatus == ScoreStatus.SCREENING_SIGNAL -> "AUTOMATED SCREENING ONLY"
@@ -1350,7 +1359,9 @@ fun DossierDetailView(
               }
               Text(
                 text = when {
-                  rubric.isAssessed && headerScoreStatus == ScoreStatus.AI_PROVISIONAL ->
+                  rubric.isAssessed && headerScoreStatus == ScoreStatus.CLIENT_DRAFT ->
+                    "Unverified client AI draft (${rubric.overallCredibilityScore}/100)"
+                  rubric.isAssessed && headerScoreStatus.isProvisionalOrDraft() ->
                     "Weighted 6-axis AI estimate (${rubric.overallCredibilityScore}/100)"
                   rubric.isAssessed -> "Calibrated 6-axis composite (${rubric.overallCredibilityScore}/100)"
                   headerScoreStatus == ScoreStatus.SCREENING_SIGNAL ->
@@ -2553,7 +2564,9 @@ private fun RefereeDimensionBreakdownCard(review: PaperReview) {
       verticalAlignment = Alignment.CenterVertically
     ) {
       val rubricStatusLabel = when {
-        rubric.isAssessed && resolvedScoreStatus == ScoreStatus.AI_PROVISIONAL ->
+        rubric.isAssessed && resolvedScoreStatus == ScoreStatus.CLIENT_DRAFT ->
+          "CLIENT DRAFT ${rubric.overallCredibilityScore}/100"
+        rubric.isAssessed && resolvedScoreStatus.isProvisionalOrDraft() ->
           "AI PROVISIONAL ${rubric.overallCredibilityScore}/100"
         rubric.isAssessed -> "WEIGHTED ${rubric.overallCredibilityScore}/100"
         resolvedScoreStatus == ScoreStatus.SCREENING_SIGNAL -> "SCREENING SIGNAL (SCORE WITHHELD)"

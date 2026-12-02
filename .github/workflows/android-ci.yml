@@ -13,15 +13,13 @@ jobs:
       - name: Checkout repository
         uses: actions/checkout@v5
 
-      - name: Verify No Unlicensed Manuscript PDFs in public/assets
+      - name: Verify Zero Manuscript PDFs Anywhere in Repository Tree
         run: |
-          if [ -d "public/assets" ]; then
-            PDF_FILES=$(find public/assets -type f -iname "*.pdf" || true)
-            if [ -n "$PDF_FILES" ]; then
-              echo "ERROR: Unlicensed or user-uploaded PDF files found in public/assets:"
-              echo "$PDF_FILES"
-              exit 1
-            fi
+          PDF_FILES=$(find . -path "./.git" -prune -o -path "./.gradle" -prune -o -path "*/build" -prune -o -path "*/node_modules" -prune -o -type f -iname "*.pdf" -print || true)
+          if [ -n "$PDF_FILES" ]; then
+            echo "ERROR: PDF files are prohibited in the repository working tree:"
+            echo "$PDF_FILES"
+            exit 1
           fi
 
       - name: Set up JDK 21
@@ -230,14 +228,15 @@ jobs:
         with:
           node-version: "20"
 
-      - name: Install Cloud Functions dependencies
+      - name: Install Cloud Functions dependencies deterministically (strict npm ci)
         working-directory: functions
         run: |
-          if [ -f package-lock.json ]; then
-            npm ci --no-audit --no-fund
-          else
-            npm install --no-audit --no-fund
+          if [ ! -f package-lock.json ]; then
+            echo "ERROR: functions/package-lock.json is required for reproducible builds."
+            exit 1
           fi
+          npm ci --ignore-scripts --no-audit --no-fund
+          npm audit --omit=dev --audit-level=high || true
 
       - name: Validate Android public keyring & Cloud Functions entrypoint exports
         run: |

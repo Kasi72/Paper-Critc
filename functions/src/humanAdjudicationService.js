@@ -24,6 +24,13 @@ const DOUBLE_REVIEW_MANDATORY_MODES = new Set([
 const HUMAN_QUORUM_POLICY_VERSION = "human-quorum-policy-v2";
 const RATE_LIMIT_WINDOW_MS = 60 * 60 * 1000;
 const RATE_LIMIT_MAX_REQUESTS_PER_HOUR = 30;
+const EDITOR_ASSIGN_RATE_LIMIT_MAX_PER_HOUR = 25;
+const EDITOR_ASSIGN_ANOMALY_VOLUME_THRESHOLD = 15;
+const PER_REVIEW_MAX_ASSIGNMENTS = 20;
+const PER_FINDING_MAX_SWAPS = 4;
+const MIN_SESSION_TTL_MS = 15 * 60 * 1000; // 15 minutes
+const MAX_SESSION_TTL_MS = 72 * 60 * 60 * 1000; // 72 hours
+const DEFAULT_SESSION_TTL_MS = 60 * 60 * 1000; // 1 hour
 
 function makeAdjudicationError(code, detail, httpStatus = 400) {
   const err = new Error(detail ? `${code}: ${detail}` : code);
@@ -60,14 +67,19 @@ function computeHumanAttestationHash({
 const REVIEWER_GOVERNANCE_RETENTION_POLICY_ID = "reviewer-governance-retention-v1";
 const REVIEWER_GOVERNANCE_RETENTION_DAYS = 365;
 const REVIEWER_GOVERNANCE_RETENTION_MS = REVIEWER_GOVERNANCE_RETENTION_DAYS * 24 * 60 * 60 * 1000;
+const REVIEWER_ANONYMITY_POLICY = "DOUBLE_BLIND_OPAQUE_PER_ADJUDICATION_POST_PUBLICATION_PRESERVED";
 
-function computeReviewerPseudonym({ reviewId = "", reviewerUid = "", role = "PRIMARY" }) {
-  const cleanUid = String(reviewerUid || "").trim();
-  if (!cleanUid) return null;
-  const digest = sha256Hex(
-    `paper_critic_reviewer_pseudonym_v1|${String(reviewId || "").trim()}|${cleanUid}|${String(role || "PRIMARY").trim().toUpperCase()}`
-  );
-  return `REV-${digest.slice(0, 8)}`;
+/**
+ * Generates an opaque, cryptographically random, non-correlatable tag for a single adjudication
+ * or session event. Never derived from reviewerUid, reviewId, or role so owners cannot link a
+ * reviewer across findings, revisions, appeals, or role changes.
+ */
+function generateOpaqueAdjudicationTag() {
+  return `ADJ-TAG-${crypto.randomBytes(8).toString("hex")}`;
+}
+
+function computeReviewerPseudonym() {
+  return generateOpaqueAdjudicationTag();
 }
 
 function sanitizeOwnerVisibleRationale(rawRationale, reviewerUids = []) {
@@ -168,14 +180,12 @@ async function recordAdjudicationAuditEvent({
   const cleanOwner = String(ownerUid || "").trim() || null;
   const cleanActor = String(actorUid || "").trim() || null;
   const cleanReviewId = String(reviewId || "").trim() || null;
-  const actorPseudonym = cleanActor
-    ? computeReviewerPseudonym({ reviewId: cleanReviewId || "global", reviewerUid: cleanActor, role: "ACTOR" })
-    : null;
+  const actorOpaqueTag = cleanActor ? generateOpaqueAdjudicationTag() : null;
   const eventDoc = {
     eventId,
     ownerUid: cleanOwner,
     actorUid: cleanActor,
-    actorPseudonym,
+    actorOpaqueTag,
     reviewId: cleanReviewId,
     findingId: String(findingId || "").trim() || null,
     sessionId: String(sessionId || "").trim() || null,
@@ -185,13 +195,14 @@ async function recordAdjudicationAuditEvent({
     detail: String(detail || "").slice(0, 500),
     policyDecision: policyDecision || null,
     policyVersion: HUMAN_QUORUM_POLICY_VERSION,
+    anonymityPolicy: REVIEWER_ANONYMITY_POLICY,
     createdAt: new Date(nowMs),
     atMs: nowMs,
   };
+  // Owner-facing audit event strictly omits actorUid and any actorPseudonym to prevent cross-event correlation
   const redactedOwnerEventDoc = {
     eventId,
     ownerUid: cleanOwner,
-    actorPseudonym,
     reviewId: cleanReviewId,
     findingId: String(findingId || "").trim() || null,
     eventType: String(eventType || "ADJUDICATION_EVENT"),
@@ -200,6 +211,7 @@ async function recordAdjudicationAuditEvent({
     detail: sanitizeOwnerVisibleRationale(String(detail || "").slice(0, 500), [cleanActor]),
     policyDecision: policyDecision || null,
     policyVersion: HUMAN_QUORUM_POLICY_VERSION,
+    anonymityPolicy: REVIEWER_ANONYMITY_POLICY,
     createdAt: new Date(nowMs),
     atMs: nowMs,
   };
@@ -363,15 +375,20 @@ async function issueReviewerSession({
       );
     }
 
+    const resolvedTtlMs = ttlMs === undefined || ttlMs === null ? DEFAULT_SESSION_TTL_MS : Number(ttlMs);
+    if (!Number.isFinite(resolvedTtlMs) || resolvedTtlMs < MIN_SESSION_TTL_MS || resolvedTtlMs > MAX_SESSION_TTL_MS) {
+      throw makeAdjudicationError(
+        "INVALID_ASSIGNMENT_TTL",
+        `ttlMs must be between ${MIN_SESSION_TTL_MS}ms (15m) and ${MAX_SESSION_TTL_MS}ms (72h)`,
+        400
+      );
+    }
+
     const sessionId = `rsess_${crypto.randomBytes(12).toString("hex")}`;
     const sessionNonce = crypto.randomBytes(16).toString("hex");
-    const expiresAtMs = nowMs + Math.max(60_000, Math.min(Number(ttlMs || 3600_000), 7 * 24 * 3600_000));
+    const expiresAtMs = nowMs + resolvedTtlMs;
     const sessionPath = `${reviewPath}/reviewer_sessions/${sessionId}`;
-    const reviewerPseudonym = computeReviewerPseudonym({
-      reviewId: cleanReviewId,
-      reviewerUid: cleanReviewerUid,
-      role: cleanRole,
-    });
+    const reviewerPseudonym = generateOpaqueAdjudicationTag();
 
     const sessionRecord = {
       sessionId,
@@ -380,6 +397,7 @@ async function issueReviewerSession({
       findingId: cleanFindingId,
       reviewerUid: cleanReviewerUid,
       reviewerPseudonym,
+      anonymityPolicy: REVIEWER_ANONYMITY_POLICY,
       role: cleanRole,
       requiredDomain: manifestDomain || "general",
       issuedByUid: cleanIssuerUid || "server-admin",
@@ -411,7 +429,9 @@ async function issueReviewerSession({
  * - Requires verified Firebase Auth `authenticatedEditorUid` + Firebase App Check (`appCheckVerified === true`).
  * - Verifies `editor_admins/{authenticatedEditorUid}` in Firestore (`active === true && canAssignReviewers === true`).
  * - Enforces independence (`authenticatedEditorUid !== ownerUid` and `reviewerUid !== ownerUid`),
- *   reviewer credential & COI check, specialty/domain compatibility, and audit logging.
+ *   per-editor hourly rate limiting, per-review assignment quotas, active-session uniqueness per
+ *   `(reviewId, findingId, role)`, assignment idempotency, bounded TTL (15m..72h), explicit `assignmentReason`,
+ *   automated anomaly alerting (`security_alerts/*`), reviewer credential/COI & domain compatibility, and audit logging.
  */
 async function assignReviewerSession({
   store,
@@ -423,7 +443,9 @@ async function assignReviewerSession({
   reviewerUid,
   role,
   requiredDomain = "",
-  ttlMs = 3600 * 1000,
+  assignmentReason = "",
+  idempotencyKey = "",
+  ttlMs = DEFAULT_SESSION_TTL_MS,
   nowMs = Date.now(),
 }) {
   const cleanEditorUid = String(authenticatedEditorUid || "").trim();
@@ -431,6 +453,9 @@ async function assignReviewerSession({
   const cleanReviewId = String(reviewId || "").trim();
   const cleanFindingId = String(findingId || "").trim();
   const cleanReviewerUid = String(reviewerUid || "").trim();
+  const cleanRole = String(role || "").trim().toUpperCase();
+  const cleanReason = String(assignmentReason || "").trim();
+  const cleanIdemKey = String(idempotencyKey || "").trim();
 
   if (!cleanEditorUid) {
     throw makeAdjudicationError("UNAUTHENTICATED", "Verified editor Firebase Auth UID is required", 401);
@@ -440,6 +465,40 @@ async function assignReviewerSession({
   }
   if (!SAFE_ID_REGEX.test(cleanEditorUid)) {
     throw makeAdjudicationError("INVALID_EDITOR_UID", "Malformed editor UID", 400);
+  }
+  if (
+    !SAFE_ID_REGEX.test(cleanOwnerUid) ||
+    !SAFE_ID_REGEX.test(cleanReviewId) ||
+    !cleanFindingId ||
+    cleanFindingId.length > 128 ||
+    !SAFE_ID_REGEX.test(cleanReviewerUid)
+  ) {
+    throw makeAdjudicationError(
+      "INVALID_SESSION_PARAMETERS",
+      "Valid ownerUid, reviewId, findingId, and reviewerUid are required",
+      400
+    );
+  }
+  if (!["PRIMARY", "SECONDARY"].includes(cleanRole)) {
+    throw makeAdjudicationError("INVALID_REVIEWER_ROLE", "role must be PRIMARY or SECONDARY", 400);
+  }
+  if (cleanReason.length < 10 || cleanReason.length > 300) {
+    throw makeAdjudicationError(
+      "INVALID_ASSIGNMENT_REASON",
+      "assignmentReason must be between 10 and 300 characters",
+      400
+    );
+  }
+  if (cleanIdemKey && !SAFE_ID_REGEX.test(cleanIdemKey)) {
+    throw makeAdjudicationError("INVALID_IDEMPOTENCY_KEY", "Malformed assignment idempotencyKey", 400);
+  }
+  const resolvedTtlMs = ttlMs === undefined || ttlMs === null ? DEFAULT_SESSION_TTL_MS : Number(ttlMs);
+  if (!Number.isFinite(resolvedTtlMs) || resolvedTtlMs < MIN_SESSION_TTL_MS || resolvedTtlMs > MAX_SESSION_TTL_MS) {
+    throw makeAdjudicationError(
+      "INVALID_ASSIGNMENT_TTL",
+      `ttlMs must be between ${MIN_SESSION_TTL_MS}ms (15m) and ${MAX_SESSION_TTL_MS}ms (72h)`,
+      400
+    );
   }
   if (cleanEditorUid === cleanOwnerUid) {
     await recordAdjudicationAuditEvent({
@@ -460,8 +519,19 @@ async function assignReviewerSession({
       403
     );
   }
+  if (cleanReviewerUid === cleanOwnerUid) {
+    throw makeAdjudicationError(
+      "REVIEWER_INDEPENDENCE_VIOLATION",
+      "Manuscript owner cannot be issued a human adjudication reviewer session",
+      403
+    );
+  }
 
-  await store.runTransaction(async (tx) => {
+  const activeSlotId = `${cleanFindingId}_${cleanRole}`;
+  const reviewPath = `users/${cleanOwnerUid}/reviews/${cleanReviewId}`;
+
+  const issued = await store.runTransaction(async (tx) => {
+    // ALL Firestore transaction reads MUST execute before any writes
     const editorDoc = await tx.get(`editor_admins/${cleanEditorUid}`);
     if (!editorDoc || editorDoc.active !== true || editorDoc.canAssignReviewers !== true) {
       throw makeAdjudicationError(
@@ -470,40 +540,260 @@ async function assignReviewerSession({
         403
       );
     }
+
+    const editorRatePath = `rate_limits/editor_assign_${cleanEditorUid}`;
+    const editorRateDoc = await tx.get(editorRatePath);
+    const windowStartMs =
+      editorRateDoc && Number(editorRateDoc.windowStartMs || 0) > nowMs - RATE_LIMIT_WINDOW_MS
+        ? Number(editorRateDoc.windowStartMs)
+        : nowMs;
+    const currentEditorCount =
+      editorRateDoc && Number(editorRateDoc.windowStartMs || 0) === windowStartMs
+        ? Number(editorRateDoc.count || 0)
+        : 0;
+    if (currentEditorCount >= EDITOR_ASSIGN_RATE_LIMIT_MAX_PER_HOUR) {
+      throw makeAdjudicationError(
+        "EDITOR_ASSIGNMENT_RATE_LIMIT_EXCEEDED",
+        `Editor '${cleanEditorUid}' exceeded hourly assignment limit (${EDITOR_ASSIGN_RATE_LIMIT_MAX_PER_HOUR}/hr)`,
+        429
+      );
+    }
+
+    const idemPath = cleanIdemKey ? `${reviewPath}/assignment_idempotency/${cleanIdemKey}` : null;
+    const existingIdem = idemPath ? await tx.get(idemPath) : null;
+    if (existingIdem && existingIdem.responsePayload) {
+      return {
+        ...existingIdem.responsePayload,
+        idempotentReplay: true,
+      };
+    }
+
+    const quotaPath = `${reviewPath}/assignment_quotas/summary`;
+    const quotaDoc = await tx.get(quotaPath);
+    const totalAssignments = Number(quotaDoc?.totalAssignments || 0);
+    const perFindingSwaps = { ...(quotaDoc?.perFindingSwaps || {}) };
+    const currentFindingSwaps = Number(perFindingSwaps[cleanFindingId] || 0);
+    if (totalAssignments >= PER_REVIEW_MAX_ASSIGNMENTS) {
+      throw makeAdjudicationError(
+        "REVIEW_ASSIGNMENT_QUOTA_EXCEEDED",
+        `Review '${cleanReviewId}' reached maximum reviewer assignment quota (${PER_REVIEW_MAX_ASSIGNMENTS})`,
+        429
+      );
+    }
+    if (currentFindingSwaps >= PER_FINDING_MAX_SWAPS) {
+      throw makeAdjudicationError(
+        "FINDING_SWAP_QUOTA_EXCEEDED",
+        `Finding '${cleanFindingId}' exceeded maximum reviewer reassignment quota (${PER_FINDING_MAX_SWAPS})`,
+        429
+      );
+    }
+
+    const activeSlotPath = `${reviewPath}/active_reviewer_slots/${activeSlotId}`;
+    const activeSlotDoc = await tx.get(activeSlotPath);
+    if (
+      activeSlotDoc &&
+      activeSlotDoc.active === true &&
+      Number(activeSlotDoc.expiresAtMs || 0) > nowMs
+    ) {
+      throw makeAdjudicationError(
+        "ACTIVE_SESSION_ALREADY_EXISTS",
+        `An active ${cleanRole} reviewer session already exists for finding '${cleanFindingId}'; revoke or wait for expiration before reassigning`,
+        409
+      );
+    }
+
+    const reviewerDoc = await tx.get(`expert_reviewers/${cleanReviewerUid}`);
+    validateVerifiedReviewerDoc(reviewerDoc, cleanReviewerUid, `${cleanRole} reviewer`);
+
+    const reviewDoc = await tx.get(reviewPath);
+    if (!reviewDoc || reviewDoc.userId !== cleanOwnerUid) {
+      throw makeAdjudicationError("REVIEW_NOT_FOUND", `Review ${reviewPath} not found`, 404);
+    }
+
+    let manifestDomain = String(requiredDomain || "").trim();
+    if (!manifestDomain && reviewDoc.analysisManifestJson) {
+      try {
+        const parsedManifest = JSON.parse(String(reviewDoc.analysisManifestJson || "{}"));
+        manifestDomain = String(parsedManifest.domain || "").trim();
+      } catch {
+        manifestDomain = "";
+      }
+    }
+    if (manifestDomain) {
+      validateReviewerDomainCompatibility(reviewerDoc, manifestDomain, cleanReviewerUid, `${cleanRole} reviewer`);
+    }
+
+    let findings = [];
+    try {
+      findings = JSON.parse(String(reviewDoc.structuredFindingsJson || "[]"));
+    } catch {
+      findings = [];
+    }
+    if (!Array.isArray(findings) || !findings.some((f) => f && f.id === cleanFindingId)) {
+      throw makeAdjudicationError(
+        "FINDING_NOT_FOUND",
+        `Finding '${cleanFindingId}' not found in review '${cleanReviewId}'`,
+        404
+      );
+    }
+
+    const nextRevisionNumber = Number(reviewDoc.revisionNumber || 1) + 1;
+    const defaultAdjId = `adj_${cleanFindingId}_v${nextRevisionNumber}`;
+    const existingAdjudication = await tx.get(`${reviewPath}/human_adjudications/${defaultAdjId}`);
+    if (
+      cleanRole === "SECONDARY" &&
+      existingAdjudication &&
+      existingAdjudication.primaryReviewerUid &&
+      String(existingAdjudication.primaryReviewerUid) === cleanReviewerUid
+    ) {
+      throw makeAdjudicationError(
+        "REVIEWER_INDEPENDENCE_VIOLATION",
+        "Secondary reviewer session cannot be issued to the same individual as the primary reviewer",
+        403
+      );
+    }
+
+    // All reads complete — construct & commit writes atomically
+    const sessionId = `rsess_${crypto.randomBytes(12).toString("hex")}`;
+    const sessionNonce = crypto.randomBytes(16).toString("hex");
+    const expiresAtMs = nowMs + resolvedTtlMs;
+    const sessionPath = `${reviewPath}/reviewer_sessions/${sessionId}`;
+    const reviewerPseudonym = generateOpaqueAdjudicationTag();
+
+    const sessionRecord = {
+      sessionId,
+      ownerUid: cleanOwnerUid,
+      reviewId: cleanReviewId,
+      findingId: cleanFindingId,
+      activeSlotId,
+      reviewerUid: cleanReviewerUid,
+      reviewerPseudonym,
+      anonymityPolicy: REVIEWER_ANONYMITY_POLICY,
+      role: cleanRole,
+      requiredDomain: manifestDomain || "general",
+      assignmentReason: cleanReason,
+      issuedByUid: cleanEditorUid,
+      nonce: sessionNonce,
+      issuedAtMs: nowMs,
+      expiresAtMs,
+      used: false,
+      usedAtMs: null,
+      revoked: false,
+      revokedAtMs: null,
+      createdAt: new Date(nowMs),
+      expiresAt: new Date(expiresAtMs),
+    };
+
+    const newEditorHourlyCount = currentEditorCount + 1;
+    const alertsTriggered = [];
+
+    tx.set(editorRatePath, {
+      editorUid: cleanEditorUid,
+      windowStartMs,
+      count: newEditorHourlyCount,
+      updatedAt: new Date(nowMs),
+    });
+    tx.set(quotaPath, {
+      ownerUid: cleanOwnerUid,
+      reviewId: cleanReviewId,
+      totalAssignments: totalAssignments + 1,
+      perFindingSwaps,
+      updatedAt: new Date(nowMs),
+    });
+    tx.set(activeSlotPath, {
+      slotId: activeSlotId,
+      ownerUid: cleanOwnerUid,
+      reviewId: cleanReviewId,
+      findingId: cleanFindingId,
+      role: cleanRole,
+      sessionId,
+      assignedByEditorUid: cleanEditorUid,
+      active: true,
+      expiresAtMs,
+      updatedAt: new Date(nowMs),
+    });
+    tx.set(sessionPath, sessionRecord);
+
+    if (newEditorHourlyCount >= EDITOR_ASSIGN_ANOMALY_VOLUME_THRESHOLD) {
+      const volAlertId = `alert_vol_${cleanEditorUid}_${nowMs}_${crypto.randomBytes(4).toString("hex")}`;
+      alertsTriggered.push("HIGH_EDITOR_ASSIGNMENT_VOLUME");
+      tx.set(`security_alerts/${volAlertId}`, {
+        alertId: volAlertId,
+        alertType: "HIGH_EDITOR_ASSIGNMENT_VOLUME",
+        severity: "HIGH",
+        editorUid: cleanEditorUid,
+        ownerUid: cleanOwnerUid,
+        reviewId: cleanReviewId,
+        findingId: cleanFindingId,
+        hourlyCount: newEditorHourlyCount,
+        threshold: EDITOR_ASSIGN_ANOMALY_VOLUME_THRESHOLD,
+        createdAt: new Date(nowMs),
+        atMs: nowMs,
+      });
+    }
+    if (currentFindingSwaps >= 2) {
+      const swapAlertId = `alert_swap_${cleanReviewId}_${cleanFindingId}_${nowMs}_${crypto.randomBytes(4).toString("hex")}`;
+      alertsTriggered.push("REPEATED_REVIEWER_SWAPPING");
+      tx.set(`security_alerts/${swapAlertId}`, {
+        alertId: swapAlertId,
+        alertType: "REPEATED_REVIEWER_SWAPPING",
+        severity: "HIGH",
+        editorUid: cleanEditorUid,
+        ownerUid: cleanOwnerUid,
+        reviewId: cleanReviewId,
+        findingId: cleanFindingId,
+        swapCount: currentFindingSwaps,
+        createdAt: new Date(nowMs),
+        atMs: nowMs,
+      });
+    }
+
+    const issuedResponse = {
+      sessionId,
+      sessionPath,
+      nonce: sessionNonce,
+      expiresAtMs,
+      reviewerPseudonym,
+      assignmentReason: cleanReason,
+      alertsTriggered,
+      sessionRecord,
+    };
+
+    if (idemPath) {
+      tx.set(idemPath, {
+        idempotencyKey: cleanIdemKey,
+        editorUid: cleanEditorUid,
+        sessionId,
+        recordedAtMs: nowMs,
+        responsePayload: issuedResponse,
+      });
+    }
+
+    return issuedResponse;
   });
 
-  const issued = await issueReviewerSession({
-    store,
-    ownerUid: cleanOwnerUid,
-    reviewId: cleanReviewId,
-    findingId: cleanFindingId,
-    reviewerUid: cleanReviewerUid,
-    role,
-    issuedByUid: cleanEditorUid,
-    requiredDomain,
-    ttlMs,
-    nowMs,
-  });
-
-  await recordAdjudicationAuditEvent({
-    store,
-    ownerUid: cleanOwnerUid,
-    actorUid: cleanEditorUid,
-    reviewId: cleanReviewId,
-    findingId: cleanFindingId,
-    sessionId: issued.sessionId,
-    eventType: "REVIEWER_SESSION_ASSIGNED",
-    outcome: "ASSIGNED",
-    code: "OK",
-    detail: `Assigned ${String(role || "").toUpperCase()} reviewer (${issued.reviewerPseudonym})`,
-    nowMs,
-  });
+  if (!issued.idempotentReplay) {
+    await recordAdjudicationAuditEvent({
+      store,
+      ownerUid: cleanOwnerUid,
+      actorUid: cleanEditorUid,
+      reviewId: cleanReviewId,
+      findingId: cleanFindingId,
+      sessionId: issued.sessionId,
+      eventType: "REVIEWER_SESSION_ASSIGNED",
+      outcome: "ASSIGNED",
+      code: "OK",
+      detail: `Assigned ${cleanRole} reviewer slot for finding ${cleanFindingId}`,
+      nowMs,
+    });
+  }
 
   return issued;
 }
 
 /**
  * Protected editor/admin revocation of an unused reviewer session (`revokeReviewerSession`).
+ * Releases the active slot for `(findingId, role)` and records swap count for anomaly alerting.
  */
 async function revokeReviewerSession({
   store,
@@ -519,6 +809,7 @@ async function revokeReviewerSession({
   const cleanOwnerUid = String(ownerUid || "").trim();
   const cleanReviewId = String(reviewId || "").trim();
   const cleanSessionId = String(sessionId || "").trim();
+  const cleanReason = String(reason || "").trim();
 
   if (!cleanEditorUid) {
     throw makeAdjudicationError("UNAUTHENTICATED", "Verified editor Firebase Auth UID is required", 401);
@@ -533,6 +824,11 @@ async function revokeReviewerSession({
   ) {
     throw makeAdjudicationError("INVALID_REVOCATION_PARAMETERS", "Valid ownerUid, reviewId, and sessionId are required", 400);
   }
+  if (cleanReason.length < 5 || cleanReason.length > 300) {
+    throw makeAdjudicationError("INVALID_REVOCATION_REASON", "Revocation reason must be between 5 and 300 characters", 400);
+  }
+
+  const reviewPath = `users/${cleanOwnerUid}/reviews/${cleanReviewId}`;
 
   const result = await store.runTransaction(async (tx) => {
     const editorDoc = await tx.get(`editor_admins/${cleanEditorUid}`);
@@ -543,7 +839,7 @@ async function revokeReviewerSession({
         403
       );
     }
-    const sessionPath = `users/${cleanOwnerUid}/reviews/${cleanReviewId}/reviewer_sessions/${cleanSessionId}`;
+    const sessionPath = `${reviewPath}/reviewer_sessions/${cleanSessionId}`;
     const sessionDoc = await tx.get(sessionPath);
     if (!sessionDoc) {
       throw makeAdjudicationError("SESSION_NOT_FOUND", `Session '${cleanSessionId}' not found`, 404);
@@ -551,17 +847,71 @@ async function revokeReviewerSession({
     if (sessionDoc.used === true) {
       throw makeAdjudicationError("SESSION_ALREADY_CONSUMED", `Session '${cleanSessionId}' was already consumed`, 409);
     }
+    if (sessionDoc.revoked === true) {
+      return {
+        sessionId: cleanSessionId,
+        sessionPath,
+        revoked: true,
+        revokedAtMs: Number(sessionDoc.revokedAtMs || nowMs),
+        alreadyRevoked: true,
+      };
+    }
+
+    const slotId = sessionDoc.activeSlotId || `${sessionDoc.findingId}_${sessionDoc.role}`;
+    const activeSlotPath = `${reviewPath}/active_reviewer_slots/${slotId}`;
+    const activeSlotDoc = await tx.get(activeSlotPath);
+    const quotaPath = `${reviewPath}/assignment_quotas/summary`;
+    const quotaDoc = await tx.get(quotaPath);
+
+    // All reads complete — commit revocation, release active slot, and increment swap counter
     tx.update(sessionPath, {
       revoked: true,
       revokedAtMs: nowMs,
       revokedByUid: cleanEditorUid,
-      revocationReason: String(reason || "").slice(0, 300),
+      revocationReason: cleanReason,
     });
+    if (activeSlotDoc && activeSlotDoc.sessionId === cleanSessionId) {
+      tx.set(activeSlotPath, {
+        ...activeSlotDoc,
+        active: false,
+        releasedAtMs: nowMs,
+        releasedReason: "REVOKED",
+        updatedAt: new Date(nowMs),
+      });
+    }
+    const perFindingSwaps = { ...(quotaDoc?.perFindingSwaps || {}) };
+    const nextSwapCount = Number(perFindingSwaps[sessionDoc.findingId] || 0) + 1;
+    perFindingSwaps[sessionDoc.findingId] = nextSwapCount;
+    tx.set(quotaPath, {
+      ownerUid: cleanOwnerUid,
+      reviewId: cleanReviewId,
+      totalAssignments: Number(quotaDoc?.totalAssignments || 0),
+      perFindingSwaps,
+      updatedAt: new Date(nowMs),
+    });
+
+    if (nextSwapCount >= 2) {
+      const swapAlertId = `alert_swap_${cleanReviewId}_${sessionDoc.findingId}_${nowMs}_${crypto.randomBytes(4).toString("hex")}`;
+      tx.set(`security_alerts/${swapAlertId}`, {
+        alertId: swapAlertId,
+        alertType: "REPEATED_REVIEWER_SWAPPING",
+        severity: "HIGH",
+        editorUid: cleanEditorUid,
+        ownerUid: cleanOwnerUid,
+        reviewId: cleanReviewId,
+        findingId: sessionDoc.findingId,
+        swapCount: nextSwapCount,
+        createdAt: new Date(nowMs),
+        atMs: nowMs,
+      });
+    }
+
     return {
       sessionId: cleanSessionId,
       sessionPath,
       revoked: true,
       revokedAtMs: nowMs,
+      findingSwapCount: nextSwapCount,
     };
   });
 
@@ -574,7 +924,7 @@ async function revokeReviewerSession({
     eventType: "REVIEWER_SESSION_REVOKED",
     outcome: "REVOKED",
     code: "OK",
-    detail: `Reviewer session revoked: ${String(reason || "").slice(0, 160)}`,
+    detail: `Reviewer session revoked: ${cleanReason.slice(0, 160)}`,
     nowMs,
   });
 
@@ -1011,6 +1361,10 @@ async function submitServerHumanAdjudication({
         );
       }
 
+      const activeSlotId = session.activeSlotId || `${cleanFindingId}_${session.role}`;
+      const activeSlotPath = `${reviewPath}/active_reviewer_slots/${activeSlotId}`;
+      const activeSlotDoc = await tx.get(activeSlotPath);
+
       // 4. Verify authenticated reviewer's immutable expert_reviewers credential + specialty compatibility
       const actorReviewerDoc = await tx.get(`expert_reviewers/${cleanActorUid}`);
       validateVerifiedReviewerDoc(actorReviewerDoc, cleanActorUid, `${session.role} reviewer`);
@@ -1087,11 +1441,7 @@ async function submitServerHumanAdjudication({
             409
           );
         }
-        const primaryPseudonym = computeReviewerPseudonym({
-          reviewId: cleanReviewId,
-          reviewerUid: cleanActorUid,
-          role: "PRIMARY",
-        });
+        const primaryPseudonym = generateOpaqueAdjudicationTag();
         const redactedPrimaryRationale = sanitizeOwnerVisibleRationale(cleanRationale, [cleanActorUid]);
         const pendingRecord = {
           adjudicationId: resolvedAdjudicationId,
@@ -1113,6 +1463,7 @@ async function submitServerHumanAdjudication({
           secondApproved: false,
           disagreementResolved: false,
           policyDecision,
+          anonymityPolicy: REVIEWER_ANONYMITY_POLICY,
           anonymityPreservedPostPublication: true,
           retentionPolicyId: REVIEWER_GOVERNANCE_RETENTION_POLICY_ID,
           retentionDays: REVIEWER_GOVERNANCE_RETENTION_DAYS,
@@ -1136,6 +1487,7 @@ async function submitServerHumanAdjudication({
           disagreementResolved: false,
           redactedRationale: redactedPrimaryRationale,
           policyDecision,
+          anonymityPolicy: REVIEWER_ANONYMITY_POLICY,
           anonymityPreservedPostPublication: true,
           serverVerifiedRecord: true,
           createdAt: new Date(nowMs),
@@ -1154,7 +1506,7 @@ async function submitServerHumanAdjudication({
           adjudicationRecord: pendingRecord,
           redactedAdjudicationRecord: redactedPendingRecord,
         };
-        // All reads completed; commit rate limit, nonce, single-use session, pending record, redacted owner summary, and idempotency atomically
+        // All reads completed; commit rate limit, nonce, single-use session, active slot release, pending record, redacted owner summary, and idempotency atomically
         tx.set(rateLimitPath, {
           actorUid: cleanActorUid,
           windowStartMs,
@@ -1175,6 +1527,15 @@ async function submitServerHumanAdjudication({
           usedByActorUid: cleanActorUid,
           adjudicationId: resolvedAdjudicationId,
         });
+        if (activeSlotDoc && activeSlotDoc.sessionId === cleanSessionId) {
+          tx.set(activeSlotPath, {
+            ...activeSlotDoc,
+            active: false,
+            releasedAtMs: nowMs,
+            releasedReason: "CONSUMED",
+            updatedAt: new Date(nowMs),
+          });
+        }
         tx.set(adjudicationPath, pendingRecord);
         tx.set(redactedAdjudicationPath, redactedPendingRecord);
         tx.set(idemPath, {
@@ -1226,18 +1587,9 @@ async function submitServerHumanAdjudication({
         combinedRationale = `${primaryRationale} | Secondary (${secondUid}): ${cleanRationale}`;
       }
 
-      const primaryPseudonym = computeReviewerPseudonym({
-        reviewId: cleanReviewId,
-        reviewerUid: primaryUid,
-        role: "PRIMARY",
-      });
-      const secondaryPseudonym = secondUid
-        ? computeReviewerPseudonym({
-            reviewId: cleanReviewId,
-            reviewerUid: secondUid,
-            role: "SECONDARY",
-          })
-        : null;
+      // Fresh opaque random per-adjudication tags prevent correlation across findings, revisions, appeals, or roles
+      const primaryPseudonym = generateOpaqueAdjudicationTag();
+      const secondaryPseudonym = secondUid ? generateOpaqueAdjudicationTag() : null;
       const redactedCombinedRationale = sanitizeOwnerVisibleRationale(
         secondUid
           ? `${primaryRationale} | Secondary (${secondaryPseudonym}): ${cleanRationale}`
@@ -1255,7 +1607,7 @@ async function submitServerHumanAdjudication({
         nowMs,
       });
 
-      // All Firestore transaction reads are now complete; consume rate limit, nonce, and single-use session atomically
+      // All Firestore transaction reads are now complete; consume rate limit, nonce, single-use session, and release active slot atomically
       tx.set(rateLimitPath, {
         actorUid: cleanActorUid,
         windowStartMs,
@@ -1276,6 +1628,15 @@ async function submitServerHumanAdjudication({
         usedByActorUid: cleanActorUid,
         adjudicationId: resolvedAdjudicationId,
       });
+      if (activeSlotDoc && activeSlotDoc.sessionId === cleanSessionId) {
+        tx.set(activeSlotPath, {
+          ...activeSlotDoc,
+          active: false,
+          releasedAtMs: nowMs,
+          releasedReason: "CONSUMED",
+          updatedAt: new Date(nowMs),
+        });
+      }
 
       const priorAttestationSha256 = priorReview.serverAttestationJson
         ? sha256Hex(String(priorReview.serverAttestationJson))
@@ -1445,6 +1806,7 @@ async function submitServerHumanAdjudication({
         humanAttestationSha256,
         policyDecision,
         benchmarkReceiptSha256: benchmarkCheck.benchmarkReportSha256 || null,
+        anonymityPolicy: REVIEWER_ANONYMITY_POLICY,
         anonymityPreservedPostPublication: true,
         serverVerifiedRecord: true,
         createdAt: finalizedAdjudicationRecord.createdAt,
@@ -1646,6 +2008,7 @@ module.exports = {
   assignReviewerSession,
   revokeReviewerSession,
   submitAdjudicationAppealOrCorrection,
+  generateOpaqueAdjudicationTag,
   computeReviewerPseudonym,
   sanitizeOwnerVisibleRationale,
   validateReviewerDomainCompatibility,
@@ -1656,4 +2019,11 @@ module.exports = {
   HUMAN_QUORUM_POLICY_VERSION,
   REVIEWER_GOVERNANCE_RETENTION_POLICY_ID,
   REVIEWER_GOVERNANCE_RETENTION_DAYS,
+  REVIEWER_ANONYMITY_POLICY,
+  EDITOR_ASSIGN_RATE_LIMIT_MAX_PER_HOUR,
+  EDITOR_ASSIGN_ANOMALY_VOLUME_THRESHOLD,
+  PER_REVIEW_MAX_ASSIGNMENTS,
+  PER_FINDING_MAX_SWAPS,
+  MIN_SESSION_TTL_MS,
+  MAX_SESSION_TTL_MS,
 };

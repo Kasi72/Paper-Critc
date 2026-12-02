@@ -536,13 +536,20 @@ function validateCanonicalReviewBeforeSigning({
   }
   if (coverage) {
     const label = String(coverage.standardizedLabel || "");
+    const omittedVisual = Number(
+      coverage.visualAndSupplementaryCoverage?.totalOmittedVisualAndSupplementaryItems || 0
+    );
     const hasCap =
       Boolean(coverage.extractionCapApplied) ||
       Boolean(coverage.claimCapApplied) ||
       Number(coverage.pagesOmitted || 0) > 0 ||
-      Number(coverage.claimsSkipped || 0) > 0;
-    if (hasCap && /complete/i.test(label)) {
-      errors.push("Coverage label cannot claim 'Complete' when extraction/claim caps or omitted pages exist.");
+      Number(coverage.claimsSkipped || 0) > 0 ||
+      omittedVisual > 0;
+    if (hasCap && /complete/i.test(label) && !/completeness\s+withheld/i.test(label)) {
+      errors.push("Coverage label cannot claim 'Complete' when extraction/claim caps, omitted pages, or omitted visual/supplementary items exist.");
+    }
+    if (omittedVisual > 0 && coverage.completenessAbstentionRequired !== true) {
+      errors.push("Coverage must set completenessAbstentionRequired=true whenever visual or supplementary items are omitted.");
     }
     if (!hasVerifiedVision && coverage.pdfPagesAnalyzed !== null && coverage.pdfPagesAnalyzed !== undefined) {
       errors.push("Coverage pdfPagesAnalyzed must be null when no PDF vision manifest was supplied.");

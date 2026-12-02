@@ -477,9 +477,80 @@ exports.getAttestationPublicKeys = onRequest(
   }
 );
 
+const MAX_ASSIGN_REVOKE_BODY_BYTES = 16 * 1024;
+const MAX_ADJUDICATION_BODY_BYTES = 64 * 1024;
+
+function enforceRequestBodyLimits(req, res, { maxBytes, fieldMaxLengths = {} }) {
+  const contentLengthHeader =
+    (typeof req.get === "function" ? req.get("Content-Length") : null) ||
+    req.headers?.["content-length"] ||
+    req.headers?.["Content-Length"];
+  if (contentLengthHeader !== undefined && contentLengthHeader !== null && String(contentLengthHeader).trim() !== "") {
+    const declaredBytes = Number(contentLengthHeader);
+    if (Number.isFinite(declaredBytes) && declaredBytes > maxBytes) {
+      res.status(413).json({
+        error: "PAYLOAD_TOO_LARGE",
+        message: `Request body exceeds maximum allowed size (${maxBytes} bytes)`,
+      });
+      return false;
+    }
+  }
+  let bodyBytes = 0;
+  if (Buffer.isBuffer(req.rawBody)) {
+    bodyBytes = req.rawBody.length;
+  } else if (typeof req.rawBody === "string") {
+    bodyBytes = Buffer.byteLength(req.rawBody, "utf8");
+  } else if (req.body && typeof req.body === "object") {
+    try {
+      bodyBytes = Buffer.byteLength(JSON.stringify(req.body), "utf8");
+    } catch {
+      bodyBytes = maxBytes + 1;
+    }
+  }
+  if (bodyBytes > maxBytes) {
+    res.status(413).json({
+      error: "PAYLOAD_TOO_LARGE",
+      message: `Request body (${bodyBytes} bytes) exceeds maximum allowed size (${maxBytes} bytes)`,
+    });
+    return false;
+  }
+  const body = req.body && typeof req.body === "object" ? req.body : {};
+  for (const [field, maxLen] of Object.entries(fieldMaxLengths)) {
+    if (body[field] !== undefined && body[field] !== null) {
+      if (typeof body[field] !== "string" || body[field].length > maxLen) {
+        res.status(400).json({
+          error: "FIELD_TOO_LONG",
+          message: `Field '${field}' must be a string of at most ${maxLen} characters`,
+        });
+        return false;
+      }
+    }
+  }
+  return true;
+}
+
 async function handleSubmitHumanAdjudicationHttp(req, res, deps = {}) {
   if (req.method !== "POST") {
     res.status(405).json({ error: "METHOD_NOT_ALLOWED", message: "Only POST is permitted" });
+    return;
+  }
+  if (
+    !enforceRequestBodyLimits(req, res, {
+      maxBytes: MAX_ADJUDICATION_BODY_BYTES,
+      fieldMaxLengths: {
+        ownerUid: 128,
+        userId: 128,
+        reviewId: 128,
+        findingId: 128,
+        adjudicationId: 128,
+        sessionId: 128,
+        nonce: 128,
+        idempotencyKey: 128,
+        benchmarkValidationId: 128,
+        humanRationale: 4000,
+      },
+    })
+  ) {
     return;
   }
 
@@ -669,6 +740,24 @@ async function handleAssignReviewerSessionHttp(req, res, deps = {}) {
     res.status(405).json({ error: "METHOD_NOT_ALLOWED" });
     return;
   }
+  if (
+    !enforceRequestBodyLimits(req, res, {
+      maxBytes: MAX_ASSIGN_REVOKE_BODY_BYTES,
+      fieldMaxLengths: {
+        ownerUid: 128,
+        userId: 128,
+        reviewId: 128,
+        findingId: 128,
+        reviewerUid: 128,
+        role: 32,
+        requiredDomain: 128,
+        assignmentReason: 300,
+        idempotencyKey: 128,
+      },
+    })
+  ) {
+    return;
+  }
 
   const body = req.body && typeof req.body === "object" ? req.body : {};
   const ownerUid = String(body.ownerUid || body.userId || "").trim();
@@ -745,6 +834,8 @@ async function handleAssignReviewerSessionHttp(req, res, deps = {}) {
       reviewerUid: body.reviewerUid,
       role: body.role,
       requiredDomain: body.requiredDomain || "",
+      assignmentReason: body.assignmentReason || "",
+      idempotencyKey: body.idempotencyKey || "",
       ttlMs: body.ttlMs,
       nowMs,
     });
@@ -764,6 +855,20 @@ async function handleAssignReviewerSessionHttp(req, res, deps = {}) {
 async function handleRevokeReviewerSessionHttp(req, res, deps = {}) {
   if (req.method !== "POST") {
     res.status(405).json({ error: "METHOD_NOT_ALLOWED" });
+    return;
+  }
+  if (
+    !enforceRequestBodyLimits(req, res, {
+      maxBytes: MAX_ASSIGN_REVOKE_BODY_BYTES,
+      fieldMaxLengths: {
+        ownerUid: 128,
+        userId: 128,
+        reviewId: 128,
+        sessionId: 128,
+        reason: 300,
+      },
+    })
+  ) {
     return;
   }
 

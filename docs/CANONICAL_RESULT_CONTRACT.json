@@ -1,0 +1,78 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "title": "Paper Critic Canonical Result Contract v1",
+  "contractVersion": "paper-critic-result-contract-v1",
+  "description": "Shared canonical schema separating unverified client preview drafts (CLIENT_DRAFT) from server-authoritative screening receipts (SCREENING_SIGNAL / AI_PROVISIONAL_SERVER_RECEIPT) and server-attested human-calibrated dossiers (EXPERT_CALIBRATED).",
+  "scoreStatuses": {
+    "NOT_ASSESSED": {
+      "writer": ["CLIENT", "SERVER"],
+      "calibratedScoreValueAllowed": false,
+      "numericAxesAllowed": false
+    },
+    "SCREENING_SIGNAL": {
+      "writer": ["CLIENT", "SERVER"],
+      "calibratedScoreValueAllowed": false,
+      "numericAxesAllowed": false
+    },
+    "CLIENT_DRAFT": {
+      "writer": ["CLIENT"],
+      "calibratedScoreValueAllowed": false,
+      "numericAxesAllowed": true,
+      "serverAttestationRequired": false,
+      "serverAttestationForbidden": true,
+      "requiredScoreProvenanceFields": [
+        "providerRoute",
+        "modelId",
+        "promptVersion",
+        "sourceResponseSha256",
+        "engineManifestSha256",
+        "serverVerified"
+      ]
+    },
+    "AI_PROVISIONAL_SERVER_RECEIPT": {
+      "writer": ["SERVER"],
+      "calibratedScoreValueAllowed": false,
+      "numericAxesAllowed": true,
+      "serverAttestationRequired": true
+    },
+    "EXPERT_CALIBRATED": {
+      "writer": ["SERVER"],
+      "calibratedScoreValueAllowed": true,
+      "numericAxesAllowed": true,
+      "serverAttestationRequired": true,
+      "humanQuorumRequired": true,
+      "externalBenchmarkReceiptRequired": true
+    }
+  },
+  "statisticalMethodUseStates": {
+    "METHOD_PLANNED": "Specified in Methods without a linked quantitative Results output; not execution-reproduced.",
+    "METHOD_EXECUTED_REPORTED": "Reported as executed in Methods prose; not execution-reproduced.",
+    "METHOD_RESULT_LINKED": "Specified in Methods with linked Results context; not execution-reproduced.",
+    "METHOD_RESULT_RECONSTRUCTED": "Text-visible expression located and bounded arithmetic reconstruction passed; model specification and execution NOT reproduced.",
+    "METHOD_EXECUTION_REPRODUCED": "Reserved exclusively for reproducible code/data sandbox execution or human-confirmed source audit.",
+    "METHOD_MENTION_ONLY": "Mentioned only in Abstract/Background/Discussion summary prose; Abstract is summary-only.",
+    "METHOD_UNSUPPORTED_NOT_ASSESSED": "Model-dependent method outside bounded arithmetic reconstruction scope.",
+    "METHOD_UNKNOWN": "Detected in unclassified body text, Results without Methods specification, or unrecognized estimator outside verified ontology."
+  },
+  "requiredPerMethodBooleans": [
+    "textLocated",
+    "numericReconstructionPassed",
+    "modelSpecificationVerified",
+    "executionReproduced"
+  ],
+  "visualAndSupplementaryCoverageDomains": [
+    "tables",
+    "figures",
+    "equations",
+    "supplements",
+    "appendices"
+  ],
+  "manifestProvenanceFields": [
+    "canonicalContractVersion",
+    "providerRoute",
+    "modelId",
+    "promptVersion",
+    "engineManifestSha256",
+    "sourceCommit"
+  ]
+}

@@ -387,7 +387,19 @@ test("Strict schema & attestation trust boundary: rejects unattested VERIFIED/AD
   await assertFails(attestedRef.update({ serverAttestationJson: "", updatedAt: new Date(Date.now() - 100) }));
   await assertFails(attestedRef.update({ validationStatus: "PROVISIONAL", updatedAt: new Date(Date.now() - 100) }));
 
-  // 1. Reject non-zero client scores when scoreStatus is SCREENING_SIGNAL (and allow valid AI_PROVISIONAL with exact weighted composite)
+  // 1. Reject non-zero client scores when scoreStatus is SCREENING_SIGNAL, reject client writes of AI_PROVISIONAL / AI_PROVISIONAL_SERVER_RECEIPT / EXPERT_CALIBRATED, and allow valid CLIENT_DRAFT with cryptographic scoreProvenanceJson
+  const validClientDraftProvenance = JSON.stringify({
+    schema: "paper_critic_score_provenance_v1",
+    canonicalContractVersion: "paper-critic-result-contract-v1",
+    scoreTier: "CLIENT_DRAFT",
+    providerRoute: "FirebaseAI",
+    modelId: "gemini-2.5-pro",
+    promptVersion: "v8-client-preview",
+    sourceResponseSha256: "a".repeat(64),
+    engineManifestSha256: "b".repeat(64),
+    sourceCommit: "android-client-preview",
+    serverVerified: false,
+  });
   await assertFails(
     reviewsCol.doc("bad_client_nonzero_rubric").set(
       buildFullV5ReviewPayload(ALICE_UID, created, {
@@ -401,10 +413,49 @@ test("Strict schema & attestation trust boundary: rejects unattested VERIFIED/AD
       })
     )
   );
+  // Reject client writes claiming server-authoritative AI_PROVISIONAL, AI_PROVISIONAL_SERVER_RECEIPT, or EXPERT_CALIBRATED
+  for (const forbiddenStatus of ["AI_PROVISIONAL", "AI_PROVISIONAL_SERVER_RECEIPT", "EXPERT_CALIBRATED"]) {
+    await assertFails(
+      reviewsCol.doc(`bad_client_${forbiddenStatus.toLowerCase()}`).set(
+        buildFullV5ReviewPayload(ALICE_UID, created, {
+          scoreStatus: forbiddenStatus,
+          methodologyScore: 6,
+          significanceScore: 8,
+          clarityScore: 7,
+          originalityScore: 7,
+          mathRigorScore: 5,
+          reproducibilityScore: 4,
+          credibilityScore: 64,
+          scoreValue: null,
+          compositeScore: null,
+          scoreProvenanceJson: validClientDraftProvenance,
+        })
+      )
+    );
+  }
+  // Allow valid CLIENT_DRAFT with cryptographic provenance and null calibrated fields
   await assertSucceeds(
-    reviewsCol.doc("ok_client_ai_provisional").set(
+    reviewsCol.doc("ok_client_draft").set(
       buildFullV5ReviewPayload(ALICE_UID, created, {
-        scoreStatus: "AI_PROVISIONAL",
+        scoreStatus: "CLIENT_DRAFT",
+        methodologyScore: 6,
+        significanceScore: 8,
+        clarityScore: 7,
+        originalityScore: 7,
+        mathRigorScore: 5,
+        reproducibilityScore: 4,
+        credibilityScore: 64,
+        scoreValue: null,
+        compositeScore: null,
+        scoreProvenanceJson: validClientDraftProvenance,
+      })
+    )
+  );
+  // Reject CLIENT_DRAFT without scoreProvenanceJson or with serverVerified:true
+  await assertFails(
+    reviewsCol.doc("bad_client_draft_no_provenance").set(
+      buildFullV5ReviewPayload(ALICE_UID, created, {
+        scoreStatus: "CLIENT_DRAFT",
         methodologyScore: 6,
         significanceScore: 8,
         clarityScore: 7,
@@ -417,11 +468,28 @@ test("Strict schema & attestation trust boundary: rejects unattested VERIFIED/AD
       })
     )
   );
-  // Reject AI_PROVISIONAL if client populates calibrated scoreValue or compositeScore
   await assertFails(
-    reviewsCol.doc("bad_ai_provisional_calibrated_fields").set(
+    reviewsCol.doc("bad_client_draft_spoofed_server_verified").set(
       buildFullV5ReviewPayload(ALICE_UID, created, {
-        scoreStatus: "AI_PROVISIONAL",
+        scoreStatus: "CLIENT_DRAFT",
+        methodologyScore: 6,
+        significanceScore: 8,
+        clarityScore: 7,
+        originalityScore: 7,
+        mathRigorScore: 5,
+        reproducibilityScore: 4,
+        credibilityScore: 64,
+        scoreValue: null,
+        compositeScore: null,
+        scoreProvenanceJson: validClientDraftProvenance.replace('"serverVerified":false', '"serverVerified":true'),
+      })
+    )
+  );
+  // Reject CLIENT_DRAFT if client populates calibrated scoreValue or compositeScore
+  await assertFails(
+    reviewsCol.doc("bad_client_draft_calibrated_fields").set(
+      buildFullV5ReviewPayload(ALICE_UID, created, {
+        scoreStatus: "CLIENT_DRAFT",
         methodologyScore: 6,
         significanceScore: 8,
         clarityScore: 7,
@@ -431,14 +499,15 @@ test("Strict schema & attestation trust boundary: rejects unattested VERIFIED/AD
         credibilityScore: 64,
         scoreValue: 64,
         compositeScore: 64,
+        scoreProvenanceJson: validClientDraftProvenance,
       })
     )
   );
-  // Reject AI_PROVISIONAL when credibilityScore does not match weighted 6-axis composite
+  // Reject CLIENT_DRAFT when credibilityScore does not match weighted 6-axis composite
   await assertFails(
-    reviewsCol.doc("bad_ai_provisional_wrong_composite").set(
+    reviewsCol.doc("bad_client_draft_wrong_composite").set(
       buildFullV5ReviewPayload(ALICE_UID, created, {
-        scoreStatus: "AI_PROVISIONAL",
+        scoreStatus: "CLIENT_DRAFT",
         methodologyScore: 6,
         significanceScore: 8,
         clarityScore: 7,
@@ -448,6 +517,7 @@ test("Strict schema & attestation trust boundary: rejects unattested VERIFIED/AD
         credibilityScore: 92,
         scoreValue: null,
         compositeScore: null,
+        scoreProvenanceJson: validClientDraftProvenance,
       })
     )
   );
@@ -1251,7 +1321,29 @@ test("Referee provenance, manifest, abstention, auditCommitment immutability, an
     await ctx.firestore()
       .collection("users").doc(ALICE_UID)
       .collection("adjudication_audit_events").doc("evt_srv_1")
-      .set({ eventId: "evt_srv_1", ownerUid: ALICE_UID, actorPseudonym: "REV-a1b2c3d4" });
+      .set({ eventId: "evt_srv_1", ownerUid: ALICE_UID, eventType: "HUMAN_ADJUDICATION_SUBMITTED" });
+    await ctx.firestore()
+      .collection("users").doc(ALICE_UID)
+      .collection("adjudication_audit_events").doc("evt_srv_leaked_pseudonym")
+      .set({ eventId: "evt_srv_leaked_pseudonym", ownerUid: ALICE_UID, actorPseudonym: "REV-a1b2c3d4" });
+    await ctx.firestore()
+      .collection("users").doc(ALICE_UID)
+      .collection("reviews").doc("rev_bounded_med_01")
+      .collection("assignment_quotas").doc("finding_F-01")
+      .set({ swapCount: 1, totalAssignments: 2 });
+    await ctx.firestore()
+      .collection("users").doc(ALICE_UID)
+      .collection("reviews").doc("rev_bounded_med_01")
+      .collection("assignment_idempotency").doc("idem_1")
+      .set({ sessionId: "rsess_srv_1" });
+    await ctx.firestore()
+      .collection("users").doc(ALICE_UID)
+      .collection("reviews").doc("rev_bounded_med_01")
+      .collection("active_reviewer_slots").doc("F-01_PRIMARY")
+      .set({ sessionId: "rsess_srv_1", reviewerUid: BOB_UID });
+    await ctx.firestore()
+      .collection("security_alerts").doc("alert_srv_1")
+      .set({ alertType: "REPEATED_REVIEWER_SWAPPING", severity: "HIGH" });
     await ctx.firestore()
       .collection("benchmark_validations").doc("bench_srv_1")
       .set({ active: true, domain: "psychiatry", heldOutStatus: "BLINDED_HELD_OUT_VERIFIED" });
@@ -1274,12 +1366,23 @@ test("Referee provenance, manifest, abstention, auditCommitment immutability, an
   await assertFails(
     bobDb.collection("users").doc(ALICE_UID).collection("reviews").doc("rev_bounded_med_01").collection("redacted_adjudications").doc("adj_srv_redacted_1").get()
   );
+  // Owner can read redacted adjudication_audit_events without actorPseudonym, but any doc leaking actorPseudonym is DENIED
   await assertSucceeds(
     aliceDb.collection("users").doc(ALICE_UID).collection("adjudication_audit_events").doc("evt_srv_1").get()
   );
   await assertFails(
+    aliceDb.collection("users").doc(ALICE_UID).collection("adjudication_audit_events").doc("evt_srv_leaked_pseudonym").get()
+  );
+  await assertFails(
     bobDb.collection("users").doc(ALICE_UID).collection("adjudication_audit_events").doc("evt_srv_1").get()
   );
+  // Server-only editor quota, idempotency, active slot, and security alert collections are strictly denied to all clients
+  await assertFails(boundedMedicalRef.collection("assignment_quotas").doc("finding_F-01").get());
+  await assertFails(boundedMedicalRef.collection("assignment_quotas").doc("finding_F-01").set({ swapCount: 0 }));
+  await assertFails(boundedMedicalRef.collection("assignment_idempotency").doc("idem_1").get());
+  await assertFails(boundedMedicalRef.collection("active_reviewer_slots").doc("F-01_PRIMARY").get());
+  await assertFails(aliceDb.collection("security_alerts").doc("alert_srv_1").get());
+  await assertFails(bobDb.collection("security_alerts").doc("alert_srv_1").set({ alertType: "FAKE" }));
   // P1: Benchmark validation metadata is strictly server-only (client reads denied)
   await assertFails(aliceDb.collection("benchmark_validations").doc("bench_srv_1").get());
   await assertFails(bobDb.collection("benchmark_validations").doc("bench_srv_1").get());

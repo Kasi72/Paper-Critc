@@ -706,7 +706,9 @@ object PdfReportExporter {
     val rubric = review.toRubric()
     val resolvedScoreStatus = PaperReviewRubric.resolveScoreStatus(review)
     val scoreSummary = when {
-      rubric.isAssessed && resolvedScoreStatus == ScoreStatus.AI_PROVISIONAL ->
+      rubric.isAssessed && resolvedScoreStatus == ScoreStatus.CLIENT_DRAFT ->
+        "Client Draft Score (Unverified): ${rubric.overallCredibilityScore}/100"
+      rubric.isAssessed && resolvedScoreStatus.isProvisionalOrDraft() ->
         "AI Provisional Score: ${rubric.overallCredibilityScore}/100"
       rubric.isAssessed -> "Weighted Score: ${rubric.overallCredibilityScore}/100"
       resolvedScoreStatus == ScoreStatus.SCREENING_SIGNAL -> "Score: Withheld (Automated Screening Only)"
@@ -1805,7 +1807,8 @@ object PdfReportExporter {
     val subScoreText = when {
       !rubric.isAssessed && resolvedScoreStatus == ScoreStatus.SCREENING_SIGNAL -> "SCREENING ONLY"
       !rubric.isAssessed -> "NOT ASSESSED"
-      resolvedScoreStatus == ScoreStatus.AI_PROVISIONAL || isProvisionalVerdict -> "/ 100 PROVISIONAL"
+      resolvedScoreStatus == ScoreStatus.CLIENT_DRAFT -> "/ 100 CLIENT DRAFT"
+      resolvedScoreStatus.isProvisionalOrDraft() || isProvisionalVerdict -> "/ 100 PROVISIONAL"
       else -> "/ 100 WEIGHTED"
     }
     val subW = scoreSubPaint.measureText(subScoreText)
@@ -2127,7 +2130,9 @@ object PdfReportExporter {
       rubricTop + 17.5f,
       subHeaderTitlePaint
     )
-    val confRight = if (rubric.isAssessed && resolvedScoreStatus == ScoreStatus.AI_PROVISIONAL) {
+    val confRight = if (rubric.isAssessed && resolvedScoreStatus == ScoreStatus.CLIENT_DRAFT) {
+      "CLIENT DRAFT: $authoritativeScore/100  •  SCI ${rubric.refereeConfidence}/5  •  EXT $authoritativeExtractionConf/5"
+    } else if (rubric.isAssessed && resolvedScoreStatus.isProvisionalOrDraft()) {
       "PROVISIONAL: $authoritativeScore/100  •  SCI ${rubric.refereeConfidence}/5  •  EXT $authoritativeExtractionConf/5"
     } else if (rubric.isAssessed) {
       "WEIGHTED: $authoritativeScore/100  •  SCI ${rubric.refereeConfidence}/5  •  EXT $authoritativeExtractionConf/5"

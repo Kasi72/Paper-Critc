@@ -1795,7 +1795,7 @@ class Reviewer2PipelineService {
     val resolvedScoreStatus = if (isNotAssessed) {
       ScoreStatus.NOT_ASSESSED.name
     } else {
-      ScoreStatus.AI_PROVISIONAL.name
+      ScoreStatus.CLIENT_DRAFT.name
     }
     val compiledEditorAndReviewerNote = buildString {
       if (isNotAssessed) {
@@ -1932,6 +1932,25 @@ class Reviewer2PipelineService {
       scoreStatus = resolvedScoreStatus,
       scoreValue = null,
       compositeScore = null,
+      scoreProvenanceJson = if (!isNotAssessed) {
+        org.json.JSONObject().apply {
+          put("schema", "paper_critic_score_provenance_v1")
+          put("canonicalContractVersion", "paper-critic-result-contract-v1")
+          put("scoreTier", ScoreStatus.CLIENT_DRAFT.name)
+          put("providerRoute", refereeOutput.manifest.providerRoute.ifBlank { "AndroidClientPreview" })
+          put("modelId", refereeOutput.manifest.modelId.ifBlank { "client-preview-model" })
+          put("promptVersion", refereeOutput.manifest.promptVersion.ifBlank { "v8-client-preview" })
+          put(
+            "sourceResponseSha256",
+            com.example.data.repository.ReviewRepository.sha256Hex(pass2Json.toString())
+          )
+          put("engineManifestSha256", boundedMedicalAudit.engineManifestSha256)
+          put("sourceCommit", "android-client-preview")
+          put("serverVerified", false)
+        }.toString()
+      } else {
+        ""
+      },
       engineManifestJson = boundedMedicalAudit.engineManifest.toJson().toString(),
       engineManifestSha256 = boundedMedicalAudit.engineManifestSha256,
       medicalAuditDossierJson = boundedMedicalAudit.toJson().toString(),
@@ -6791,7 +6810,7 @@ class Reviewer2PipelineService {
 
       return ModelScorecardValidationResult(
         isComplete = true,
-        resolvedScoreStatus = ScoreStatus.AI_PROVISIONAL,
+        resolvedScoreStatus = ScoreStatus.CLIENT_DRAFT,
         noveltyScore = rawNovelty,
         methodologyScore = rawMethodology,
         mathRigorScore = rawMath,

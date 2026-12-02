@@ -16,6 +16,8 @@ const ALLOWED_CODE_REPRO_STATES = Object.freeze({
 const ALLOWED_SCORE_STATUSES = Object.freeze({
   NOT_ASSESSED: "NOT_ASSESSED",
   SCREENING_SIGNAL: "SCREENING_SIGNAL",
+  CLIENT_DRAFT: "CLIENT_DRAFT",
+  AI_PROVISIONAL_SERVER_RECEIPT: "AI_PROVISIONAL_SERVER_RECEIPT",
   EXPERT_CALIBRATED: "EXPERT_CALIBRATED",
 });
 
@@ -44,6 +46,8 @@ const DEFAULT_RELEASE_GATE_STATUSES = Object.freeze({
   "Release E": "DISABLED_EXCEPT_INTERNAL_TESTS",
 });
 
+const CANONICAL_RESULT_CONTRACT_VERSION = "paper-critic-result-contract-v1";
+
 /**
  * Builds the immutable EngineManifest and computes its canonical SHA-256 digest
  * matching Android's `EngineManifest.computeSha256()` byte-for-byte.
@@ -51,18 +55,27 @@ const DEFAULT_RELEASE_GATE_STATUSES = Object.freeze({
 function buildServerEngineManifest(overrides = {}) {
   const manifest = {
     schema: "paper_critic_engine_manifest_v1",
+    canonicalContractVersion: overrides.canonicalContractVersion || CANONICAL_RESULT_CONTRACT_VERSION,
     orchestratorVersion: overrides.orchestratorVersion || "PaperCritic-BoundedMedicalAuditor-v1.2",
     routerVersion: overrides.routerVersion || "StudyDesignRouter-v2.1-MultiLabel",
     equatorRegistryVersion: overrides.equatorRegistryVersion || "EQUATOR-Registry-2026.2",
     psychiatryEngineVersion: overrides.psychiatryEngineVersion || "PsychiatrySpecialtyAuditEngine-v2.0",
     dsmIcdPolicyId: overrides.dsmIcdPolicyId || "NON_PROPRIETARY_STRUCTURED_METADATA_ONLY_V1",
-    statisticalEngineVersion: overrides.statisticalEngineVersion || "TypedStatisticalEngine-v2.2-MultiPass",
+    statisticalEngineVersion: overrides.statisticalEngineVersion || "TypedStatisticalEngine-v2.3-MultiPass",
     statisticalEngineClassification:
       overrides.statisticalEngineClassification || "BOUNDED_RECONSTRUCTION_PROTOTYPE",
     riskOfBiasEngineVersion: overrides.riskOfBiasEngineVersion || "FrameworkSpecificRoBAdapters-v2.1",
     benchmarkVersion:
       overrides.benchmarkVersion || "Phase1-EngineeringFixtures-v1 (Phase2-BlindedExpertCorpus-Pending)",
-    humanGateVersion: overrides.humanGateVersion || "ServerEnforcedHumanAdjudicationGate-v3.0",
+    humanGateVersion: overrides.humanGateVersion || "ServerEnforcedHumanAdjudicationGate-v3.1",
+    providerRoute: overrides.providerRoute || "PaperCriticAutomatedScreeningV3",
+    modelId: overrides.modelId || "automated-screening-engine-v3",
+    promptVersion: overrides.promptVersion || "v8-automated-screening",
+    sourceCommit:
+      overrides.sourceCommit ||
+      process.env.PAPER_CRITIC_SOURCE_COMMIT ||
+      process.env.GITHUB_SHA ||
+      "unpinned-local-build",
     releaseGateStatuses: {
       ...DEFAULT_RELEASE_GATE_STATUSES,
       ...(overrides.releaseGateStatuses || {}),

@@ -207,19 +207,26 @@ class UiHistoryDeleteAndProvisionalScoreTest {
     assertEquals(70, rubric.aiProvisionalScorecard?.provisionalComposite)
     assertTrue(rubric.criteriaList().all { it.score in 1..10 })
 
-    // Verify ReviewRepository.buildFirestorePayload does NOT clobber AI_PROVISIONAL and keeps calibrated scoreValue/compositeScore null
+    // Verify ReviewRepository.buildFirestorePayload emits CLIENT_DRAFT with cryptographic scoreProvenanceJson and keeps calibrated scoreValue/compositeScore null
     val payload = ReviewRepository.buildFirestorePayload(
       review = aiProvisionalReview,
       uid = "u1",
       createdAtValue = "ts",
       updatedAtValue = "ts"
     )
-    assertEquals("AI_PROVISIONAL", payload["scoreStatus"])
+    assertEquals("CLIENT_DRAFT", payload["scoreStatus"])
     assertEquals(70L, payload["credibilityScore"])
     assertNull(payload["scoreValue"])
     assertNull(payload["compositeScore"])
     assertEquals(6, payload["methodologyScore"])
     assertEquals(8, payload["significanceScore"])
+    val provenanceRaw = payload["scoreProvenanceJson"] as? String
+    assertNotNull(provenanceRaw)
+    val provenanceJson = org.json.JSONObject(provenanceRaw!!)
+    assertEquals("CLIENT_DRAFT", provenanceJson.getString("scoreTier"))
+    assertEquals(false, provenanceJson.getBoolean("serverVerified"))
+    assertEquals(64, provenanceJson.getString("sourceResponseSha256").length)
+    assertEquals(64, provenanceJson.getString("engineManifestSha256").length)
 
     // Verify EXPERT_CALIBRATED populates expertCalibratedScorecard and calibrated scoreValue/compositeScore
     val calibratedReview = aiProvisionalReview.copy(
@@ -304,7 +311,7 @@ class UiHistoryDeleteAndProvisionalScoreTest {
     assertNull(partialRes.reproducibilityScore)
     assertTrue(partialRes.missingFields.contains("reproducibilityScore"))
 
-    // 3. Complete JSON with all 6 scores, confidence, and rationales succeeds as AI_PROVISIONAL
+    // 3. Complete JSON with all 6 scores, confidence, and rationales succeeds as CLIENT_DRAFT
     val completeJson = org.json.JSONObject(
       """
       {
@@ -321,7 +328,7 @@ class UiHistoryDeleteAndProvisionalScoreTest {
     )
     val completeRes = com.example.data.ai.Reviewer2PipelineService.parseAndValidateModelScorecard(completeJson)
     assertTrue(completeRes.isComplete)
-    assertEquals(ScoreStatus.AI_PROVISIONAL, completeRes.resolvedScoreStatus)
+    assertEquals(ScoreStatus.CLIENT_DRAFT, completeRes.resolvedScoreStatus)
     assertEquals(Integer.valueOf(6), completeRes.methodologyScore)
     assertEquals(Integer.valueOf(8), completeRes.significanceScore)
   }

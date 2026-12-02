@@ -73,15 +73,28 @@ function toMillis(ts) {
 }
 
 /**
- * Inspects and recomputes the canonical SHA-256 digest of a structured PDF page-vision manifest.
+ * Inspects and recomputes the canonical SHA-256 digest of a structured PDF page-vision manifest,
+ * and validates immutable page/cell/region anchors for any extracted table or figure values.
  */
 function inspectPdfVisionManifest(pdfVisionManifestJson) {
+  const emptyVisualSummary = {
+    anchoredTablesCount: 0,
+    anchoredTableCellsCount: 0,
+    anchoredFiguresCount: 0,
+    anchoredFigureValuesCount: 0,
+    anchoredEquationsCount: 0,
+    anchoredSupplementsCount: 0,
+    anchoredAppendicesCount: 0,
+    omittedPagesCount: 0,
+    totalDocumentPages: 0,
+  };
   if (typeof pdfVisionManifestJson !== "string" || !pdfVisionManifestJson.trim()) {
     return {
       state: VISION_VERIFICATION_STATES.NOT_SUPPLIED,
       digest: "",
       pageCount: 0,
       verifiedPageNumbers: [],
+      visualExtractionSummary: emptyVisualSummary,
     };
   }
   let parsed;
@@ -100,6 +113,7 @@ function inspectPdfVisionManifest(pdfVisionManifestJson) {
   if (!pages || pages.length === 0) {
     throw makeCodedError("CONTENT_DIGEST_MISMATCH", "pdfVisionManifestJson must contain a non-empty pages array");
   }
+  const pageShaMap = new Map();
   const canonicalRows = pages.map((p, idx) => {
     const pageNum = Number(p?.pageNumber ?? idx + 1);
     const sha = String(p?.imageSha256 || p?.pageSha256 || p?.sha256Hex || "").trim().toLowerCase();
@@ -108,13 +122,113 @@ function inspectPdfVisionManifest(pdfVisionManifestJson) {
     if (!Number.isInteger(pageNum) || pageNum < 1 || !HEX64_REGEX.test(sha)) {
       throw makeCodedError("CONTENT_DIGEST_MISMATCH", `Invalid PDF vision page entry at index ${idx}`);
     }
+    pageShaMap.set(pageNum, sha);
     return `${pageNum}:${sha}:${width}x${height}`;
   });
+
+  function validateBoundingBox(box, label) {
+    if (
+      !box ||
+      typeof box !== "object" ||
+      !Number.isFinite(Number(box.x)) ||
+      !Number.isFinite(Number(box.y)) ||
+      !Number.isFinite(Number(box.width)) ||
+      !Number.isFinite(Number(box.height)) ||
+      Number(box.width) <= 0 ||
+      Number(box.height) <= 0
+    ) {
+      throw makeCodedError("INVALID_VISUAL_ANCHOR", `${label} requires a valid numeric boundingBox {x, y, width, height}`);
+    }
+  }
+
+  const tableExtractions = Array.isArray(parsed?.tableExtractions)
+    ? parsed.tableExtractions
+    : Array.isArray(parsed?.tables)
+      ? parsed.tables
+      : [];
+  const anchoredTableIds = new Set();
+  let anchoredTableCellsCount = 0;
+  for (let i = 0; i < tableExtractions.length; i++) {
+    const entry = tableExtractions[i];
+    const tableId = String(entry?.tableId || "").trim();
+    const pageNum = Number(entry?.pageNumber);
+    const entrySha = String(entry?.pageImageSha256 || entry?.imageSha256 || "").trim().toLowerCase();
+    if (!tableId || !pageShaMap.has(pageNum) || entrySha !== pageShaMap.get(pageNum)) {
+      throw makeCodedError(
+        "INVALID_VISUAL_ANCHOR",
+        `Table extraction[${i}] must include a valid tableId, verified pageNumber, and matching pageImageSha256`
+      );
+    }
+    const cells = Array.isArray(entry?.cells) ? entry.cells : [entry];
+    if (cells.length === 0) {
+      throw makeCodedError("INVALID_VISUAL_ANCHOR", `Table '${tableId}' extraction has no anchored cells`);
+    }
+    for (let cIdx = 0; cIdx < cells.length; cIdx++) {
+      const cell = cells[cIdx];
+      const hasRow = Number.isInteger(cell?.rowIndex) && cell.rowIndex >= 0 || Boolean(String(cell?.rowLabel || "").trim());
+      const hasCol = Number.isInteger(cell?.colIndex) && cell.colIndex >= 0 || Boolean(String(cell?.colLabel || "").trim());
+      if (!hasRow || !hasCol || cell?.value === undefined || cell?.value === null || String(cell.value).trim() === "") {
+        throw makeCodedError(
+          "INVALID_VISUAL_ANCHOR",
+          `Table '${tableId}' cell[${cIdx}] requires row/column coordinates and a non-empty extracted value`
+        );
+      }
+      validateBoundingBox(cell?.boundingBox || entry?.boundingBox, `Table '${tableId}' cell[${cIdx}]`);
+      anchoredTableCellsCount++;
+    }
+    anchoredTableIds.add(tableId.toLowerCase());
+  }
+
+  const figureExtractions = Array.isArray(parsed?.figureExtractions)
+    ? parsed.figureExtractions
+    : Array.isArray(parsed?.figures)
+      ? parsed.figures
+      : [];
+  const anchoredFigureIds = new Set();
+  let anchoredFigureValuesCount = 0;
+  for (let i = 0; i < figureExtractions.length; i++) {
+    const entry = figureExtractions[i];
+    const figureId = String(entry?.figureId || "").trim();
+    const pageNum = Number(entry?.pageNumber);
+    const entrySha = String(entry?.pageImageSha256 || entry?.imageSha256 || "").trim().toLowerCase();
+    if (!figureId || !pageShaMap.has(pageNum) || entrySha !== pageShaMap.get(pageNum)) {
+      throw makeCodedError(
+        "INVALID_VISUAL_ANCHOR",
+        `Figure extraction[${i}] must include a valid figureId, verified pageNumber, and matching pageImageSha256`
+      );
+    }
+    const values = Array.isArray(entry?.values) ? entry.values : [entry];
+    for (let vIdx = 0; vIdx < values.length; vIdx++) {
+      const val = values[vIdx];
+      validateBoundingBox(val?.regionBox || val?.boundingBox || entry?.boundingBox, `Figure '${figureId}' value[${vIdx}]`);
+      anchoredFigureValuesCount++;
+    }
+    anchoredFigureIds.add(figureId.toLowerCase());
+  }
+
+  const equationExtractions = Array.isArray(parsed?.equationExtractions) ? parsed.equationExtractions : [];
+  const supplementExtractions = Array.isArray(parsed?.supplementExtractions) ? parsed.supplementExtractions : [];
+  const appendixExtractions = Array.isArray(parsed?.appendixExtractions) ? parsed.appendixExtractions : [];
+  const totalDocPages = Math.max(pages.length, Number(parsed?.totalDocumentPages || pages.length));
+  const explicitOmittedPages = Array.isArray(parsed?.omittedPageNumbers) ? parsed.omittedPageNumbers.length : 0;
+  const omittedPagesCount = Math.max(explicitOmittedPages, Math.max(0, totalDocPages - pages.length));
+
   return {
     state: VISION_VERIFICATION_STATES.SUPPLIED_AND_VERIFIED,
     digest: sha256Hex(`pdf_vision_manifest_v1\n${canonicalRows.join("\n")}`),
     pageCount: pages.length,
     verifiedPageNumbers: pages.map((p, idx) => Number(p?.pageNumber ?? idx + 1)),
+    visualExtractionSummary: {
+      anchoredTablesCount: anchoredTableIds.size,
+      anchoredTableCellsCount,
+      anchoredFiguresCount: anchoredFigureIds.size,
+      anchoredFigureValuesCount,
+      anchoredEquationsCount: equationExtractions.length,
+      anchoredSupplementsCount: supplementExtractions.length,
+      anchoredAppendicesCount: appendixExtractions.length,
+      omittedPagesCount,
+      totalDocumentPages: totalDocPages,
+    },
   };
 }
 
@@ -808,12 +922,7 @@ async function runServerRefereeAdjudication({
   uploadDoc,
   manuscriptText,
   replicationCodeText,
-  pdfVisionState = {
-    state: VISION_VERIFICATION_STATES.NOT_SUPPLIED,
-    digest: "",
-    pageCount: 0,
-    verifiedPageNumbers: [],
-  },
+  pdfVisionState = null,
   recomputedManuscriptSha256,
   recomputedReplicationCodeSha256,
   recomputedPdfVisionDigestSha256,
@@ -822,6 +931,12 @@ async function runServerRefereeAdjudication({
   if (executionContext && typeof executionContext.assertLeaseHealthy === "function") {
     executionContext.assertLeaseHealthy();
   }
+  const resolvedPdfVisionState =
+    pdfVisionState ||
+    inspectPdfVisionManifest(
+      typeof uploadDoc?.pdfVisionManifestJson === "string" ? uploadDoc.pdfVisionManifestJson : ""
+    );
+  pdfVisionState = resolvedPdfVisionState;
 
   const { title, authors, publicationYear, metadataExtraction } = extractMetadataWithConfidence(
     manuscriptText,
@@ -1361,15 +1476,20 @@ async function runServerRefereeAdjudication({
   }
 
   const perMethodStatus = [];
-  let verifiedMethodsCount = 0;
+  let reconstructedMethodsCount = 0;
+  const executionVerifiedMethodsCount = 0; // Reserved exclusively for code-sandbox reproduction or human-confirmed audit
   for (const item of supportedMethodCatalog) {
     if (item.checksCount > 0) {
-      verifiedMethodsCount++;
+      reconstructedMethodsCount++;
       perMethodStatus.push({
         methodId: item.methodId,
         method: item.method,
         status: "ASSESSED",
-        methodUseState: "METHOD_EXECUTION_VERIFIED",
+        methodUseState: "METHOD_RESULT_RECONSTRUCTED",
+        textLocated: true,
+        numericReconstructionPassed: true,
+        modelSpecificationVerified: false,
+        executionReproduced: false,
         checksCount: item.checksCount,
       });
     }
@@ -1377,36 +1497,109 @@ async function runServerRefereeAdjudication({
 
   let unsupportedNotAssessedCount = 0;
   let mentionOnlyMethodsCount = 0;
+  let plannedOnlyMethodsCount = 0;
+  let resultLinkedMethodsCount = 0;
+  let unknownNotAssessedCount = 0;
   const matchedMethodSpans = [];
+  const hasSubstantiveResultsSection = Boolean(resultsPresent);
+
   for (const spec of unsupportedSpecs) {
     const matches = [...bodyText.matchAll(spec.pattern)];
     if (matches.length === 0) continue;
     for (const m of matches) {
       matchedMethodSpans.push([m.index, m.index + m[0].length]);
     }
-    const sectionNames = matches.map((m) => resolveSectionForOffset(sections, m.index));
-    const usedInExecutionSection = sectionNames.some((sec) =>
-      ["METHODS", "RESULTS", "UNCLASSIFIED_BODY", "ABSTRACT"].includes(sec)
+    const sectionNames = [...new Set(matches.map((m) => resolveSectionForOffset(sections, m.index)))];
+    const inMethods = sectionNames.includes("METHODS");
+    const inResults = sectionNames.includes("RESULTS");
+    const inUnclassifiedOnly = sectionNames.every((sec) => sec === "UNCLASSIFIED_BODY" || sec === "BODY");
+    const inSummaryOrBackgroundOnly = sectionNames.every((sec) =>
+      ["ABSTRACT", "INTRODUCTION", "BACKGROUND", "DISCUSSION", "LIMITATIONS", "CONCLUSIONS"].includes(sec)
     );
-    if (!usedInExecutionSection) {
+
+    if (inSummaryOrBackgroundOnly) {
       mentionOnlyMethodsCount++;
       perMethodStatus.push({
         methodId: spec.methodId,
         method: spec.method,
         status: "MENTION_ONLY",
         methodUseState: "METHOD_MENTION_ONLY",
-        sectionsDetected: [...new Set(sectionNames)],
-        reason: "Mentioned only in background/discussion prose; not part of the manuscript's executed statistical analysis.",
+        textLocated: true,
+        numericReconstructionPassed: false,
+        modelSpecificationVerified: false,
+        executionReproduced: false,
+        sectionsDetected: sectionNames,
+        reason:
+          "Mentioned only in Abstract/Background/Discussion summary prose; Abstract is summary-only and never proves method execution without a Methods/Statistical Analysis specification.",
       });
-    } else {
+    } else if (inUnclassifiedOnly) {
+      unknownNotAssessedCount++;
+      perMethodStatus.push({
+        methodId: spec.methodId,
+        method: spec.method,
+        status: "UNKNOWN_NOT_ASSESSED",
+        methodUseState: "METHOD_UNKNOWN",
+        textLocated: true,
+        numericReconstructionPassed: false,
+        modelSpecificationVerified: false,
+        executionReproduced: false,
+        sectionsDetected: sectionNames,
+        reason:
+          "Detected in unclassified body text without an explicit Methods/Results section boundary; treated as METHOD_UNKNOWN until section structure is confirmed.",
+      });
+    } else if (inMethods) {
       unsupportedNotAssessedCount++;
+      const methodUseState =
+        inResults || hasSubstantiveResultsSection ? "METHOD_RESULT_LINKED" : "METHOD_PLANNED";
+      if (methodUseState === "METHOD_RESULT_LINKED") {
+        resultLinkedMethodsCount++;
+      } else {
+        plannedOnlyMethodsCount++;
+      }
       perMethodStatus.push({
         methodId: spec.methodId,
         method: spec.method,
         status: "NOT_ASSESSED",
-        methodUseState: "METHOD_UNSUPPORTED_NOT_ASSESSED",
-        sectionsDetected: [...new Set(sectionNames)],
-        reason: "Model-dependent likelihood/covariance reconstruction requires full individual-level data or execution sandbox.",
+        methodUseState,
+        textLocated: true,
+        numericReconstructionPassed: false,
+        modelSpecificationVerified: false,
+        executionReproduced: false,
+        sectionsDetected: sectionNames,
+        reason:
+          methodUseState === "METHOD_PLANNED"
+            ? "Specified in Methods without a linked quantitative Results output; model-dependent verification requires individual-level data or execution sandbox."
+            : "Specified in Methods with linked Results context, but model-dependent likelihood/covariance reconstruction requires full individual-level data or execution sandbox.",
+      });
+    } else if (inResults) {
+      // Referenced only in Results without a Methods specification: do not assume executed method without Methods spec
+      unknownNotAssessedCount++;
+      perMethodStatus.push({
+        methodId: spec.methodId,
+        method: spec.method,
+        status: "UNKNOWN_NOT_ASSESSED",
+        methodUseState: "METHOD_UNKNOWN",
+        textLocated: true,
+        numericReconstructionPassed: false,
+        modelSpecificationVerified: false,
+        executionReproduced: false,
+        sectionsDetected: sectionNames,
+        reason:
+          "Referenced in Results without a corresponding Methods/Statistical Analysis specification; treated as METHOD_UNKNOWN pending human methodological verification.",
+      });
+    } else {
+      unknownNotAssessedCount++;
+      perMethodStatus.push({
+        methodId: spec.methodId,
+        method: spec.method,
+        status: "UNKNOWN_NOT_ASSESSED",
+        methodUseState: "METHOD_UNKNOWN",
+        textLocated: true,
+        numericReconstructionPassed: false,
+        modelSpecificationVerified: false,
+        executionReproduced: false,
+        sectionsDetected: sectionNames,
+        reason: "Section context could not confirm execution in Methods/Statistical Analysis.",
       });
     }
   }
@@ -1417,7 +1610,6 @@ async function runServerRefereeAdjudication({
   const knownMethodStopwords =
     /\b(?:cox|logistic|poisson|negative\s+binomial|linear\s+mixed|segmented|meta|exact\s+logistic|multiple|multivariable|multivariate|univariate|simple|standard|reported|primary|secondary|sensitivity|post[\s-]?hoc)\b/i;
   const seenUnknownMethods = new Set();
-  let unknownNotAssessedCount = 0;
   for (const m of bodyText.matchAll(genericMethodCandidateRe)) {
     const phrase = String(m[1] || "").trim();
     const startIdx = m.index;
@@ -1435,14 +1627,120 @@ async function runServerRefereeAdjudication({
       method: `Unrecognized Method: ${phrase}`,
       status: "UNKNOWN_NOT_ASSESSED",
       methodUseState: "METHOD_UNKNOWN",
+      textLocated: true,
+      numericReconstructionPassed: false,
+      modelSpecificationVerified: false,
+      executionReproduced: false,
       sectionsDetected: [sec],
       reason: "Unrecognized statistical estimator or test outside verified ontology; automated reconstruction abstains.",
     });
   }
 
+  // Visual & Supplementary Artifact Extraction Coverage (tables, figures, equations, supplements, appendices)
+  const detectedTables = new Set(
+    [...bodyText.matchAll(/\btable\s+(?:S?\d+[a-z]?|[IVX]+)\b/gi)].map((m) =>
+      m[0].toLowerCase().replace(/\s+/g, " ")
+    )
+  );
+  const detectedFigures = new Set(
+    [...bodyText.matchAll(/\b(?:figure|fig\.?)\s+(?:S?\d+[a-z]?|[IVX]+)\b/gi)].map((m) =>
+      m[0].toLowerCase().replace(/\s+/g, " ")
+    )
+  );
+  const detectedEquationsMatches = [
+    ...bodyText.matchAll(/\b(?:equation|eq\.?)\s*\(?\s*\d+[a-z]?\s*\)?|\$\$[\s\S]{3,120}\$\$|\\begin\{equation\}/gi),
+  ];
+  const detectedEquationsCount = detectedEquationsMatches.length;
+  const detectedSupplements = new Set(
+    [
+      ...bodyText.matchAll(
+        /\b(?:supplementary\s+(?:table|figure|appendix|material|file|methods?|data|results?)\s*(?:S?\d+[a-z]?)?|eTable\s*\d+|eFigure\s*\d+|online\s+supplement)\b/gi
+      ),
+    ].map((m) => m[0].toLowerCase().replace(/\s+/g, " "))
+  );
+  const detectedAppendices = new Set(
+    [...bodyText.matchAll(/\bappendix\s+(?:[A-Z]|\d+)\b/gi)].map((m) =>
+      m[0].toLowerCase().replace(/\s+/g, " ")
+    )
+  );
+  if (sections.some((s) => s.sectionName === "APPENDIX")) {
+    detectedAppendices.add("appendix section");
+  }
+
+  const visionExtract = pdfVisionState.visualExtractionSummary || {
+    anchoredTablesCount: 0,
+    anchoredTableCellsCount: 0,
+    anchoredFiguresCount: 0,
+    anchoredFigureValuesCount: 0,
+    anchoredEquationsCount: 0,
+    anchoredSupplementsCount: 0,
+    anchoredAppendicesCount: 0,
+    omittedPagesCount: 0,
+    totalDocumentPages: 0,
+  };
+
+  const tablesExtractedCount = Math.min(detectedTables.size, visionExtract.anchoredTablesCount);
+  const tablesOmittedCount = Math.max(0, detectedTables.size - tablesExtractedCount);
+  const figuresExtractedCount = Math.min(detectedFigures.size, visionExtract.anchoredFiguresCount);
+  const figuresOmittedCount = Math.max(0, detectedFigures.size - figuresExtractedCount);
+  const equationsExtractedCount = Math.min(detectedEquationsCount, visionExtract.anchoredEquationsCount);
+  const equationsOmittedCount = Math.max(0, detectedEquationsCount - equationsExtractedCount);
+  const supplementsExtractedCount = Math.min(detectedSupplements.size, visionExtract.anchoredSupplementsCount);
+  const supplementsOmittedCount = Math.max(0, detectedSupplements.size - supplementsExtractedCount);
+  const appendicesExtractedCount = Math.min(detectedAppendices.size, visionExtract.anchoredAppendicesCount);
+  const appendicesOmittedCount = Math.max(0, detectedAppendices.size - appendicesExtractedCount);
+  const totalOmittedVisualAndSupplementaryItems =
+    tablesOmittedCount +
+    figuresOmittedCount +
+    equationsOmittedCount +
+    supplementsOmittedCount +
+    appendicesOmittedCount;
+
+  const visualAndSupplementaryCoverage = {
+    tables: {
+      detectedCount: detectedTables.size,
+      extractedCount: tablesExtractedCount,
+      anchoredCellCount: visionExtract.anchoredTableCellsCount,
+      omittedCount: tablesOmittedCount,
+      anchorsVerified: visionExtract.anchoredTablesCount > 0,
+    },
+    figures: {
+      detectedCount: detectedFigures.size,
+      extractedCount: figuresExtractedCount,
+      anchoredValueCount: visionExtract.anchoredFigureValuesCount,
+      omittedCount: figuresOmittedCount,
+      anchorsVerified: visionExtract.anchoredFiguresCount > 0,
+    },
+    equations: {
+      detectedCount: detectedEquationsCount,
+      extractedCount: equationsExtractedCount,
+      omittedCount: equationsOmittedCount,
+    },
+    supplements: {
+      detectedCount: detectedSupplements.size,
+      extractedCount: supplementsExtractedCount,
+      omittedCount: supplementsOmittedCount,
+      status: supplementStatus,
+    },
+    appendices: {
+      detectedCount: detectedAppendices.size,
+      extractedCount: appendicesExtractedCount,
+      omittedCount: appendicesOmittedCount,
+    },
+    totalOmittedVisualAndSupplementaryItems,
+    visualAnchorsRequiredForVisualValues: true,
+  };
+
+  // Real pagesOmitted & claimsSkipped derived from extraction outcomes (never hardcoded to 0)
+  const pagesOmitted = visionVerified
+    ? Math.max(visionExtract.omittedPagesCount, Math.max(0, totalTextPages - pdfVisionState.pageCount))
+    : detectedTables.size + detectedFigures.size > 0
+      ? totalTextPages
+      : 0;
+
   // Count additional model-dependent statistical claims in Results (e.g., standalone p-values, chi-square, t, F, beta coefficients)
   const standaloneStatClaimRe =
-    /\b(?:p\s*[<=>≤≥]\s*0?\.\d+|t\s*\(\s*\d+\s*\)\s*=\s*-?\d+(?:\.\d+)?|F\s*\(\s*\d+\s*,\s*\d+\s*\)\s*=\s*\d+(?:\.\d+)?|chi[\s-]?square\s*=\s*\d+(?:\.\d+)?|r\s*=\s*-?0?\.\d+)\b/gi;
+    /\b(?:p\s*[<=>≤≥]\s*0?\.\d+|t\s*\(\s*\d+\s*\)\s*=?\s*-?\d+(?:\.\d+)?|F\s*\(\s*\d+\s*,\s*\d+\s*\)\s*=\s*\d+(?:\.\d+)?|chi[\s-]?square\s*=\s*\d+(?:\.\d+)?|r\s*=\s*-?0?\.\d+)\b/gi;
   const allDetectedStatTokens = [...bodyText.matchAll(standaloneStatClaimRe)].length;
   const totalStatisticalClaimsInventoryCount = Math.max(
     claimsDiscovered + unsupportedNotAssessedCount + unknownNotAssessedCount,
@@ -1452,15 +1750,16 @@ async function runServerRefereeAdjudication({
     0,
     totalStatisticalClaimsInventoryCount - claimsReconstructed
   );
+  const claimsSkipped = unreconstructedClaimsCount + totalOmittedVisualAndSupplementaryItems;
 
   const totalMethodsObserved =
-    verifiedMethodsCount + unsupportedNotAssessedCount + unknownNotAssessedCount;
+    reconstructedMethodsCount + unsupportedNotAssessedCount + unknownNotAssessedCount;
   const methodCoverageRatio =
     totalMethodsObserved === 0
       ? 0.0
-      : Number((verifiedMethodsCount / totalMethodsObserved).toFixed(3));
+      : Number((reconstructedMethodsCount / totalMethodsObserved).toFixed(3));
   const methodCoverageLowerBound95 = computeWilsonLowerBound95(
-    verifiedMethodsCount,
+    reconstructedMethodsCount,
     totalMethodsObserved
   );
   const claimCoverageRatio =
@@ -1472,13 +1771,19 @@ async function runServerRefereeAdjudication({
     totalStatisticalClaimsInventoryCount
   );
   const completenessAbstentionRequired =
-    unsupportedNotAssessedCount > 0 || unknownNotAssessedCount > 0;
+    unsupportedNotAssessedCount > 0 ||
+    unknownNotAssessedCount > 0 ||
+    totalOmittedVisualAndSupplementaryItems > 0 ||
+    pagesOmitted > 0;
 
   const statisticalMethodCoverage = {
-    ontologyVersion: "stat-method-ontology-v2",
+    ontologyVersion: "stat-method-ontology-v3",
     supportedCheckedCount,
-    verifiedMethodsCount,
+    reconstructedMethodsCount,
+    executionVerifiedMethodsCount,
     unsupportedNotAssessedCount,
+    plannedOnlyMethodsCount,
+    resultLinkedMethodsCount,
     unknownNotAssessedCount,
     mentionOnlyMethodsCount,
     totalUsedMethodsCount: totalMethodsObserved,
@@ -1487,12 +1792,15 @@ async function runServerRefereeAdjudication({
     claimsDiscoveredCount: totalStatisticalClaimsInventoryCount,
     claimsReconstructedCount: claimsReconstructed,
     unreconstructedClaimsCount,
+    claimsSkipped,
+    pagesOmitted,
     claimCoverageRatio,
     claimCoverageLowerBound95,
+    visualAndSupplementaryCoverage,
     completenessAbstentionRequired,
     completenessDisclosure: completenessAbstentionRequired
-      ? `Automated statistical verification covered ${verifiedMethodsCount}/${totalMethodsObserved} distinct statistical methods (95% lower bound ${methodCoverageLowerBound95}) and ${claimsReconstructed}/${totalStatisticalClaimsInventoryCount} statistical claims; completeness claims are withheld for ${unsupportedNotAssessedCount + unknownNotAssessedCount} model-dependent or unrecognized method(s).`
-      : `Automated statistical verification covered ${verifiedMethodsCount}/${totalMethodsObserved} distinct statistical methods and ${claimsReconstructed}/${totalStatisticalClaimsInventoryCount} statistical claims.`,
+      ? `Bounded arithmetic reconstruction covered ${reconstructedMethodsCount}/${totalMethodsObserved} distinct statistical method families (0 execution-reproduced; 95% lower bound ${methodCoverageLowerBound95}) and ${claimsReconstructed}/${totalStatisticalClaimsInventoryCount} text-visible claims; completeness claims are withheld due to ${unsupportedNotAssessedCount + unknownNotAssessedCount} unassessed/unknown method(s), ${totalOmittedVisualAndSupplementaryItems} unextracted table/figure/equation/supplement/appendix item(s), and ${pagesOmitted} omitted visual page(s).`
+      : `Bounded arithmetic reconstruction covered ${reconstructedMethodsCount}/${totalMethodsObserved} distinct statistical method families (0 execution-reproduced) and ${claimsReconstructed}/${totalStatisticalClaimsInventoryCount} text-visible claims; human verification required.`,
     perMethodStatus,
   };
 
@@ -1747,44 +2055,58 @@ async function runServerRefereeAdjudication({
     pdfPagesVerifiedCount: pdfVisionState.pageCount,
     textPageMarkersDetected,
     supplementStatus,
+    visualAndSupplementaryCoverage,
+    completenessAbstentionRequired,
     scoringStatus,
     screeningSignals,
     reasons: [
       ...(shouldAbstain ? ["Substantive Methods or Results missing."] : []),
       ...(!visionVerified ? ["PDF page vision manifest was not supplied (text-only screening)."] : []),
+      ...(totalOmittedVisualAndSupplementaryItems > 0
+        ? [`${totalOmittedVisualAndSupplementaryItems} table/figure/equation/supplement/appendix item(s) omitted or unextracted; completeness claims withheld.`]
+        : []),
     ],
     requestedActions: [
       ...(shouldAbstain ? ["Upload complete manuscript."] : []),
-      ...(!visionVerified ? ["Attach verified PDF page-vision manifest if figure/table visual audit is required."] : []),
+      ...(!visionVerified ? ["Attach verified PDF page-vision manifest with table/figure cell anchors if visual audit is required."] : []),
+      ...(supplementsOmittedCount > 0 || appendicesOmittedCount > 0
+        ? ["Upload supplementary tables, figures, and appendices for full audit coverage."]
+        : []),
     ],
   });
 
   const coverageLabel = shouldAbstain
     ? "Evidence insufficient"
-    : visionVerified
-      ? "Automated screening with verified PDF vision manifest (human adjudication required)"
-      : "Automated text-only screening (PDF vision not supplied; human adjudication required)";
+    : completenessAbstentionRequired
+      ? visionVerified
+        ? "Partial automated screening with PDF vision (visual/supplementary/model items omitted; completeness withheld)"
+        : "Partial text-only automated screening (visual/supplementary/model items omitted; completeness withheld)"
+      : visionVerified
+        ? "Bounded automated screening with verified PDF vision manifest (human adjudication required)"
+        : "Bounded text-only automated screening (PDF vision not supplied; human adjudication required)";
 
   const refereeCoverageJson = JSON.stringify({
     pagesExtracted: totalTextPages,
-    totalPages: totalTextPages,
+    totalPages: Math.max(totalTextPages, visionExtract.totalDocumentPages || 0),
     textPagesAnalyzed: totalTextPages,
     textPageMarkersDetected,
     pdfPagesAnalyzed,
     pdfVisionState: pdfVisionState.state,
     pagesAnalyzed: visionVerified ? pdfVisionState.pageCount : 0,
-    pagesOmitted: 0,
-    claimsDiscovered,
+    pagesOmitted,
+    claimsDiscovered: totalStatisticalClaimsInventoryCount,
     claimsRetained: findings.length,
     claimsReconstructed,
-    claimsSkipped: 0,
+    claimsSkipped,
     indeterminateStatisticalChecks,
     unsupportedClaims: findings.filter((f) => f.evidenceState === EVIDENCE_STATES.UNVERIFIED).length,
     unresolvedClaims: shouldAbstain ? 1 : 0,
     sourceAnchorsVerified: findings.filter((f) => f.evidenceState !== EVIDENCE_STATES.UNVERIFIED).length,
     interPassDisagreements: 0,
-    extractionCapApplied: false,
-    claimCapApplied: false,
+    extractionCapApplied: pagesOmitted > 0 || totalOmittedVisualAndSupplementaryItems > 0,
+    claimCapApplied: claimsSkipped > 0,
+    completenessAbstentionRequired,
+    visualAndSupplementaryCoverage,
     humanAdjudicationRequired: true,
     externallyValidated: false,
     scoringStatus,

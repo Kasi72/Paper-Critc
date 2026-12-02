@@ -315,7 +315,11 @@ data class StatisticalMethodCoverageItem(
   val methodId: String = "",
   val method: String,
   val status: String, // ASSESSED, NOT_ASSESSED, UNKNOWN_NOT_ASSESSED, MENTION_ONLY
-  val methodUseState: String = "", // METHOD_EXECUTION_VERIFIED, METHOD_UNSUPPORTED_NOT_ASSESSED, METHOD_UNKNOWN, METHOD_MENTION_ONLY
+  val methodUseState: String = "", // METHOD_RESULT_RECONSTRUCTED, METHOD_PLANNED, METHOD_EXECUTED_REPORTED, METHOD_RESULT_LINKED, METHOD_EXECUTION_REPRODUCED, METHOD_UNSUPPORTED_NOT_ASSESSED, METHOD_UNKNOWN, METHOD_MENTION_ONLY
+  val textLocated: Boolean = true,
+  val numericReconstructionPassed: Boolean = false,
+  val modelSpecificationVerified: Boolean = false,
+  val executionReproduced: Boolean = false,
   val checksCount: Int = 0,
   val reason: String = ""
 ) {
@@ -324,15 +328,20 @@ data class StatisticalMethodCoverageItem(
     put("method", method)
     put("status", status)
     if (methodUseState.isNotBlank()) put("methodUseState", methodUseState)
+    put("textLocated", textLocated)
+    put("numericReconstructionPassed", numericReconstructionPassed)
+    put("modelSpecificationVerified", modelSpecificationVerified)
+    put("executionReproduced", executionReproduced)
     if (checksCount > 0) put("checksCount", checksCount)
     if (reason.isNotBlank()) put("reason", reason)
   }
 }
 
 data class StatisticalMethodCoverageSummary(
-  val ontologyVersion: String = "stat-method-ontology-v2",
+  val ontologyVersion: String = "stat-method-ontology-v3",
   val supportedCheckedCount: Int = 0,
-  val verifiedMethodsCount: Int = 0,
+  val reconstructedMethodsCount: Int = 0,
+  val executionVerifiedMethodsCount: Int = 0,
   val unsupportedNotAssessedCount: Int = 0,
   val unknownNotAssessedCount: Int = 0,
   val mentionOnlyMethodsCount: Int = 0,
@@ -351,7 +360,8 @@ data class StatisticalMethodCoverageSummary(
   fun toJson(): JSONObject = JSONObject().apply {
     put("ontologyVersion", ontologyVersion)
     put("supportedCheckedCount", supportedCheckedCount)
-    put("verifiedMethodsCount", verifiedMethodsCount)
+    put("reconstructedMethodsCount", reconstructedMethodsCount)
+    put("executionVerifiedMethodsCount", executionVerifiedMethodsCount)
     put("unsupportedNotAssessedCount", unsupportedNotAssessedCount)
     put("unknownNotAssessedCount", unknownNotAssessedCount)
     put("mentionOnlyMethodsCount", mentionOnlyMethodsCount)
@@ -1478,17 +1488,49 @@ object TypedStatisticalExtractionAndReconstructionEngine {
       return (((center - margin) / denom).coerceAtLeast(0.0) * 1000.0).toInt() / 1000.0
     }
 
+    val sectionHeaderRe = Regex(
+      "(?im)^\\s*(?:#+\\s*|\\d+(?:\\.\\d+)*\\.?\\s+)?(abstract|introduction|background|methods?|materials?\\s+and\\s+methods?|methodology|study\\s+design|patients?\\s+and\\s+methods?|results?|findings?|outcomes?|discussion|limitations?|conclusions?|supplementary\\s+material|appendix|references|bibliography)\\b\\s*[:.\\-—]?"
+    )
+    val sectionBoundaries = sectionHeaderRe.findAll(body).map { m ->
+      val raw = m.groupValues[1].lowercase(Locale.US)
+      val norm = when {
+        raw.startsWith("abstract") -> "ABSTRACT"
+        raw.startsWith("intro") || raw.startsWith("background") -> "INTRODUCTION"
+        raw.contains("method") || raw.startsWith("study design") -> "METHODS"
+        raw.startsWith("result") || raw.startsWith("finding") || raw.startsWith("outcome") -> "RESULTS"
+        raw.startsWith("discuss") || raw.startsWith("limit") || raw.startsWith("conclus") -> "DISCUSSION"
+        raw.startsWith("ref") || raw.startsWith("biblio") -> "REFERENCES"
+        else -> "OTHER"
+      }
+      m.range.first to norm
+    }.toList()
+
+    fun resolveSectionAt(offset: Int): String {
+      var current = "UNCLASSIFIED_BODY"
+      for ((start, name) in sectionBoundaries) {
+        if (start <= offset) current = name else break
+      }
+      return current
+    }
+
+    val hasResultsSection = sectionBoundaries.any { it.second == "RESULTS" }
+
     val perMethodStatus = mutableListOf<StatisticalMethodCoverageItem>()
-    var verifiedMethodsCount = 0
+    var reconstructedMethodsCount = 0
+    val executionVerifiedMethodsCount = 0
     for ((methodId, methodName, count) in supportedMethodCatalog) {
       if (count > 0) {
-        verifiedMethodsCount++
+        reconstructedMethodsCount++
         perMethodStatus.add(
           StatisticalMethodCoverageItem(
             methodId = methodId,
             method = methodName,
             status = "ASSESSED",
-            methodUseState = "METHOD_EXECUTION_VERIFIED",
+            methodUseState = "METHOD_RESULT_RECONSTRUCTED",
+            textLocated = true,
+            numericReconstructionPassed = true,
+            modelSpecificationVerified = false,
+            executionReproduced = false,
             checksCount = count
           )
         )
@@ -1496,21 +1538,87 @@ object TypedStatisticalExtractionAndReconstructionEngine {
     }
 
     var unsupportedNotAssessedCount = 0
+    var mentionOnlyMethodsCount = 0
+    var unknownNotAssessedCount = 0
     val matchedSpans = mutableListOf<IntRange>()
     for ((methodId, methodName, pattern) in unsupportedSpecs) {
       val matches = pattern.findAll(body).toList()
       if (matches.isNotEmpty()) {
         matches.forEach { matchedSpans.add(it.range) }
-        unsupportedNotAssessedCount++
-        perMethodStatus.add(
-          StatisticalMethodCoverageItem(
-            methodId = methodId,
-            method = methodName,
-            status = "NOT_ASSESSED",
-            methodUseState = "METHOD_UNSUPPORTED_NOT_ASSESSED",
-            reason = "Model-dependent likelihood/covariance reconstruction requires full individual-level data or execution sandbox."
-          )
-        )
+        val sectionsFound = matches.map { resolveSectionAt(it.range.first) }.toSet()
+        val inMethods = "METHODS" in sectionsFound
+        val inResults = "RESULTS" in sectionsFound
+        val inUnclassifiedOnly = sectionsFound.all { it == "UNCLASSIFIED_BODY" }
+        val inSummaryOrBackgroundOnly = sectionsFound.all {
+          it in setOf("ABSTRACT", "INTRODUCTION", "DISCUSSION")
+        }
+        when {
+          inSummaryOrBackgroundOnly -> {
+            mentionOnlyMethodsCount++
+            perMethodStatus.add(
+              StatisticalMethodCoverageItem(
+                methodId = methodId,
+                method = methodName,
+                status = "MENTION_ONLY",
+                methodUseState = "METHOD_MENTION_ONLY",
+                textLocated = true,
+                numericReconstructionPassed = false,
+                modelSpecificationVerified = false,
+                executionReproduced = false,
+                reason = "Mentioned only in Abstract/Background/Discussion summary prose; Abstract is summary-only and never proves execution."
+              )
+            )
+          }
+          inUnclassifiedOnly -> {
+            unknownNotAssessedCount++
+            perMethodStatus.add(
+              StatisticalMethodCoverageItem(
+                methodId = methodId,
+                method = methodName,
+                status = "UNKNOWN_NOT_ASSESSED",
+                methodUseState = "METHOD_UNKNOWN",
+                textLocated = true,
+                numericReconstructionPassed = false,
+                modelSpecificationVerified = false,
+                executionReproduced = false,
+                reason = "Detected in unclassified body text without an explicit Methods/Results section boundary."
+              )
+            )
+          }
+          inMethods -> {
+            unsupportedNotAssessedCount++
+            val useState = if (inResults || hasResultsSection) "METHOD_RESULT_LINKED" else "METHOD_PLANNED"
+            perMethodStatus.add(
+              StatisticalMethodCoverageItem(
+                methodId = methodId,
+                method = methodName,
+                status = "NOT_ASSESSED",
+                methodUseState = useState,
+                textLocated = true,
+                numericReconstructionPassed = false,
+                modelSpecificationVerified = false,
+                executionReproduced = false,
+                reason = "Model-dependent likelihood/covariance reconstruction requires full individual-level data or execution sandbox."
+              )
+            )
+          }
+          else -> {
+            unknownNotAssessedCount++
+            perMethodStatus.add(
+              StatisticalMethodCoverageItem(
+                methodId = methodId,
+                method = methodName,
+                status = "UNKNOWN_NOT_ASSESSED",
+                methodUseState = "METHOD_UNKNOWN",
+                textLocated = true,
+                numericReconstructionPassed = false,
+                modelSpecificationVerified = false,
+                executionReproduced = false,
+                reason = "Referenced outside an explicit Methods/Statistical Analysis specification; treated as unknown."
+              )
+            )
+          }
+        }
       }
     }
 
@@ -1523,11 +1631,12 @@ object TypedStatisticalExtractionAndReconstructionEngine {
       RegexOption.IGNORE_CASE
     )
     val seenUnknown = mutableSetOf<String>()
-    var unknownNotAssessedCount = 0
     for (m in genericMethodCandidateRe.findAll(body)) {
       val phrase = m.groupValues[1].trim()
       val overlaps = matchedSpans.any { m.range.first <= it.last && m.range.last >= it.first }
       if (overlaps || knownMethodStopwords.containsMatchIn(phrase)) continue
+      val sec = resolveSectionAt(m.range.first)
+      if (sec !in setOf("METHODS", "RESULTS", "UNCLASSIFIED_BODY")) continue
       val norm = phrase.lowercase(Locale.US).replace(Regex("\\s+"), " ")
       if (!seenUnknown.add(norm)) continue
       unknownNotAssessedCount++
@@ -1537,6 +1646,10 @@ object TypedStatisticalExtractionAndReconstructionEngine {
           method = "Unrecognized Method: $phrase",
           status = "UNKNOWN_NOT_ASSESSED",
           methodUseState = "METHOD_UNKNOWN",
+          textLocated = true,
+          numericReconstructionPassed = false,
+          modelSpecificationVerified = false,
+          executionReproduced = false,
           reason = "Unrecognized statistical estimator or test outside verified ontology; automated reconstruction abstains."
         )
       )
@@ -1552,20 +1665,21 @@ object TypedStatisticalExtractionAndReconstructionEngine {
     )
     val unreconstructedClaims = (totalClaimsInventory - supportedCheckedCount).coerceAtLeast(0)
 
-    val totalMethodsObserved = verifiedMethodsCount + unsupportedNotAssessedCount + unknownNotAssessedCount
-    val methodCoverageRatio = if (totalMethodsObserved == 0) 0.0 else (verifiedMethodsCount.toDouble() / totalMethodsObserved.toDouble())
-    val methodLowerBound95 = computeWilsonLowerBound95(verifiedMethodsCount, totalMethodsObserved)
+    val totalMethodsObserved = reconstructedMethodsCount + unsupportedNotAssessedCount + unknownNotAssessedCount
+    val methodCoverageRatio = if (totalMethodsObserved == 0) 0.0 else (reconstructedMethodsCount.toDouble() / totalMethodsObserved.toDouble())
+    val methodLowerBound95 = computeWilsonLowerBound95(reconstructedMethodsCount, totalMethodsObserved)
     val claimCoverageRatio = if (totalClaimsInventory == 0) 0.0 else (supportedCheckedCount.toDouble() / totalClaimsInventory.toDouble())
     val claimLowerBound95 = computeWilsonLowerBound95(supportedCheckedCount, totalClaimsInventory)
     val completenessAbstentionRequired = unsupportedNotAssessedCount > 0 || unknownNotAssessedCount > 0
 
     val statisticalMethodCoverage = StatisticalMethodCoverageSummary(
-      ontologyVersion = "stat-method-ontology-v2",
+      ontologyVersion = "stat-method-ontology-v3",
       supportedCheckedCount = supportedCheckedCount,
-      verifiedMethodsCount = verifiedMethodsCount,
+      reconstructedMethodsCount = reconstructedMethodsCount,
+      executionVerifiedMethodsCount = executionVerifiedMethodsCount,
       unsupportedNotAssessedCount = unsupportedNotAssessedCount,
       unknownNotAssessedCount = unknownNotAssessedCount,
-      mentionOnlyMethodsCount = 0,
+      mentionOnlyMethodsCount = mentionOnlyMethodsCount,
       totalUsedMethodsCount = totalMethodsObserved,
       coverageRatio = methodCoverageRatio,
       coverageLowerBound95 = methodLowerBound95,
@@ -1576,9 +1690,9 @@ object TypedStatisticalExtractionAndReconstructionEngine {
       claimCoverageLowerBound95 = claimLowerBound95,
       completenessAbstentionRequired = completenessAbstentionRequired,
       completenessDisclosure = if (completenessAbstentionRequired) {
-        "Automated statistical verification covered $verifiedMethodsCount/$totalMethodsObserved distinct statistical methods (95% lower bound $methodLowerBound95) and $supportedCheckedCount/$totalClaimsInventory statistical claims; completeness claims are withheld for ${unsupportedNotAssessedCount + unknownNotAssessedCount} model-dependent or unrecognized method(s)."
+        "Bounded arithmetic reconstruction covered $reconstructedMethodsCount/$totalMethodsObserved distinct statistical methods (0 execution-reproduced; 95% lower bound $methodLowerBound95) and $supportedCheckedCount/$totalClaimsInventory statistical claims; completeness claims are withheld for ${unsupportedNotAssessedCount + unknownNotAssessedCount} model-dependent or unrecognized method(s)."
       } else {
-        "Automated statistical verification covered $verifiedMethodsCount/$totalMethodsObserved distinct statistical methods and $supportedCheckedCount/$totalClaimsInventory statistical claims."
+        "Bounded arithmetic reconstruction covered $reconstructedMethodsCount/$totalMethodsObserved distinct statistical methods (0 execution-reproduced) and $supportedCheckedCount/$totalClaimsInventory statistical claims."
       },
       perMethodStatus = perMethodStatus
     )

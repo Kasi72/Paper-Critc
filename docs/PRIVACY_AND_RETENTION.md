@@ -47,3 +47,21 @@ The server engine (`automated-screening-engine-v3`) is a **manuscript-bound auto
 - Produces only `SOURCE_LOCATED`, `ARITHMETIC_RECONSTRUCTED`, `RULE_SCREENED`, and `UNVERIFIED` evidence states and never emits `EXPERT_VERIFIED` or `validationStatus = "VERIFIED"` without a completed blinded external expert benchmark and human scientific adjudication.
 - Withholds uncalibrated 1–10 academic rubric scores and composite `credibilityScore` on automated outputs (`credibilityScore = 0`, all 6 numeric axis scores `0`, `scoringStatus = "SCREENING_SIGNALS_ONLY"`, with qualitative `screeningSignals` per axis).
 - Classifies quantitative ratio/CI/p-value and 2x2 checks as narrow `ARITHMETIC_CONSISTENCY_SCREEN` checks with explicit `assumptions`, `roundingTolerance`, `modelContext`, `multiplicityContext`, `INDETERMINATE` boundary states, and `humanReviewRequired` routing.
+
+## 5. Blinded Reviewer Anonymity Policy (`DOUBLE_BLIND_OPAQUE_PER_ADJUDICATION_POST_PUBLICATION_PRESERVED`)
+
+- **Post-Publication Anonymity Preserved:** Reviewer identities (`primaryReviewerUid`, `secondaryReviewerUid`), COI disclosures, and session IDs are stored exclusively in server-only collections (`human_adjudications/*`, `confidential_reviewer_ledger/*`, `security_audit_events/*`) with `allow read, write: if false` in `firestore.rules`. Anonymity is preserved indefinitely, including after publication.
+- **Opaque Non-Correlatable Per-Adjudication Tags:** Owner-facing `redacted_adjudications/*` records NEVER emit deterministic UID-derived hashes. Each adjudication generates fresh cryptographically random opaque tags (`ADJ-TAG-<16hex>`) via `crypto.randomBytes(8)`, preventing manuscript owners from linking a reviewer across multiple findings, revisions, appeals, or role changes (`PRIMARY` vs `SECONDARY`).
+- **Owner Audit Event Minimization:** Owner-readable `users/{ownerUid}/adjudication_audit_events/*` documents strictly omit `actorUid`, `actorPseudonym`, `sessionId`, and `reviewerUid` (enforced both in server writers and `firestore.rules`).
+
+## 6. Historical Repository Artifact Governance (Previously Committed Manuscript PDFs)
+
+- **Current Tree Enforcement:** No `.pdf` files are permitted in the repository tree; CI enforces a repo-wide zero-PDF check on every commit.
+- **Historical Git Object Audit & Owner-Approved History Purge:** Although manuscript PDFs were removed from the current working tree, prior commits in public Git history retain historical blobs unless rewritten. Purging Git history is a destructive operation that invalidates commit SHAs, forks, and open PRs and therefore requires **explicit repository-owner approval** before execution:
+  1. Audit all historical PDFs in Git history:
+     `git log --all --stat -- '*.pdf'`
+  2. Obtain written approval from the repository owner and notify all collaborators.
+  3. Run a deterministic mirror scrub using `git filter-repo` (never ad-hoc manual edits):
+     `git filter-repo --path-glob '*.pdf' --invert-paths`
+  4. Force-push rewritten refs (`git push --force --all && git push --force --tags`), request GitHub Support cache/GC purge for dangling SHAs, and verify `git rev-list --objects --all | grep -i '\.pdf$'` returns zero lines.
+

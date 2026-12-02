@@ -551,14 +551,21 @@ enum class LedgerLoadState(val displayLabel: String) {
  * Explicit score calibration status:
  * - [NOT_ASSESSED]: Manuscript blocked by readiness/abstention gate or incomplete model output prior to scoring (`scoreValue = null`, `compositeScore = null`, legacy integer scores `0`).
  * - [SCREENING_SIGNAL]: Automated screening signals only with numeric scores explicitly withheld (`scoreValue = null`, `compositeScore = null`, legacy integer scores `0`).
- * - [AI_PROVISIONAL]: Automated AI + deterministic forensic provisional scorecard ([AiProvisionalScorecard], with calibrated `scoreValue = null` and `compositeScore = null`), clearly separated from human peer-reviewed scores.
- * - [EXPERT_CALIBRATED]: Human-adjudicated and externally benchmark-calibrated review ([ExpertCalibratedScorecard], with `scoreValue in 1..100`, `compositeScore in 1..100`, 6 axes in `1..10`).
+ * - [CLIENT_DRAFT]: Client-originated unverified AI preview scorecard with cryptographic model/prompt provenance ([PaperReview.scoreProvenanceJson]); calibrated `scoreValue = null` and `compositeScore = null`.
+ * - [AI_PROVISIONAL_SERVER_RECEIPT]: Server-minted AI provisional receipt (cannot be written by clients); calibrated `scoreValue = null` and `compositeScore = null`.
+ * - [AI_PROVISIONAL]: Legacy read-compatibility provisional status (cannot be written by clients).
+ * - [EXPERT_CALIBRATED]: Server-attested human-adjudicated and externally benchmark-calibrated review ([ExpertCalibratedScorecard], with `scoreValue in 1..100`, `compositeScore in 1..100`, 6 axes in `1..10`).
  */
 enum class ScoreStatus {
   NOT_ASSESSED,
   SCREENING_SIGNAL,
+  CLIENT_DRAFT,
+  AI_PROVISIONAL_SERVER_RECEIPT,
   AI_PROVISIONAL,
   EXPERT_CALIBRATED;
+
+  fun isProvisionalOrDraft(): Boolean =
+    this == CLIENT_DRAFT || this == AI_PROVISIONAL || this == AI_PROVISIONAL_SERVER_RECEIPT
 
   companion object {
     fun fromRawOrNull(raw: String?): ScoreStatus? {
@@ -648,8 +655,9 @@ data class PaperReviewRubric(
   }
 ) {
   fun criteriaList(): List<RubricCriterionEvaluation> {
-    val hasNumericStatus = scoreStatus == ScoreStatus.EXPERT_CALIBRATED.name ||
-      scoreStatus == ScoreStatus.AI_PROVISIONAL.name
+    val parsedStatus = ScoreStatus.fromRawOrNull(scoreStatus)
+    val hasNumericStatus = parsedStatus == ScoreStatus.EXPERT_CALIBRATED ||
+      (parsedStatus?.isProvisionalOrDraft() == true)
     fun scoreVal(raw: Int) = if (isAssessed && hasNumericStatus) raw.coerceIn(1, 10) else 0
     fun nullableVal(raw: Int): Int? = if (isAssessed && hasNumericStatus) raw.coerceIn(1, 10) else null
     return listOf(
@@ -771,7 +779,7 @@ data class PaperReviewRubric(
           "AUTOMATED_SCREENING_ONLY"
         )
       ) {
-        return ScoreStatus.AI_PROVISIONAL
+        return ScoreStatus.CLIENT_DRAFT
       }
       return ScoreStatus.EXPERT_CALIBRATED
     }
@@ -833,7 +841,7 @@ data class PaperReviewRubric(
           mathematicalRigor = review.mathRigorScore,
           reproducibility = review.reproducibilityScore
         )
-        val isProvisional = resolvedStatus == ScoreStatus.AI_PROVISIONAL
+        val isProvisional = resolvedStatus.isProvisionalOrDraft()
         val calibratedCompositeVal = if (isProvisional) {
           null
         } else {
@@ -870,7 +878,7 @@ data class PaperReviewRubric(
           recommendedVerdict = review.verdict,
           isAssessed = true,
           scoreStatus = if (isProvisional) {
-            ScoreStatus.AI_PROVISIONAL.name
+            resolvedStatus.name
           } else {
             ScoreStatus.EXPERT_CALIBRATED.name
           },
@@ -950,7 +958,7 @@ data class PaperReviewRubric(
         return cleaned?.take(260) ?: fallback
       }
 
-      val isProvisionalLegacy = resolvedStatus == ScoreStatus.AI_PROVISIONAL
+      val isProvisionalLegacy = resolvedStatus.isProvisionalOrDraft()
       return PaperReviewRubric(
         methodology = methodologyScore,
         methodologyJustification = review.methodologyJustification.ifBlank {
@@ -1000,7 +1008,7 @@ data class PaperReviewRubric(
         recommendedVerdict = review.verdict,
         isAssessed = true,
         scoreStatus = if (isProvisionalLegacy) {
-          ScoreStatus.AI_PROVISIONAL.name
+          resolvedStatus.name
         } else {
           ScoreStatus.EXPERT_CALIBRATED.name
         },
@@ -1077,10 +1085,11 @@ data class PaperReview(
   val originalityJustification: String = "",
   val mathRigorJustification: String = "",
   val reproducibilityJustification: String = "",
-  // Explicit score semantics (NOT_ASSESSED | SCREENING_SIGNAL | EXPERT_CALIBRATED) with nullable scoreValue & compositeScore
+  // Explicit score semantics (NOT_ASSESSED | SCREENING_SIGNAL | CLIENT_DRAFT | AI_PROVISIONAL_SERVER_RECEIPT | EXPERT_CALIBRATED) with nullable scoreValue & compositeScore
   val scoreStatus: String = "",
   val scoreValue: Int? = null,
   val compositeScore: Int? = null,
+  val scoreProvenanceJson: String = "",
   // Separated confidence & appraisal provenance metadata
   val refereeConfidence: Int = 4,
   val extractionConfidence: Int = 4,

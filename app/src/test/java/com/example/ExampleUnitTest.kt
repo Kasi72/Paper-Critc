@@ -1054,4 +1054,55 @@ class ExampleUnitTest {
     assertTrue("Must preserve end of long first cell", reconstructed.contains("LONG_TITLE_END"))
     assertTrue("Must preserve trailing cells after long first cell", reconstructed.contains("Figure 2 Page 9"))
   }
+
+  @Test
+  fun dossierFormattingEngine_extractsMedicalHighlightsAndHumanizesV3EnumsAndMarkdownHeaders() {
+    val rawServerText = """
+      # Automated Scientific Screening Dossier: Psychiatric Bed Trial
+      ## Stage 01e — Quantitative Audit
+      Status: METHOD_RESULT_RECONSTRUCTED and CODE_TOKEN_SCREENED under SCREENING_SIGNALS_ONLY.
+      MCID_NOT_ASSESSABLE_FROM_SUPPLIED_MATERIAL: missing threshold.
+    """.trimIndent()
+
+    val blocks = DossierFormattingEngine.parseStructuredBlocks(rawServerText)
+    val subHeaders = blocks.filterIsInstance<ReportBlock.SubHeader>()
+    assertTrue("Must convert # and ## Markdown headings into SubHeader blocks", subHeaders.size >= 2)
+    val paragraphs = blocks.filterIsInstance<ReportBlock.Paragraph>().joinToString(" ") { it.text }
+    assertFalse("Must humanize METHOD_RESULT_RECONSTRUCTED", paragraphs.contains("METHOD_RESULT_RECONSTRUCTED"))
+    assertFalse("Must humanize CODE_TOKEN_SCREENED", paragraphs.contains("CODE_TOKEN_SCREENED"))
+    assertTrue("Must contain humanized 'Method & result reconstructed'", paragraphs.contains("Method & result reconstructed"))
+
+    val sampleMedicalJson = """
+      {
+        "codeReproducibilityState": "CODE_TOKEN_SCREENED",
+        "routingResult": {
+          "effectiveClassification": "PARALLEL_GROUP_RCT",
+          "confidence": 0.92,
+          "selectedReportingGuidelines": [{"code": "CONSORT-2010"}, {"code": "CONSORT-Harms"}]
+        },
+        "riskOfBiasProfile": {
+          "primaryFramework": "RoB_2",
+          "overallQualitativeJudgment": "SOME_CONCERNS"
+        },
+        "clinicalApplicability": {
+          "category": "PARTIALLY_APPLICABLE"
+        },
+        "statisticalMethodCoverage": {
+          "reconstructedMethodsCount": 3,
+          "resultLinkedMethodsCount": 2,
+          "plannedOnlyMethodsCount": 1
+        }
+      }
+    """.trimIndent()
+
+    val medicalBlocks = DossierFormattingEngine.extractMedicalAuditHighlights(
+      medicalAuditDossierJson = sampleMedicalJson,
+      seniorClinicianSummary = "Odds ratio and CI are consistent. MCID_NOT_ASSESSABLE_FROM_SUPPLIED_MATERIAL: missing comparator.",
+      codeReproducibilityState = "CODE_TOKEN_SCREENED"
+    )
+    assertTrue("Must produce SubHeader, Callout, and AuditTable blocks", medicalBlocks.size >= 3)
+    val auditTable = medicalBlocks.filterIsInstance<ReportBlock.AuditTable>().firstOrNull()
+    assertNotNull("Must produce an AuditTable summarizing EQUATOR, RoB, Transportability, and Method Ontology", auditTable)
+    assertTrue("AuditTable must include >= 4 structured rows", (auditTable?.rows?.size ?: 0) >= 4)
+  }
 }

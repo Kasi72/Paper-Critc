@@ -2116,15 +2116,6 @@ async function runServerRefereeAdjudication({
     standardizedLabel: coverageLabel,
   });
 
-  const abstractSummary = `Automated server screening of "${title}" (${design}, ${totalTextPages} text page(s), PDF vision=${pdfVisionState.state}, SHA-256 ${recomputedManuscriptSha256.slice(0, 12)}): reconstructed ${claimsReconstructed} quantitative expression(s), recorded ${consistentArithmeticChecks} consistent arithmetic check(s), ${indeterminateStatisticalChecks} indeterminate boundary/context item(s), and flagged ${majorStatisticalDiscrepancies} discrepancy/risk item(s). Numeric 1-10 scores withheld (SCREENING_SIGNALS_ONLY); human scientific adjudication required.`;
-  const blueTeamVerification = `Anchored ${findings.filter((f) => f.evidenceState !== EVIDENCE_STATES.UNVERIFIED).length} verbatim source finding(s) against manuscript digest ${recomputedManuscriptSha256.slice(0, 12)}; readiness=${readinessCode}, visionState=${pdfVisionState.state}, methodsPresent=${methodsPresent}, resultsPresent=${resultsPresent}. No finding is labeled EXPERT_VERIFIED.`;
-  const redTeamCritique =
-    majorStatisticalDiscrepancies > 0
-      ? `Automated screening flagged ${majorStatisticalDiscrepancies} source-anchored discrepancy/risk item(s) (${criticalCount} critical, ${majorCount} major): ${findings.filter((f) => f.severity === "CRITICAL" || f.severity === "MAJOR").map((f) => f.title).join("; ")}.`
-      : `Automated screening found no definite arithmetic interval/2x2 contradictions across ${claimsReconstructed} reconstructed expression(s) (${indeterminateStatisticalChecks} indeterminate boundary/context check(s)) in "${title}"; substantive scientific validity still requires human referee adjudication.`;
-  const mathAuditReport = `Narrow arithmetic consistency screen: discovered=${claimsDiscovered}, reconstructed=${claimsReconstructed}, consistentChecks=${consistentArithmeticChecks}, indeterminate=${indeterminateStatisticalChecks}, discrepancies=${majorStatisticalDiscrepancies}.`;
-  const codeAuditReport = codeAuditState.label;
-  const editorNote = `Decision=${refereeDecision}, Verdict=${verdict} (${job.reviewMode}), ValidationStatus=${validationStatus}, ScoringStatus=${scoringStatus}. Engine role: manuscript-bound automated screening and audit assistant with cryptographic provenance; human scientific adjudication required (externallyValidated=false).`;
   const medicalAuditBundle = buildBoundedMedicalAuditDossierServer({
     manuscriptText,
     replicationCodeText,
@@ -2142,10 +2133,96 @@ async function runServerRefereeAdjudication({
     ? ALLOWED_SCORE_STATUSES.NOT_ASSESSED
     : ALLOWED_SCORE_STATUSES.SCREENING_SIGNAL;
 
+  const equatorCodes = (medicalAuditBundle.medicalAuditDossier.routingResult.selectedReportingGuidelines || [])
+    .map((g) => (typeof g === "string" ? g : g.code || g.id || ""))
+    .filter(Boolean)
+    .join(", ") || "EQUATOR-General";
+  const robFramework = medicalAuditBundle.medicalAuditDossier.riskOfBiasProfile.primaryFramework || "RoB";
+  const robOverall = medicalAuditBundle.medicalAuditDossier.riskOfBiasProfile.overallQualitativeJudgment || "INSUFFICIENT_INFORMATION";
+  const clinicalCategory = medicalAuditBundle.medicalAuditDossier.clinicalApplicability.category || "APPLICABILITY_UNDETERMINED";
+
+  const abstractSummary = `Automated server screening of "${title}" (${design}, ${totalTextPages} text page(s), PDF vision=${pdfVisionState.state}, SHA-256 ${recomputedManuscriptSha256.slice(0, 12)}): reconstructed ${claimsReconstructed} quantitative expression(s), recorded ${consistentArithmeticChecks} consistent arithmetic check(s), ${indeterminateStatisticalChecks} indeterminate boundary/context item(s), and flagged ${majorStatisticalDiscrepancies} discrepancy/risk item(s). Numeric 1-10 scores withheld (SCREENING_SIGNALS_ONLY); human scientific adjudication required.`;
+
+  const anchoredFindings = findings.filter((f) => f.evidenceState !== EVIDENCE_STATES.UNVERIFIED);
+  const blueTeamVerification = [
+    `Anchored ${anchoredFindings.length} verbatim source finding(s) against manuscript digest ${recomputedManuscriptSha256.slice(0, 12)}; readiness=${readinessCode}, visionState=${pdfVisionState.state}, methodsPresent=${methodsPresent}, resultsPresent=${resultsPresent}. No finding is labeled EXPERT_VERIFIED.`,
+    "",
+    "[STAGE 02a–03c — SOURCE-ANCHORED VERIFICATION LEDGER]",
+    "| Finding ID | Verification State | Source Anchor | Verbatim Quote / Verification Basis |",
+    "| :--- | :--- | :--- | :--- |",
+    ...(findings.length > 0
+      ? findings.map((f) => {
+          const anchor = (f.supportingEvidence && f.supportingEvidence[0]) || {};
+          const loc = anchor.pageNumber > 0 ? `p. ${anchor.pageNumber} (${anchor.section || "Body"})` : anchor.section || "Manuscript";
+          const quoteSnippet = String(anchor.exactQuote || f.verificationNotes || f.allegation || "")
+            .replace(/\|/g, "/")
+            .replace(/\s+/g, " ")
+            .slice(0, 140);
+          return `| ${f.id} | ${f.evidenceState} | ${loc} | ${quoteSnippet} |`;
+        })
+      : ["| NONE | SOURCE_LOCATED | Full Text | No structural or arithmetic contradictions flagged |"]),
+  ].join("\n");
+
+  const criticalAndMajorFindings = findings.filter((f) => f.severity === "CRITICAL" || f.severity === "MAJOR");
+  const redTeamCritique = [
+    majorStatisticalDiscrepancies > 0
+      ? `Automated screening flagged ${majorStatisticalDiscrepancies} source-anchored discrepancy/risk item(s) (${criticalCount} critical, ${majorCount} major): ${criticalAndMajorFindings.map((f) => f.title).join("; ")}.`
+      : `Automated screening found no definite arithmetic interval/2x2 contradictions across ${claimsReconstructed} reconstructed expression(s) (${indeterminateStatisticalChecks} indeterminate boundary/context check(s)) in "${title}"; substantive scientific validity still requires human referee adjudication.`,
+    ...(findings.length > 0
+      ? [
+          "",
+          "[STAGE 01a–01g — PRIORITIZED METHODOLOGICAL & QUANTITATIVE FINDINGS]",
+          ...findings.map(
+            (f) =>
+              `[${f.severity}] ${f.id} — ${f.title} (${f.evidenceState}): ${f.allegation}${f.recommendedCorrection ? ` Recommended Action: ${f.recommendedCorrection}` : ""}`
+          ),
+        ]
+      : []),
+  ].join("\n");
+
+  const mathAuditReport = [
+    `Narrow arithmetic consistency screen: discovered=${claimsDiscovered}, reconstructed=${claimsReconstructed}, consistentChecks=${consistentArithmeticChecks}, indeterminate=${indeterminateStatisticalChecks}, discrepancies=${majorStatisticalDiscrepancies}.`,
+    "",
+    "[STAGE 01e — STATISTICAL METHOD ONTOLOGY & RECONSTRUCTION COVERAGE]",
+    "| Statistical Audit Dimension | Screened Outcome / Count | Methodological & Coverage Gate |",
+    "| :--- | :--- | :--- |",
+    `| Narrow Arithmetic Reconstructions | ${consistentArithmeticChecks}/${claimsReconstructed} consistent (${majorStatisticalDiscrepancies} discrepancy, ${indeterminateStatisticalChecks} indeterminate) | Exact 2x2, ratio CI symmetry, participant flow & proportion bounds |`,
+    `| Statistical Method Ontology V3 | Reconstructed: ${statisticalMethodCoverage.reconstructedMethodsCount || 0} / Linked: ${statisticalMethodCoverage.resultLinkedMethodsCount || 0} / Planned: ${statisticalMethodCoverage.plannedOnlyMethodsCount || 0} | Execution sections only (coverageRatio=${statisticalMethodCoverage.coverageRatio}, unknown=${statisticalMethodCoverage.unknownNotAssessedCount || 0}) |`,
+    `| Visual & Table Extraction | Tables: ${visualAndSupplementaryCoverage.tables.cellsReconciled}/${visualAndSupplementaryCoverage.tables.detectedInText} / Figures: ${visualAndSupplementaryCoverage.figures.valuesExtracted}/${visualAndSupplementaryCoverage.figures.detectedInText} | Omitted visual/supplement items: ${totalOmittedVisualAndSupplementaryItems} (completenessAbstention=${completenessAbstentionRequired}) |`,
+  ].join("\n");
+
+  const codeAuditReport = [
+    codeAuditState.label,
+    "",
+    "[STAGE 01i — REPRODUCIBILITY, EQUATOR & CLINICAL TRANSPORTABILITY PROFILE]",
+    "| Audit Dimension | Assessed Classification | Bounded Screening Evidence & Governance Gate |",
+    "| :--- | :--- | :--- |",
+    `| Code & Artifact Reproducibility | ${finalCodeReproducibilityState} | Unexecuted artifacts receive zero execution credit |`,
+    `| Study Design & EQUATOR Routing | ${medicalAuditBundle.medicalAuditDossier.routingResult.effectiveClassification} | Selected guidelines: ${equatorCodes} |`,
+    `| Risk-of-Bias Profile (${robFramework}) | ${robOverall} | Preserves INSUFFICIENT_INFORMATION uncertainty; human confirmation required |`,
+    `| Clinical Applicability & Transportability | ${clinicalCategory} | 7-dimension transportability gate (human sign-off required) |`,
+  ].join("\n");
+
+  const editorNote = [
+    `Decision=${refereeDecision}, Verdict=${verdict} (${job.reviewMode}), ValidationStatus=${validationStatus}, ScoringStatus=${scoringStatus}. Engine role: manuscript-bound automated screening and audit assistant with cryptographic provenance; human scientific adjudication required (externallyValidated=false).`,
+    "",
+    "[STAGE 08a–08b — SENIOR-CLINICIAN SYNTHESIS & HUMAN ADJUDICATION GATE]",
+    `Executive Assessment: ${medicalAuditBundle.seniorClinicianSummary}`,
+    ...(criticalAndMajorFindings.length > 0
+      ? [
+          "",
+          "[PRIORITIZED REVISION & RECONCILIATION ACTIONS]",
+          ...criticalAndMajorFindings.map(
+            (f, idx) => `${idx + 1}. [${f.id}] ${f.title}: ${f.recommendedCorrection || f.allegation}`
+          ),
+        ]
+      : []),
+  ].join("\n");
+
   const formattedDossier = [
     `# Automated Scientific Screening Dossier (Cryptographic Provenance): ${title}`,
     `Authors: ${authors} (confidence=${metadataExtraction.authors.confidence}) | Year: ${publicationYear || "Unconfirmed"} (confidence=${metadataExtraction.publicationYear.confidence})`,
-    `Study Design: ${design} (${medicalAuditBundle.medicalAuditDossier.routingResult.effectiveClassification}) | Readiness: ${readinessCode} | Vision: ${pdfVisionState.state} | Decision: ${refereeDecision} | Verdict: ${verdict}`,
+    `Study Design: ${design} (${medicalAuditBundle.medicalAuditDossier.routingResult.effectiveClassification}) | EQUATOR: ${equatorCodes} | Readiness: ${readinessCode} | Vision: ${pdfVisionState.state} | Decision: ${refereeDecision} | Verdict: ${verdict}`,
     `Notice: NOT PEER REVIEWED BY A HUMAN — Automated screening output only (ValidationStatus=${validationStatus}).`,
     `Scoring Status: ${scoringStatus} / scoreStatus=${scoreStatus} (Calibrated 1-10 scores and composite credibilityScore withheld pending human adjudication)`,
     `Engine Manifest SHA-256: ${medicalAuditBundle.engineManifestSha256}`,
@@ -2161,7 +2238,7 @@ async function runServerRefereeAdjudication({
     mathAuditReport,
     `Statistical Method Coverage: assessed=${statisticalMethodCoverage.supportedCheckedCount}, unsupported_NOT_ASSESSED=${statisticalMethodCoverage.unsupportedNotAssessedCount}, coverageRatio=${statisticalMethodCoverage.coverageRatio}`,
     "",
-    "## Code Artifact Binding & Audit Status",
+    "## Code Artifact Binding, EQUATOR & Risk-of-Bias Profile",
     `${codeAuditReport} [${finalCodeReproducibilityState}]`,
     "",
     "## Source-Anchored Findings",

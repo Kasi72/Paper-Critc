@@ -2276,9 +2276,19 @@ object PdfReportExporter {
     }
 
     // Section 05: Reproducibility, Provenance & Clinical/Policy Applicability
-    if (review.codeAuditReport.isNotBlank()) {
+    val medicalHighlightBlocks = DossierFormattingEngine.extractMedicalAuditHighlights(
+      medicalAuditDossierJson = review.medicalAuditDossierJson,
+      seniorClinicianSummary = review.seniorClinicianSummary,
+      codeReproducibilityState = review.codeReproducibilityState
+    )
+    if (review.codeAuditReport.isNotBlank() || medicalHighlightBlocks.isNotEmpty()) {
       drawSectionHeader("05", "REPRODUCIBILITY, PROVENANCE & CLINICAL APPLICABILITY", "TRANSFERABILITY")
-      drawStructuredBlocks(review.codeAuditReport, stripInternalTags = true)
+      if (medicalHighlightBlocks.isNotEmpty()) {
+        drawReportBlocks(medicalHighlightBlocks)
+      }
+      if (review.codeAuditReport.isNotBlank()) {
+        drawStructuredBlocks(review.codeAuditReport, stripInternalTags = true)
+      }
     }
 
     // Section 06: Balanced Final Assessment, Decision & Action Roadmap

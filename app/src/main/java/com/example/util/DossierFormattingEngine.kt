@@ -328,7 +328,46 @@ object DossierFormattingEngine {
   fun humanizeInternalEnums(raw: String): String {
     if (raw.isBlank()) return raw
     val replacements = listOf(
+      "MCID_NOT_ASSESSABLE_FROM_SUPPLIED_MATERIAL" to "MCID not assessable from supplied material",
       "NOT_ASSESSABLE_FROM_SUPPLIED_MATERIAL" to "Not assessable from supplied material",
+      "ABSTAIN_MISSING_COMPARATOR_OR_THRESHOLD" to "Abstained (missing comparator or threshold)",
+      "AI_PROVISIONAL_SERVER_RECEIPT" to "Server receipt verified",
+      "METHOD_RESULT_RECONSTRUCTED" to "Method & result reconstructed",
+      "METHOD_EXECUTED_REPORTED" to "Method reported in results",
+      "METHOD_EXECUTION_VERIFIED" to "Method reconstructed",
+      "METHOD_RESULT_LINKED" to "Method & result linked",
+      "METHOD_CLAIM_LOCATED" to "Method claim located",
+      "METHOD_MENTION_ONLY" to "Mentioned only",
+      "METHOD_PLANNED" to "Method planned in methods",
+      "METHOD_UNKNOWN" to "Not assessed / unknown",
+      "CODE_REPRODUCTION_FAILED" to "Code reproduction failed",
+      "CODE_EXECUTED_REPRODUCED" to "Code executed & reproduced",
+      "CODE_BOUND_NOT_EXECUTED" to "Code bound (not executed)",
+      "CODE_STATICALLY_AUDITED" to "Code statically audited",
+      "CODE_TOKEN_SCREENED" to "Code token-screened (not executed)",
+      "CODE_STATIC_CHECKED" to "Code static-checked (not executed)",
+      "CODE_NOT_SUPPLIED" to "Code not supplied",
+      "CODE_REPRODUCED" to "Code reproduced",
+      "CODE_EXECUTED" to "Code executed",
+      "CODE_PARSED" to "Code parsed (not executed)",
+      "ARITHMETIC_RECONSTRUCTED" to "Arithmetic reconstructed",
+      "DIRECT_QUOTE_VERIFIED" to "Direct quote verified",
+      "GUARDED_PRELIMINARY_SCREEN" to "Guarded preliminary screen",
+      "AUTOMATED_SCREENING_ONLY" to "Automated screening only",
+      "SCREENING_SIGNALS_ONLY" to "Screening signals only",
+      "SCREENING_SIGNAL" to "Screening signal",
+      "EXPERT_CALIBRATED" to "Expert calibrated",
+      "AI_PROVISIONAL" to "Provisional screening",
+      "CLIENT_DRAFT" to "Client draft",
+      "HUMAN_CONFIRMED" to "Human confirmed",
+      "SOURCE_LOCATED" to "Source located",
+      "RULE_SCREENED" to "Rule screened",
+      "APPLICABILITY_UNDETERMINED" to "Applicability undetermined",
+      "APPLICABILITY_UNCERTAIN" to "Applicability uncertain",
+      "DIRECTLY_APPLICABLE" to "Directly applicable",
+      "PARTIALLY_APPLICABLE" to "Partially applicable",
+      "INDIRECT_EVIDENCE" to "Indirect evidence",
+      "INSUFFICIENT_INFORMATION" to "Insufficient information",
       "REPORTED_BUT_INADEQUATE" to "Reported but inadequate",
       "REPORTED_AND_ADEQUATE" to "Reported and adequate",
       "DOCUMENTED_AND_ADEQUATE" to "Documented and adequate",
@@ -338,6 +377,7 @@ object DossierFormattingEngine {
       "FATAL_TO_PRIMARY_CONCLUSION" to "Fatal to primary conclusion",
       "MATERIALLY_WEAKENS_CONFIDENCE" to "Materially weakens confidence",
       "REQUIRES_REPORTING_CORRECTION" to "Requires reporting correction",
+      "REQUIRES_MANUAL_RECONCILIATION" to "Requires manual reconciliation",
       "WORTHWHILE_ENHANCEMENT" to "Worthwhile enhancement",
       "COSMETIC_OR_EDITORIAL" to "Cosmetic or editorial",
       "INTERNAL_CONTRADICTION" to "Internal contradiction",
@@ -348,6 +388,10 @@ object DossierFormattingEngine {
       "MODEL_MISMATCH" to "Model / design mismatch",
       "POSSIBLE_BIAS" to "Possible bias / screening signal",
       "POTENTIAL_RISK" to "Potential risk",
+      "SOME_CONCERNS" to "Some concerns",
+      "HIGH_RISK" to "High risk",
+      "LOW_RISK" to "Low risk",
+      "NOT_APPLICABLE_TO_DESIGN" to "Not applicable to design",
       "NOT_APPLICABLE" to "Not applicable",
       "NOT_ASSESSABLE" to "Not assessable",
       "NOT_REPORTED" to "Not reported"
@@ -371,11 +415,12 @@ object DossierFormattingEngine {
     val blocks = mutableListOf<ReportBlock>()
     val lines = clean.lines()
 
+    val markdownHeaderRegex = Regex("""^(#{1,4})\s+(.+)$""")
     val severityRegex = Regex(
       """^(?:[-•*]\s*)?\[(CRITICAL|MAJOR|MINOR|DISMISSED|MUST FIX|SHOULD FIX|RECOMMENDED|PASS|WARN|FAIL)(?:[^\]]*)\]\s*(.+)$""",
       RegexOption.IGNORE_CASE
     )
-    val bulletContribRegex = Regex("""^(\[(?:C|RT|F|EQ|Q|R|S|E|STAT|M)-?\d+\])\s*(.+)$""")
+    val bulletContribRegex = Regex("""^(\[(?:C|RT|F|EQ|Q|R|S|E|STAT|M|SRV)-?[A-Za-z0-9_-]*\d+\])\s*(.+)$""")
     val numberedItemRegex = Regex("""^(\d{1,2}\.)\s+(.+)$""")
     val dashBulletRegex = Regex("""^(?:•|-|\*)\s+(.+)$""")
     val calloutRegex = Regex(
@@ -470,7 +515,32 @@ object DossierFormattingEngine {
         continue
       }
 
-      // 1. Centralized Internal Bracket Header Classifier (NEVER renders outer '[' or ']')
+      // 1a. Markdown Heading (# Title, ## Section, ### Subsection) -> SubHeader
+      val mdMatch = markdownHeaderRegex.matchEntire(line)
+      if (mdMatch != null) {
+        val rawHeading = humanizeInternalEnums(mdMatch.groupValues[2].trim())
+        val splitParts = rawHeading.split(Regex("""\s+[—–-]\s+|:\s+"""), limit = 2)
+        if (splitParts.size == 2 && splitParts[0].trim().length <= 28) {
+          blocks.add(
+            ReportBlock.SubHeader(
+              tag = splitParts[0].trim().uppercase(Locale.US),
+              title = toReadableHeaderTitle(splitParts[1].trim())
+            )
+          )
+        } else {
+          val levelTag = if (mdMatch.groupValues[1].length == 1) "REPORT" else "SECTION"
+          blocks.add(
+            ReportBlock.SubHeader(
+              tag = levelTag,
+              title = toReadableHeaderTitle(rawHeading)
+            )
+          )
+        }
+        idx++
+        continue
+      }
+
+      // 1b. Centralized Internal Bracket Header Classifier (NEVER renders outer '[' or ']')
       val internalHeaderType = classifyInternalHeader(line)
       if (internalHeaderType != null) {
         blocks.add(buildSubHeaderFromInternalBracket(line, internalHeaderType))
@@ -597,6 +667,152 @@ object DossierFormattingEngine {
   }
 
   /**
+   * Pure-Kotlin extractor that converts `medicalAuditDossierJson`, `seniorClinicianSummary`, and
+   * `codeReproducibilityState` into structured [ReportBlock] items (SubHeader, Callout, AuditTable)
+   * for both Compose UI and A4 PDF rendering without relying on Android stub `org.json.JSONObject`.
+   */
+  fun extractMedicalAuditHighlights(
+    medicalAuditDossierJson: String,
+    seniorClinicianSummary: String,
+    codeReproducibilityState: String
+  ): List<ReportBlock> {
+    if (medicalAuditDossierJson.isBlank() && seniorClinicianSummary.isBlank() && codeReproducibilityState.isBlank()) {
+      return emptyList()
+    }
+    val blocks = mutableListOf<ReportBlock>()
+    blocks.add(
+      ReportBlock.SubHeader(
+        tag = "CLINICAL & REPRODUCIBILITY SYNTHESIS",
+        title = "Senior-Clinician & Bounded Methodological Screening"
+      )
+    )
+
+    if (seniorClinicianSummary.isNotBlank()) {
+      val cleanedSummary = cleanAcademicProse(humanizeInternalEnums(seniorClinicianSummary))
+      blocks.add(
+        ReportBlock.Callout(
+          title = "Senior-Clinician Screening Synthesis",
+          body = cleanedSummary,
+          tone = CalloutTone.INFO
+        )
+      )
+    }
+
+    fun extractStringField(json: String, key: String): String {
+      val m = Regex(""""${Regex.escape(key)}"\s*:\s*"([^"\\]{1,180})"""").find(json)
+      return m?.groupValues?.getOrNull(1)?.trim().orEmpty()
+    }
+
+    fun extractNumberField(json: String, key: String): String {
+      val m = Regex(""""${Regex.escape(key)}"\s*:\s*(-?\d+(?:\.\d+)?)""").find(json)
+      return m?.groupValues?.getOrNull(1)?.trim().orEmpty()
+    }
+
+    val rows = mutableListOf<List<String>>()
+
+    // 1. Code & Artifact Reproducibility State
+    val rawCodeState = codeReproducibilityState.ifBlank {
+      extractStringField(medicalAuditDossierJson, "codeReproducibilityState")
+    }
+    if (rawCodeState.isNotBlank()) {
+      rows.add(
+        listOf(
+          "Code & Artifact Reproducibility",
+          humanizeInternalEnums(rawCodeState.replace('_', ' ')),
+          "Execution credit requires sandbox lockfile, input/output SHA-256 & exit code 0"
+        )
+      )
+    }
+
+    if (medicalAuditDossierJson.isNotBlank()) {
+      // 2. Study Design & EQUATOR Routing
+      val effectiveDesign = extractStringField(medicalAuditDossierJson, "effectiveClassification")
+        .ifBlank { extractStringField(medicalAuditDossierJson, "primaryDesign") }
+      val routingConf = extractNumberField(medicalAuditDossierJson, "confidence")
+      val equatorCodes = Regex(""""code"\s*:\s*"([A-Z0-9+_.\-]{3,28})"""")
+        .findAll(medicalAuditDossierJson)
+        .map { it.groupValues[1] }
+        .distinct()
+        .take(4)
+        .toList()
+      if (effectiveDesign.isNotBlank() || equatorCodes.isNotEmpty()) {
+        val designLabel = humanizeInternalEnums(effectiveDesign).replace('_', ' ').ifBlank { "Screened Study Design" }
+        val equatorDetail = if (equatorCodes.isNotEmpty()) {
+          "EQUATOR: ${equatorCodes.joinToString(", ")}" +
+            (if (routingConf.isNotBlank()) " (routing conf: $routingConf)" else "")
+        } else {
+          if (routingConf.isNotBlank()) "Routing confidence: $routingConf" else "Deterministic study-design routing"
+        }
+        rows.add(listOf("Study Design & EQUATOR Guideline", designLabel, equatorDetail))
+      }
+
+      // 3. Framework Risk-of-Bias Profile
+      val primaryFramework = extractStringField(medicalAuditDossierJson, "primaryFramework")
+      val overallRob = extractStringField(medicalAuditDossierJson, "overallQualitativeJudgment")
+        .ifBlank { extractStringField(medicalAuditDossierJson, "overallJudgment") }
+      if (primaryFramework.isNotBlank() || overallRob.isNotBlank()) {
+        val fwLabel = primaryFramework.replace('_', '-').ifBlank { "Domain RoB Profile" }
+        val robJudgment = humanizeInternalEnums(overallRob).ifBlank { "Domain-level screening" }
+        rows.add(
+          listOf(
+            "Risk-of-Bias Profile ($fwLabel)",
+            robJudgment,
+            "Preserves Insufficient Information uncertainty; human confirmation required"
+          )
+        )
+      }
+
+      // 4. Clinical Applicability & Transportability
+      val applicabilitySection = Regex(""""clinicalApplicability"\s*:\s*\{[^{}]*?"category"\s*:\s*"([A-Z_]+)"""")
+        .find(medicalAuditDossierJson)
+        ?.groupValues?.getOrNull(1)
+        .orEmpty()
+        .ifBlank { extractStringField(medicalAuditDossierJson, "transportabilityStatus") }
+      if (applicabilitySection.isNotBlank()) {
+        rows.add(
+          listOf(
+            "Clinical Applicability & Transportability",
+            humanizeInternalEnums(applicabilitySection),
+            "7-dimension transportability gate (population, setting, intervention, comparator, outcomes, follow-up, exclusions)"
+          )
+        )
+      }
+
+      // 5. Statistical Method & Visual Extraction Coverage
+      val reconstructedCount = extractNumberField(medicalAuditDossierJson, "reconstructedMethodsCount")
+      val plannedCount = extractNumberField(medicalAuditDossierJson, "plannedOnlyMethodsCount")
+      val linkedCount = extractNumberField(medicalAuditDossierJson, "resultLinkedMethodsCount")
+      if (reconstructedCount.isNotBlank() || plannedCount.isNotBlank() || linkedCount.isNotBlank()) {
+        val rec = reconstructedCount.ifBlank { "0" }
+        val lnk = linkedCount.ifBlank { "0" }
+        val pln = plannedCount.ifBlank { "0" }
+        rows.add(
+          listOf(
+            "Statistical Method Ontology",
+            "Reconstructed: $rec | Linked: $lnk | Planned: $pln",
+            "Execution sections only (Abstract & unclassified text excluded from denominator)"
+          )
+        )
+      }
+    }
+
+    if (rows.isNotEmpty()) {
+      blocks.add(
+        ReportBlock.AuditTable(
+          headers = listOf(
+            "Audit Dimension",
+            "Assessed Status / Classification",
+            "Bounded Screening Evidence & Governance Gate"
+          ),
+          rows = rows
+        )
+      )
+    }
+
+    return blocks
+  }
+
+  /**
    * Produces a clean, publication-ready citation subtitle that gracefully omits blank authors,
    * missing years, or empty venue strings without stray punctuation like " () • ".
    */
@@ -632,7 +848,19 @@ object DossierFormattingEngine {
     val query = rawQuery.trim()
     if (query.length < 2) return emptyList()
 
+    val findingsText = runCatching {
+      review.parsedFindings().joinToString("\n") { f ->
+        val quote = f.supportingEvidence.firstOrNull()?.exactQuote.orEmpty()
+        "[${f.id}] ${f.title} (${f.severity} / ${f.status.displayBadge}): ${f.allegation} $quote ${f.recommendedCorrection}"
+      }
+    }.getOrDefault("")
+
     val sections = listOf(
+      Triple(
+        "Source-Anchored Evidence Ledger",
+        0 to 0,
+        listOf(findingsText, review.seniorClinicianSummary).filter { it.isNotBlank() }.joinToString("\n")
+      ),
       Triple(
         "Executive Summary & RQ",
         0 to 1,
@@ -640,7 +868,8 @@ object DossierFormattingEngine {
           review.abstractSummary,
           review.researchQuestion,
           review.keyMethodology,
-          review.coreContributions
+          review.coreContributions,
+          review.seniorClinicianSummary
         ).filter { it.isNotBlank() }.joinToString("\n")
       ),
       Triple("Senior Editor Memo", 0 to 2, review.editorNote),

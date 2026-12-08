@@ -1771,6 +1771,28 @@ class Reviewer2PipelineService {
 
     val codeAuditReport = if (options.enableCodeAudit) {
       buildString {
+        appendLine("[STAGE 01i — BOUNDED METHODOLOGICAL, EQUATOR & REPRODUCIBILITY PROFILE]")
+        appendLine("| Audit Dimension | Assessed Classification | Bounded Screening Evidence & Gate |")
+        appendLine("| :--- | :--- | :--- |")
+        appendLine(
+          "| Study Design & EQUATOR Routing | ${boundedMedicalAudit.routingResult.effectiveClassification.displayLabel} | " +
+            "EQUATOR: ${boundedMedicalAudit.routingResult.selectedReportingGuidelines.joinToString(", ") { it.code }.ifBlank { "General" }} " +
+            "(routing conf: ${"%.2f".format(Locale.US, boundedMedicalAudit.routingResult.confidence)}) |"
+        )
+        appendLine(
+          "| Risk-of-Bias Profile (${boundedMedicalAudit.riskOfBiasProfile.primaryFramework.replace('_', '-')}) | " +
+            "${boundedMedicalAudit.riskOfBiasProfile.overallQualitativeJudgment.displayBadge} | " +
+            "Domain-level profile preserving uncertainty; human confirmation required |"
+        )
+        appendLine(
+          "| Clinical Applicability & Transportability | ${boundedMedicalAudit.clinicalApplicability.category.displayBadge} | " +
+            "${boundedMedicalAudit.clinicalApplicability.applicabilityToPsychiatricPractice.replace('|', '/').take(140)} |"
+        )
+        appendLine(
+          "| Code & Artifact Reproducibility | ${boundedMedicalAudit.codeReproducibilityState.displayBadge} | " +
+            "Execution credit requires sandbox lockfile, input/output SHA-256 & exit code 0 |"
+        )
+        appendLine()
         if (forensicReport.proceduralLeakageAlerts.isNotEmpty()) {
           appendLine("[PRE-FLIGHT DOMAIN-EXACT AUDIT FLAGS (${forensicReport.studyDesign.displayName})]")
           forensicReport.proceduralLeakageAlerts.forEach { flag ->
@@ -1874,7 +1896,21 @@ class Reviewer2PipelineService {
       codeAuditReport = codeAuditReport,
       editorNote = com.example.util.DossierFormattingEngine.cleanAcademicProse(compiledEditorAndReviewerNote),
       copyeditSuggestions = copyeditSuggestions,
-      reviewerQuestions = fortifyReviewerQuestions
+      reviewerQuestions = fortifyReviewerQuestions,
+      significanceScore = finalSignificanceScore,
+      scoreStatus = resolvedScoreStatus,
+      refereeConfidence = calibratedRefereeConfidence,
+      extractionConfidence = extractionConfidence,
+      coverageDisclosure = coverageDisclosure,
+      seniorClinicianSummary = boundedMedicalAudit.seniorClinicianSummary,
+      codeReproducibilityState = boundedMedicalAudit.codeReproducibilityState.displayBadge,
+      structuredFindings = refereeOutput.mergedFindings,
+      methodologyJustification = methodologyJustification,
+      significanceJustification = significanceJustification,
+      clarityJustification = clarityJustification,
+      originalityJustification = originalityJustification,
+      mathRigorJustification = mathRigorJustification,
+      reproducibilityJustification = reproducibilityJustification
     )
 
     val finalValidationStatus = validationStatus
@@ -6847,7 +6883,21 @@ class Reviewer2PipelineService {
       codeAuditReport: String,
       editorNote: String,
       copyeditSuggestions: String,
-      reviewerQuestions: String
+      reviewerQuestions: String,
+      significanceScore: Int = 0,
+      scoreStatus: String = "",
+      refereeConfidence: Int = 0,
+      extractionConfidence: Int = 0,
+      coverageDisclosure: String = "",
+      seniorClinicianSummary: String = "",
+      codeReproducibilityState: String = "",
+      structuredFindings: List<ReviewFinding> = emptyList(),
+      methodologyJustification: String = "",
+      significanceJustification: String = "",
+      clarityJustification: String = "",
+      originalityJustification: String = "",
+      mathRigorJustification: String = "",
+      reproducibilityJustification: String = ""
     ): String {
       val dateStr = SimpleDateFormat("yyyy-MM-dd", Locale.US).format(Date())
       val divider = "=".repeat(68)
@@ -6877,10 +6927,19 @@ class Reviewer2PipelineService {
         appendLine("Track          : ${if (isEmpirical) "Empirical (01a Breaker / 01b Butcher / 01c Shredder)" else "Theoretical / Non-Empirical (01a + 01a_2)"}")
         appendLine("Date           : $dateStr")
         val hasNumericScores = credibilityScore > 0L ||
-          listOf(noveltyScore, methodologyScore, mathRigorScore, reproducibilityScore, clarityScore).any { it > 0 }
+          listOf(noveltyScore, methodologyScore, mathRigorScore, reproducibilityScore, clarityScore, significanceScore).any { it > 0 }
+        val resolvedStatusLabel = scoreStatus.ifBlank {
+          when {
+            verdict == "INSUFFICIENT_EVIDENCE_FOR_ASSESSMENT" -> ScoreStatus.NOT_ASSESSED.name
+            hasNumericScores -> ScoreStatus.CLIENT_DRAFT.name
+            else -> ScoreStatus.SCREENING_SIGNAL.name
+          }
+        }
+        appendLine("Score Status   : $resolvedStatusLabel")
         if (hasNumericScores) {
-          appendLine("Credibility    : $credibilityScore / 100")
-          appendLine("6-Axis Scores  : Novelty=$noveltyScore/10 | Methodology=$methodologyScore/10 | Math=$mathRigorScore/10 | Repro=$reproducibilityScore/10 | Clarity=$clarityScore/10")
+          appendLine("Credibility    : $credibilityScore / 100 ($resolvedStatusLabel)")
+          val sigPart = if (significanceScore > 0) " | Significance=$significanceScore/10" else ""
+          appendLine("6-Axis Scores  : Methodology=$methodologyScore/10$sigPart | Math=$mathRigorScore/10 | Repro=$reproducibilityScore/10 | Originality=$noveltyScore/10 | Clarity=$clarityScore/10")
         } else if (verdict == "INSUFFICIENT_EVIDENCE_FOR_ASSESSMENT") {
           appendLine("Credibility    : NOT ASSESSED (Readiness Gate Blocked)")
           appendLine("6-Axis Scores  : NOT ASSESSED")
@@ -6889,9 +6948,70 @@ class Reviewer2PipelineService {
           appendLine("6-Axis Scores  : WITHHELD (Calibrated 1-10 scores require server-verified human adjudication)")
         }
         appendLine("Decision       : ${verdict.replace('_', ' ')}")
+        if (refereeConfidence > 0 || extractionConfidence > 0) {
+          appendLine("Confidence     : Scientific Appraisal=${refereeConfidence.coerceIn(1, 5)}/5 | Extraction=${extractionConfidence.coerceIn(1, 5)}/5")
+        }
+        if (coverageDisclosure.isNotBlank()) {
+          appendLine("Coverage Gate  : $coverageDisclosure")
+        }
         if (forensicReport != null) {
-          appendLine("Domain         : ${forensicReport.detectedDiscipline}")
+          appendLine("Domain         : ${forensicReport.detectedDiscipline} (${forensicReport.studyDesign.displayName})")
           appendLine("Pre-Flight Scan: ${forensicReport.wordCount} words, ${forensicReport.extractedEquations.size} eqs, ${forensicReport.proceduralLeakageAlerts.size} forensic flags")
+        }
+        val justifications = listOf(
+          "Methodology (25%)" to methodologyJustification,
+          "Statistical & Math Rigor (20%)" to mathRigorJustification,
+          "Significance (15%)" to significanceJustification,
+          "Reproducibility (15%)" to reproducibilityJustification,
+          "Originality (15%)" to originalityJustification,
+          "Clarity (10%)" to clarityJustification
+        ).filter { it.second.isNotBlank() }
+        if (justifications.isNotEmpty()) {
+          appendLine()
+          appendLine("[6-Axis Criterion Rationales]")
+          justifications.forEach { (axis, text) ->
+            appendLine("• $axis: ${com.example.util.DossierFormattingEngine.humanizeInternalEnums(text.trim())}")
+          }
+        }
+        if (seniorClinicianSummary.isNotBlank() || codeReproducibilityState.isNotBlank()) {
+          appendLine()
+          appendLine(subDivider)
+          appendLine("CLINICIAN, EQUATOR, RISK-OF-BIAS & REPRODUCIBILITY SYNTHESIS")
+          appendLine(subDivider)
+          if (codeReproducibilityState.isNotBlank()) {
+            appendLine("Code Reproducibility State: ${com.example.util.DossierFormattingEngine.humanizeInternalEnums(codeReproducibilityState)}")
+          }
+          if (seniorClinicianSummary.isNotBlank()) {
+            appendLine(com.example.util.DossierFormattingEngine.humanizeInternalEnums(seniorClinicianSummary.trim()))
+          }
+        }
+        if (structuredFindings.isNotEmpty()) {
+          appendLine()
+          appendLine(subDivider)
+          appendLine("SOURCE-ANCHORED EVIDENCE LEDGER (${structuredFindings.size} ADJUDICATED FINDINGS)")
+          appendLine(subDivider)
+          structuredFindings.forEach { f ->
+            val anchor = f.supportingEvidence.firstOrNull()
+            val counterQuote = f.counterEvidence.firstOrNull()?.exactQuote.orEmpty()
+            val pageLabel = if (anchor != null && anchor.pageNumber > 0) "p. ${anchor.pageNumber}" else "Page unanchored"
+            val sectionLabel = anchor?.section?.takeIf { it.isNotBlank() } ?: "Manuscript"
+            appendLine("[${f.id}] ${f.title}")
+            appendLine("  Severity & Status : ${f.severity} | ${f.status.displayBadge} | Reporting: ${com.example.util.DossierFormattingEngine.humanizeInternalEnums(f.reportingStatus)}")
+            appendLine("  Allegation        : ${com.example.util.DossierFormattingEngine.humanizeInternalEnums(f.allegation)}")
+            if (anchor != null && anchor.exactQuote.isNotBlank()) {
+              appendLine("  Source Quote      : ($pageLabel, $sectionLabel) \"${anchor.exactQuote.trim()}\"")
+            }
+            if (counterQuote.isNotBlank()) {
+              appendLine("  Counterevidence   : \"${counterQuote.trim()}\"")
+            }
+            if (f.recommendedCorrection.isNotBlank()) {
+              appendLine("  Required Action   : ${com.example.util.DossierFormattingEngine.humanizeInternalEnums(f.recommendedCorrection)}")
+            }
+            if (f.overturnEvidence.isNotBlank() && f.overturnEvidence != f.recommendedCorrection) {
+              appendLine("  Overturn Criteria : ${com.example.util.DossierFormattingEngine.humanizeInternalEnums(f.overturnEvidence)}")
+            }
+            appendLine()
+          }
         }
         appendLine()
         appendLine(subDivider)

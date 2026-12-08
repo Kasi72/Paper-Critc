@@ -1590,10 +1590,10 @@ fun DossierDetailView(
             item {
               RefereeDimensionBreakdownCard(review = review)
             }
-            if (review.seniorClinicianSummary.isNotBlank() || review.codeReproducibilityState.isNotBlank()) {
+            if (review.seniorClinicianSummary.isNotBlank() || review.codeReproducibilityState.isNotBlank() || review.medicalAuditDossierJson.isNotBlank()) {
               item {
                 IosGroupedCard(
-                  header = "Clinician & Reproducibility Screening Summary",
+                  header = "Clinician, EQUATOR, Risk-of-Bias & Reproducibility Summary",
                   modifier = Modifier.testTag("dossier_senior_clinician_card")
                 ) {
                   val codeState = review.codeReproducibilityState.ifBlank { "CODE_NOT_SUPPLIED" }
@@ -1607,9 +1607,23 @@ fun DossierDetailView(
                   if (review.seniorClinicianSummary.isNotBlank()) {
                     Spacer(modifier = Modifier.height(6.dp))
                     Text(
-                      text = review.seniorClinicianSummary.trim(),
+                      text = DossierFormattingEngine.humanizeInternalEnums(review.seniorClinicianSummary.trim()),
                       style = MaterialTheme.typography.bodySmall,
                       color = MaterialTheme.colorScheme.onSurface
+                    )
+                  }
+                  val medicalTableBlocks = remember(review.id, review.medicalAuditDossierJson, review.codeReproducibilityState) {
+                    DossierFormattingEngine.extractMedicalAuditHighlights(
+                      medicalAuditDossierJson = review.medicalAuditDossierJson,
+                      seniorClinicianSummary = "",
+                      codeReproducibilityState = review.codeReproducibilityState
+                    ).filterIsInstance<ReportBlock.AuditTable>()
+                  }
+                  if (medicalTableBlocks.isNotEmpty()) {
+                    Spacer(modifier = Modifier.height(8.dp))
+                    StructuredReportBlocksColumn(
+                      blocks = medicalTableBlocks,
+                      textScale = reportTextScale
                     )
                   }
                 }
@@ -2955,7 +2969,7 @@ private fun StructuredReportBlocksColumn(
               verticalAlignment = Alignment.CenterVertically
             ) {
               Text(
-                text = block.headers.firstOrNull().orEmpty().uppercase(Locale.US),
+                text = block.headers.joinToString(" • ").uppercase(Locale.US),
                 style = MaterialTheme.typography.labelSmall,
                 fontFamily = JetBrainsMonoFamily,
                 fontSize = (9.5f * textScale).sp,
@@ -2988,19 +3002,21 @@ private fun StructuredReportBlocksColumn(
                 cells.size >= 4 -> cells[2]
                 cells.size == 3 -> cells[1]
                 else -> ""
-              }.trim().uppercase(Locale.US)
+              }.trim()
+              val statusUpper = statusRaw.uppercase(Locale.US)
               val detailText = when {
                 cells.size >= 4 -> cells[3]
                 cells.size == 3 -> cells[2]
                 cells.size == 2 -> cells[1]
                 else -> ""
               }
-              val badgeColor = when (statusRaw) {
-                "PASS" -> CupertinoGreen
-                "WARN", "MAJOR" -> CupertinoAmber
-                "FAIL", "CRITICAL" -> CupertinoRed
+              val badgeColor = when {
+                statusUpper == "PASS" || statusUpper.contains("LOW RISK") || statusUpper.contains("DIRECTLY APPLICABLE") -> CupertinoGreen
+                statusUpper in setOf("WARN", "MAJOR") || statusUpper.contains("CONCERNS") || statusUpper.contains("PARTIALLY") || statusUpper.contains("UNDETERMINED") -> CupertinoAmber
+                statusUpper in setOf("FAIL", "CRITICAL") || statusUpper.contains("HIGH RISK") -> CupertinoRed
                 else -> CupertinoIndigo
               }
+              val isCompactPill = statusRaw.isNotBlank() && statusRaw.length <= 24
               val rowBg = if (rowIdx % 2 == 0) {
                 MaterialTheme.colorScheme.surface
               } else {
@@ -3028,7 +3044,7 @@ private fun StructuredReportBlocksColumn(
                     color = MaterialTheme.colorScheme.onSurface,
                     modifier = Modifier.weight(1f)
                   )
-                  if (statusRaw.isNotBlank()) {
+                  if (isCompactPill) {
                     Spacer(modifier = Modifier.width(8.dp))
                     val statusPill = SquircleShape(cornerRadius = 4.dp, smoothing = 0.88f)
                     Box(
@@ -3038,7 +3054,7 @@ private fun StructuredReportBlocksColumn(
                         .padding(horizontal = 7.dp, vertical = 2.dp)
                     ) {
                       Text(
-                        text = statusRaw,
+                        text = statusUpper,
                         style = MaterialTheme.typography.labelSmall,
                         fontFamily = JetBrainsMonoFamily,
                         fontSize = (9f * textScale).sp,
@@ -3049,6 +3065,17 @@ private fun StructuredReportBlocksColumn(
                       )
                     }
                   }
+                }
+                if (statusRaw.isNotBlank() && !isCompactPill) {
+                  Text(
+                    text = statusRaw,
+                    style = MaterialTheme.typography.labelSmall.copy(
+                      fontFamily = JetBrainsMonoFamily,
+                      fontSize = (10.5f * textScale).sp
+                    ),
+                    fontWeight = FontWeight.SemiBold,
+                    color = badgeColor
+                  )
                 }
                 if (evidenceText.isNotBlank()) {
                   Text(

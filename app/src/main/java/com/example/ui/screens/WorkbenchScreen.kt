@@ -87,6 +87,7 @@ import com.example.ui.components.IosSubTabBar
 import com.example.ui.components.IosSubTabEntry
 import com.example.ui.components.LocalNeumorphicPalette
 import com.example.ui.components.SquircleShape
+import com.example.ui.components.EditorialMetricPill
 import com.example.ui.components.neuRaised
 import com.example.ui.components.neuRecessed
 import com.example.ui.theme.AmberGold400
@@ -96,6 +97,7 @@ import com.example.ui.theme.CupertinoGreen
 import com.example.ui.theme.CupertinoIndigo
 import com.example.ui.theme.CupertinoRed
 import com.example.ui.theme.JetBrainsMonoFamily
+import com.example.ui.theme.PlayfairDisplayFamily
 import com.example.ui.theme.SlateNavy900
 import com.example.ui.viewmodel.PipelineExecutionState
 import com.example.ui.viewmodel.WorkbenchFormState
@@ -335,8 +337,10 @@ fun WorkbenchScreen(
               DossierFormattingEngine.normalizeTitle(formState.title)
             },
             style = MaterialTheme.typography.titleMedium,
-            fontWeight = FontWeight.ExtraBold,
-            letterSpacing = (-0.3).sp,
+            fontFamily = PlayfairDisplayFamily,
+            fontSize = 18.sp,
+            fontWeight = FontWeight.Bold,
+            letterSpacing = (-0.2).sp,
             color = MaterialTheme.colorScheme.primary,
             maxLines = 2,
             overflow = TextOverflow.Ellipsis
@@ -348,6 +352,21 @@ fun WorkbenchScreen(
             maxLines = 1,
             overflow = TextOverflow.Ellipsis
           )
+          Row(
+            horizontalArrangement = Arrangement.spacedBy(6.dp),
+            verticalAlignment = Alignment.CenterVertically
+          ) {
+            EditorialMetricPill(
+              label = "DOMAIN",
+              value = resolvedPreFlight.detectedDiscipline.substringBefore(" /").take(14),
+              accentColor = CupertinoIndigo
+            )
+            EditorialMetricPill(
+              label = "CLAIMS",
+              value = "${resolvedPreFlight.statisticalClaims.size + resolvedPreFlight.extractedSampleSizes.size}",
+              accentColor = CupertinoBlue
+            )
+          }
         }
       }
 
@@ -362,17 +381,18 @@ fun WorkbenchScreen(
         // Left Raised Telemetry Capsule
         Row(
           modifier = Modifier
-            .weight(1.25f)
+            .weight(1.32f)
             .neuRaised(
               cornerRadius = 18.dp,
               elevation = 6.dp,
               surfaceColor = palette.surfaceRaised
             )
-            .padding(horizontal = 13.dp, vertical = 12.dp),
+            .padding(horizontal = 12.dp, vertical = 12.dp),
           horizontalArrangement = Arrangement.SpaceBetween,
           verticalAlignment = Alignment.CenterVertically
         ) {
           HeroTelemetryMetric("WORDS", "${resolvedPreFlight.wordCount}", MaterialTheme.colorScheme.onSurface)
+          HeroTelemetryMetric("EQS", "${resolvedPreFlight.extractedEquations.size}", CupertinoBlue)
           HeroTelemetryMetric("QUANT", "${resolvedPreFlight.quantForensics.diagnosticTable.size}", CupertinoIndigo)
           HeroTelemetryMetric(
             label = "SCAN",
@@ -387,7 +407,7 @@ fun WorkbenchScreen(
         Box(
           contentAlignment = Alignment.Center,
           modifier = Modifier
-            .weight(0.75f)
+            .weight(0.68f)
             .then(
               if (isRunningNow) {
                 Modifier.neuRecessed(
@@ -399,13 +419,14 @@ fun WorkbenchScreen(
                 Modifier.neuRaised(
                   cornerRadius = runPillRadius,
                   elevation = 6.dp,
-                  surfaceColor = palette.surfaceRaised
+                  surfaceColor = palette.surfaceRaised,
+                  accentGlowColor = MaterialTheme.colorScheme.primary.copy(alpha = 0.25f)
                 )
               }
             )
             .clip(runPillShape)
             .clickable(enabled = !isRunningNow) { triggerRunPipeline() }
-            .padding(horizontal = 12.dp, vertical = 14.dp)
+            .padding(horizontal = 10.dp, vertical = 14.dp)
             .testTag("hero_quick_run_audit_button")
         ) {
           Text(
@@ -570,57 +591,94 @@ fun WorkbenchScreen(
                   style = MaterialTheme.typography.bodySmall,
                   color = MaterialTheme.colorScheme.onSurfaceVariant
                 )
-                Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                Column(verticalArrangement = Arrangement.spacedBy(10.dp)) {
                   BenchmarkManuscriptCatalog.samples.forEachIndexed { index, sample ->
                     val isSelected = formState.title == sample.title
-                    val cardShape = SquircleShape(cornerRadius = 9.dp, smoothing = 0.86f)
-                    Surface(
-                      color = if (isSelected) {
-                        CupertinoBlue.copy(alpha = 0.12f)
-                      } else {
-                        MaterialTheme.colorScheme.surfaceVariant.copy(alpha = 0.45f)
-                      },
-                      shape = cardShape,
+                    val cardRadius = 14.dp
+                    val cardShape = SquircleShape(cornerRadius = cardRadius, smoothing = 0.86f)
+                    Box(
                       modifier = Modifier
                         .fillMaxWidth()
-                        .clip(cardShape)
-                        .border(
-                          width = if (isSelected) 1.dp else 0.5.dp,
-                          color = if (isSelected) CupertinoBlue else MaterialTheme.colorScheme.outlineVariant.copy(alpha = 0.4f),
-                          shape = cardShape
+                        .then(
+                          if (isSelected) {
+                            Modifier.neuRecessed(
+                              cornerRadius = cardRadius,
+                              depth = 3.5.dp,
+                              cavityColor = palette.surfaceRecessed,
+                              focusGlowColor = CupertinoBlue
+                            )
+                          } else {
+                            Modifier.neuRaised(
+                              cornerRadius = cardRadius,
+                              elevation = 4.dp,
+                              surfaceColor = palette.surfaceRaised
+                            )
+                          }
                         )
+                        .clip(cardShape)
                         .clickable { onSelectBenchmark(sample) }
+                        .padding(12.dp)
                         .testTag("benchmark_sample_card_$index")
                     ) {
                       Row(
                         verticalAlignment = Alignment.CenterVertically,
                         horizontalArrangement = Arrangement.SpaceBetween,
-                        modifier = Modifier.padding(11.dp)
+                        modifier = Modifier.fillMaxWidth()
                       ) {
-                        Column(modifier = Modifier.weight(1f)) {
-                          Text(
-                            text = sample.badge,
-                            style = MaterialTheme.typography.labelSmall,
-                            fontFamily = JetBrainsMonoFamily,
-                            color = CupertinoBlue,
-                            fontWeight = FontWeight.Bold
-                          )
+                        Column(
+                          modifier = Modifier.weight(1f),
+                          verticalArrangement = Arrangement.spacedBy(3.dp)
+                        ) {
+                          Row(
+                            verticalAlignment = Alignment.CenterVertically,
+                            horizontalArrangement = Arrangement.spacedBy(6.dp)
+                          ) {
+                            Text(
+                              text = sample.badge,
+                              style = MaterialTheme.typography.labelSmall,
+                              fontFamily = JetBrainsMonoFamily,
+                              color = CupertinoBlue,
+                              fontWeight = FontWeight.ExtraBold
+                            )
+                            if (isSelected) {
+                              val activePill = SquircleShape(cornerRadius = 4.dp, smoothing = 0.88f)
+                              Box(
+                                modifier = Modifier
+                                  .clip(activePill)
+                                  .background(CupertinoGreen)
+                                  .padding(horizontal = 5.dp, vertical = 1.5.dp)
+                              ) {
+                                Text(
+                                  text = "LOADED",
+                                  style = MaterialTheme.typography.labelSmall,
+                                  fontFamily = JetBrainsMonoFamily,
+                                  fontSize = 8.sp,
+                                  fontWeight = FontWeight.ExtraBold,
+                                  color = Color.White
+                                )
+                              }
+                            }
+                          }
                           Text(
                             text = sample.title,
                             style = MaterialTheme.typography.titleSmall,
-                            fontWeight = FontWeight.Bold
+                            fontFamily = PlayfairDisplayFamily,
+                            fontSize = 15.5.sp,
+                            fontWeight = FontWeight.Bold,
+                            color = MaterialTheme.colorScheme.onSurface
                           )
                           Text(
                             text = "${sample.authors} (${sample.year}) • ${sample.venue}",
-                            style = MaterialTheme.typography.bodySmall,
+                            style = MaterialTheme.typography.labelSmall,
                             color = MaterialTheme.colorScheme.onSurfaceVariant
                           )
                         }
+                        Spacer(modifier = Modifier.width(8.dp))
                         IosSquircleIconBadge(
-                          icon = Icons.Default.Description,
-                          tint = CupertinoBlue,
-                          size = 32.dp,
-                          cornerRadius = 7.dp
+                          icon = if (isSelected) Icons.Default.CheckCircle else Icons.Default.Description,
+                          tint = if (isSelected) CupertinoGreen else CupertinoBlue,
+                          size = 34.dp,
+                          cornerRadius = 9.dp
                         )
                       }
                     }
@@ -1246,6 +1304,66 @@ fun WorkbenchScreen(
       header = "Execute 30-Stage Adversarial Review"
     ) {
       Column(verticalArrangement = Arrangement.spacedBy(10.dp)) {
+        // 4-Phase 30-Stage Pipeline Architecture Matrix Strip
+        val runningStageCode = (pipelineState as? PipelineExecutionState.Running)?.stageCode.orEmpty()
+        val activePhaseIdx = when {
+          runningStageCode.startsWith("00") -> 0
+          runningStageCode.startsWith("01") -> 1
+          runningStageCode.startsWith("02") || runningStageCode.startsWith("03") -> 2
+          runningStageCode.isNotBlank() -> 3
+          else -> -1
+        }
+        Row(
+          modifier = Modifier.fillMaxWidth(),
+          horizontalArrangement = Arrangement.spacedBy(6.dp)
+        ) {
+          listOf(
+            Triple("I. PREP", "00a–00c", CupertinoBlue),
+            Triple("II. RED", "01a–01n", CupertinoRed),
+            Triple("III. BLUE", "02a–03c", CupertinoGreen),
+            Triple("IV. EDIT", "04a–09c", CupertinoIndigo)
+          ).forEachIndexed { idx, (phaseTitle, rangeTag, phaseColor) ->
+            val isPhaseActive = activePhaseIdx == idx
+            val phaseShape = SquircleShape(cornerRadius = 8.dp, smoothing = 0.88f)
+            Column(
+              modifier = Modifier
+                .weight(1f)
+                .clip(phaseShape)
+                .background(
+                  if (isPhaseActive) phaseColor.copy(alpha = 0.18f)
+                  else MaterialTheme.colorScheme.surfaceVariant.copy(alpha = 0.35f)
+                )
+                .border(
+                  width = if (isPhaseActive) 1.dp else 0.5.dp,
+                  color = if (isPhaseActive) phaseColor else phaseColor.copy(alpha = 0.25f),
+                  shape = phaseShape
+                )
+                .padding(vertical = 6.dp, horizontal = 4.dp),
+              horizontalAlignment = Alignment.CenterHorizontally
+            ) {
+              Text(
+                text = phaseTitle,
+                style = MaterialTheme.typography.labelSmall,
+                fontFamily = JetBrainsMonoFamily,
+                fontSize = 8.5.sp,
+                fontWeight = FontWeight.ExtraBold,
+                color = phaseColor,
+                maxLines = 1,
+                softWrap = false
+              )
+              Text(
+                text = rangeTag,
+                style = MaterialTheme.typography.labelSmall,
+                fontFamily = JetBrainsMonoFamily,
+                fontSize = 7.8.sp,
+                color = MaterialTheme.colorScheme.onSurfaceVariant,
+                maxLines = 1,
+                softWrap = false
+              )
+            }
+          }
+        }
+
         when (pipelineState) {
           is PipelineExecutionState.Running -> {
             var elapsedSeconds by remember { mutableIntStateOf(0) }

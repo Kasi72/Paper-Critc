@@ -98,6 +98,7 @@ import com.example.ui.theme.CupertinoIndigo
 import com.example.ui.theme.CupertinoTeal
 import com.example.ui.theme.JetBrainsMonoFamily
 import com.example.ui.theme.MyApplicationTheme
+import com.example.ui.theme.PlayfairDisplayFamily
 import com.example.ui.theme.SlateNavy900
 import com.example.ui.viewmodel.ArchiveUiState
 import com.example.ui.viewmodel.PaperCriticViewModel
@@ -576,24 +577,38 @@ private fun IosTopHeaderBar(
           size = 42.dp,
           cornerRadius = 21.dp
         )
-        Column {
+        Column(verticalArrangement = Arrangement.spacedBy(2.dp)) {
           Text(
             text = "Paper Critic",
             style = MaterialTheme.typography.titleMedium,
-            fontWeight = FontWeight.ExtraBold,
-            letterSpacing = (-0.25).sp,
+            fontFamily = PlayfairDisplayFamily,
+            fontSize = 19.sp,
+            fontWeight = FontWeight.Bold,
+            letterSpacing = (-0.2).sp,
             color = MaterialTheme.colorScheme.onSurface
           )
-          Text(
-            text = subtitle,
-            style = MaterialTheme.typography.labelSmall,
-            fontFamily = JetBrainsMonoFamily,
-            fontSize = 9.5.sp,
-            letterSpacing = 0.85.sp,
-            color = MaterialTheme.colorScheme.primary,
-            maxLines = 1,
-            overflow = TextOverflow.Ellipsis
-          )
+          Row(
+            verticalAlignment = Alignment.CenterVertically,
+            horizontalArrangement = Arrangement.spacedBy(5.dp)
+          ) {
+            Box(
+              modifier = Modifier
+                .size(6.dp)
+                .clip(SquircleShape(cornerRadius = 3.dp, smoothing = 0.88f))
+                .background(if (isSignedIn) CupertinoGreen else MaterialTheme.colorScheme.primary)
+            )
+            Text(
+              text = subtitle,
+              style = MaterialTheme.typography.labelSmall,
+              fontFamily = JetBrainsMonoFamily,
+              fontSize = 9.5.sp,
+              letterSpacing = 0.85.sp,
+              fontWeight = FontWeight.Bold,
+              color = MaterialTheme.colorScheme.primary,
+              maxLines = 1,
+              overflow = TextOverflow.Ellipsis
+            )
+          }
         }
       }
 

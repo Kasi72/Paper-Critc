@@ -112,17 +112,20 @@ import com.example.data.model.PaperReview
 import com.example.data.model.PaperReviewRubric
 import com.example.data.model.ReviewFinding
 import com.example.data.model.ScoreStatus
+import com.example.ui.components.EditorialMetricPill
 import com.example.ui.components.IosCredibilityArcGauge
 import com.example.ui.components.IosGroupedCard
 import com.example.ui.components.IosInsetDivider
 import com.example.ui.components.IosSecondarySquircleButton
 import com.example.ui.components.IosSegmentedControl
 import com.example.ui.components.IosSettingToggleRow
+import com.example.ui.components.IosSixAxisRadarChart
 import com.example.ui.components.IosSquircleButton
 import com.example.ui.components.IosSquircleIconBadge
 import com.example.ui.components.IosSubTabBar
 import com.example.ui.components.IosSubTabEntry
 import com.example.ui.components.LocalNeumorphicPalette
+import com.example.ui.components.NeuStackedLedgerBar
 import com.example.ui.components.SquircleShape
 import com.example.ui.components.neuRaised
 import com.example.ui.components.neuRecessed
@@ -132,6 +135,7 @@ import com.example.ui.theme.CupertinoGreen
 import com.example.ui.theme.CupertinoIndigo
 import com.example.ui.theme.CupertinoRed
 import com.example.ui.theme.JetBrainsMonoFamily
+import com.example.ui.theme.PlayfairDisplayFamily
 import com.example.ui.viewmodel.FollowUpQaState
 import com.example.ui.viewmodel.RefereeChatMessageUi
 import com.example.ui.viewmodel.RefereeChatUiState
@@ -1249,17 +1253,53 @@ fun DossierDetailView(
         Text(
           text = normalizedDisplayTitle,
           style = MaterialTheme.typography.titleMedium,
+          fontFamily = PlayfairDisplayFamily,
+          fontSize = 19.5.sp,
+          lineHeight = 25.sp,
+          letterSpacing = (-0.2).sp,
           fontWeight = FontWeight.Bold,
           color = MaterialTheme.colorScheme.onSurface
         )
 
-        Spacer(modifier = Modifier.height(3.dp))
+        Spacer(modifier = Modifier.height(4.dp))
 
         Text(
           text = cleanCitationLine,
           style = MaterialTheme.typography.labelSmall,
+          fontSize = 11.sp,
           color = MaterialTheme.colorScheme.onSurfaceVariant
         )
+
+        Spacer(modifier = Modifier.height(8.dp))
+
+        // 4-Phase 30-Stage Pipeline Architecture Ribbon
+        Row(
+          modifier = Modifier
+            .fillMaxWidth()
+            .clip(SquircleShape(cornerRadius = 8.dp, smoothing = 0.88f))
+            .background(MaterialTheme.colorScheme.surfaceVariant.copy(alpha = 0.35f))
+            .padding(horizontal = 9.dp, vertical = 5.dp),
+          horizontalArrangement = Arrangement.SpaceBetween,
+          verticalAlignment = Alignment.CenterVertically
+        ) {
+          listOf(
+            "I. DECONSTRUCT" to CupertinoBlue,
+            "II. RED TEAM" to CupertinoRed,
+            "III. VERIFY" to CupertinoGreen,
+            "IV. EDITOR" to CupertinoIndigo
+          ).forEach { (phaseLabel, phaseTint) ->
+            Text(
+              text = phaseLabel,
+              style = MaterialTheme.typography.labelSmall,
+              fontFamily = JetBrainsMonoFamily,
+              fontSize = 8.sp,
+              fontWeight = FontWeight.ExtraBold,
+              color = phaseTint,
+              maxLines = 1,
+              softWrap = false
+            )
+          }
+        }
 
         Spacer(modifier = Modifier.height(10.dp))
 
@@ -1597,6 +1637,33 @@ fun DossierDetailView(
                   modifier = Modifier.testTag("dossier_senior_clinician_card")
                 ) {
                   val codeState = review.codeReproducibilityState.ifBlank { "CODE_NOT_SUPPLIED" }
+                  val medicalTableBlocks = remember(review.id, review.medicalAuditDossierJson, review.codeReproducibilityState) {
+                    DossierFormattingEngine.extractMedicalAuditHighlights(
+                      medicalAuditDossierJson = review.medicalAuditDossierJson,
+                      seniorClinicianSummary = "",
+                      codeReproducibilityState = review.codeReproducibilityState
+                    ).filterIsInstance<ReportBlock.AuditTable>()
+                  }
+                  val totalChecksCount = medicalTableBlocks.sumOf { it.rows.size }
+
+                  FlowRow(
+                    horizontalArrangement = Arrangement.spacedBy(6.dp),
+                    verticalArrangement = Arrangement.spacedBy(6.dp)
+                  ) {
+                    EditorialMetricPill(
+                      label = "CODE REPRODUCIBILITY",
+                      value = codeState.replace('_', ' '),
+                      accentColor = if (codeState.contains("VERIFIED", ignoreCase = true)) CupertinoGreen else CupertinoIndigo
+                    )
+                    if (totalChecksCount > 0) {
+                      EditorialMetricPill(
+                        label = "CLINICAL AUDIT",
+                        value = "$totalChecksCount DOMAINS",
+                        accentColor = CupertinoBlue
+                      )
+                    }
+                  }
+                  Spacer(modifier = Modifier.height(6.dp))
                   Text(
                     text = "CODE REPRODUCIBILITY: ${codeState.replace('_', ' ')}",
                     style = MaterialTheme.typography.labelSmall,
@@ -1611,13 +1678,6 @@ fun DossierDetailView(
                       style = MaterialTheme.typography.bodySmall,
                       color = MaterialTheme.colorScheme.onSurface
                     )
-                  }
-                  val medicalTableBlocks = remember(review.id, review.medicalAuditDossierJson, review.codeReproducibilityState) {
-                    DossierFormattingEngine.extractMedicalAuditHighlights(
-                      medicalAuditDossierJson = review.medicalAuditDossierJson,
-                      seniorClinicianSummary = "",
-                      codeReproducibilityState = review.codeReproducibilityState
-                    ).filterIsInstance<ReportBlock.AuditTable>()
                   }
                   if (medicalTableBlocks.isNotEmpty()) {
                     Spacer(modifier = Modifier.height(8.dp))
@@ -2632,7 +2692,55 @@ private fun RefereeDimensionBreakdownCard(review: PaperReview) {
         }
       }
     }
-    Spacer(modifier = Modifier.height(10.dp))
+    Spacer(modifier = Modifier.height(12.dp))
+
+    // 6-Axis Scientific Radar Polygon + Executive Telemetry Summary
+    Row(
+      modifier = Modifier.fillMaxWidth(),
+      verticalAlignment = Alignment.CenterVertically,
+      horizontalArrangement = Arrangement.spacedBy(12.dp)
+    ) {
+      IosSixAxisRadarChart(
+        methodology = rubric.methodology,
+        mathRigor = rubric.mathematicalRigor,
+        significance = rubric.significance,
+        reproducibility = rubric.reproducibility,
+        originality = rubric.originality,
+        clarity = rubric.clarity,
+        isAssessed = rubric.isAssessed,
+        size = 152.dp
+      )
+      Column(
+        modifier = Modifier.weight(1f),
+        verticalArrangement = Arrangement.spacedBy(6.dp)
+      ) {
+        Text(
+          text = "6-AXIS FINGERPRINT",
+          style = MaterialTheme.typography.labelSmall,
+          fontFamily = JetBrainsMonoFamily,
+          fontSize = 9.sp,
+          fontWeight = FontWeight.ExtraBold,
+          color = CupertinoIndigo
+        )
+        Text(
+          text = if (rubric.isAssessed) {
+            "Weighted hexagonal profile across Methodology (25%), Math Rigor (20%), Significance (15%), Reproducibility (15%), Originality (15%), and Clarity (10%)."
+          } else {
+            "Numeric 6-axis rubric scores are withheld until quantitative readiness and human/server verification requirements are satisfied."
+          },
+          style = MaterialTheme.typography.labelSmall,
+          fontSize = 10.sp,
+          lineHeight = 14.5.sp,
+          color = MaterialTheme.colorScheme.onSurfaceVariant
+        )
+        EditorialMetricPill(
+          label = "COMPOSITE",
+          value = if (rubric.isAssessed) "${rubric.overallCredibilityScore}/100" else "WITHHELD",
+          accentColor = if (rubric.isAssessed) CupertinoBlue else CupertinoAmber
+        )
+      }
+    }
+    Spacer(modifier = Modifier.height(12.dp))
 
     Column(verticalArrangement = Arrangement.spacedBy(12.dp)) {
       criteria.forEach { criterion ->
@@ -2744,6 +2852,8 @@ private fun DossierSectionCard(
     Text(
       text = title,
       style = MaterialTheme.typography.titleMedium,
+      fontFamily = PlayfairDisplayFamily,
+      fontSize = 17.5.sp,
       fontWeight = FontWeight.Bold,
       color = MaterialTheme.colorScheme.onSurface
     )
@@ -3166,9 +3276,31 @@ private fun EvidenceLedgerCard(
 ) {
   val context = LocalContext.current
   var inspectedFinding by remember { mutableStateOf<ReviewFinding?>(null) }
+  var selectedLedgerFilter by remember { mutableIntStateOf(0) }
   val verifiedCount = findings.count { it.status == FindingStatus.VERIFIED }
+  val partialCount = findings.count { it.status == FindingStatus.PARTIALLY_SUPPORTED }
   val contradictedCount = findings.count { it.status == FindingStatus.CONTRADICTED }
   val unverifiedCount = findings.count { it.status == FindingStatus.UNVERIFIED }
+  val criticalCount = findings.count {
+    it.status != FindingStatus.CONTRADICTED && it.severity.equals("CRITICAL", ignoreCase = true)
+  }
+  val majorCount = findings.count {
+    it.status != FindingStatus.CONTRADICTED && it.severity.equals("MAJOR", ignoreCase = true)
+  }
+  val highSeverityCount = criticalCount + majorCount
+
+  val visibleFindings = remember(findings, selectedLedgerFilter) {
+    when (selectedLedgerFilter) {
+      1 -> findings.filter { it.status == FindingStatus.VERIFIED }
+      2 -> findings.filter {
+        it.status != FindingStatus.CONTRADICTED &&
+          (it.severity.equals("CRITICAL", ignoreCase = true) || it.severity.equals("MAJOR", ignoreCase = true))
+      }
+      3 -> findings.filter { it.status == FindingStatus.UNVERIFIED || it.status == FindingStatus.PARTIALLY_SUPPORTED }
+      4 -> findings.filter { it.status == FindingStatus.CONTRADICTED }
+      else -> findings
+    }
+  }
 
   IosGroupedCard(
     header = "Source-Anchored Evidence Ledger (${findings.size} Findings)",
@@ -3178,7 +3310,56 @@ private fun EvidenceLedgerCard(
       verticalArrangement = Arrangement.spacedBy(10.dp),
       modifier = Modifier.testTag("evidence_ledger_card")
     ) {
-      findings.forEach { finding ->
+      NeuStackedLedgerBar(
+        verifiedCount = verifiedCount,
+        partiallySupportedCount = partialCount,
+        unverifiedCount = unverifiedCount,
+        contradictedCount = contradictedCount,
+        criticalCount = criticalCount,
+        majorCount = majorCount
+      )
+
+      // Interactive Ledger Filter Console
+      Row(
+        modifier = Modifier
+          .fillMaxWidth()
+          .horizontalScroll(rememberScrollState()),
+        horizontalArrangement = Arrangement.spacedBy(6.dp),
+        verticalAlignment = Alignment.CenterVertically
+      ) {
+        val filterOptions = listOf(
+          Triple(0, "ALL (${findings.size})", CupertinoBlue),
+          Triple(1, "VERIFIED ($verifiedCount)", CupertinoGreen),
+          Triple(2, "CRIT/MAJOR ($highSeverityCount)", CupertinoRed),
+          Triple(3, "UNVERIFIED (${unverifiedCount + partialCount})", CupertinoAmber),
+          Triple(4, "DISMISSED ($contradictedCount)", CupertinoIndigo)
+        )
+        filterOptions.forEach { (idx, label, tint) ->
+          val isSelected = selectedLedgerFilter == idx
+          val pillShape = SquircleShape(cornerRadius = 8.dp, smoothing = 0.88f)
+          Box(
+            modifier = Modifier
+              .clip(pillShape)
+              .background(if (isSelected) tint else tint.copy(alpha = 0.10f))
+              .border(0.6.dp, if (isSelected) tint else tint.copy(alpha = 0.30f), pillShape)
+              .clickable { selectedLedgerFilter = idx }
+              .padding(horizontal = 9.dp, vertical = 5.dp)
+          ) {
+            Text(
+              text = label,
+              style = MaterialTheme.typography.labelSmall,
+              fontFamily = JetBrainsMonoFamily,
+              fontSize = 8.8.sp,
+              fontWeight = FontWeight.ExtraBold,
+              color = if (isSelected) Color.White else tint,
+              maxLines = 1,
+              softWrap = false
+            )
+          }
+        }
+      }
+
+      visibleFindings.forEach { finding ->
         val accent = when {
           finding.status == FindingStatus.CONTRADICTED -> MaterialTheme.colorScheme.onSurfaceVariant
           finding.severity.equals("CRITICAL", ignoreCase = true) -> CupertinoRed

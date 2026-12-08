@@ -83,11 +83,14 @@ import com.example.data.model.ApiProtocolType
 import com.example.data.model.DefaultAiProviderCatalog
 import com.example.data.model.PaperReview
 import com.example.ui.auth.GoogleSignInButton
+import com.example.ui.components.EditorialMetricPill
+import com.example.ui.components.IosCredibilityArcGauge
 import com.example.ui.components.IosGroupedCard
 import com.example.ui.components.IosInsetDivider
 import com.example.ui.components.IosSecondarySquircleButton
 import com.example.ui.components.IosSegmentedControl
 import com.example.ui.components.IosSettingToggleRow
+import com.example.ui.components.IosSixAxisRadarChart
 import com.example.ui.components.IosSquircleButton
 import com.example.ui.components.IosSquircleIconBadge
 import com.example.ui.components.IosSubTabBar
@@ -102,6 +105,7 @@ import com.example.ui.theme.CupertinoGreen
 import com.example.ui.theme.CupertinoIndigo
 import com.example.ui.theme.CupertinoRed
 import com.example.ui.theme.JetBrainsMonoFamily
+import com.example.ui.theme.PlayfairDisplayFamily
 import com.example.ui.viewmodel.AppSettingsState
 import com.example.ui.viewmodel.ArchiveUiState
 import com.example.ui.viewmodel.ThemeModePreference
@@ -366,6 +370,10 @@ fun ArchiveScreen(
                     .clickable { onOpenReview(itemReview) }
                     .testTag("archive_card_${itemReview.id}")
                 ) {
+                  val itemRubric = itemReview.toRubric()
+                  val isItemUnassessed = !itemRubric.isAssessed
+                  val itemScoreStatus = com.example.data.model.PaperReviewRubric.resolveScoreStatus(itemReview)
+
                   Row(
                     modifier = Modifier.fillMaxWidth(),
                     horizontalArrangement = Arrangement.SpaceBetween,
@@ -383,7 +391,7 @@ fun ArchiveScreen(
                           reviewMode = itemReview.resolvedReviewMode(),
                           domainAppraisal = null,
                           preOrchestratorVerdict = itemReview.verdict,
-                          compositeScore = itemReview.toRubric().overallCredibilityScore
+                          compositeScore = itemRubric.overallCredibilityScore
                         )
                       } else {
                         itemReview.verdict
@@ -435,9 +443,6 @@ fun ArchiveScreen(
 
                     Spacer(modifier = Modifier.width(8.dp))
 
-                    val itemRubric = itemReview.toRubric()
-                    val isItemUnassessed = !itemRubric.isAssessed
-                    val itemScoreStatus = com.example.data.model.PaperReviewRubric.resolveScoreStatus(itemReview)
                     Box(
                       modifier = Modifier
                         .neuRecessed(
@@ -468,6 +473,8 @@ fun ArchiveScreen(
                   Text(
                     text = DossierFormattingEngine.normalizeTitle(itemReview.title),
                     style = MaterialTheme.typography.titleSmall,
+                    fontFamily = PlayfairDisplayFamily,
+                    fontSize = 16.5.sp,
                     fontWeight = FontWeight.Bold,
                     maxLines = 2,
                     overflow = TextOverflow.Ellipsis
@@ -496,6 +503,39 @@ fun ArchiveScreen(
                     maxLines = 2,
                     overflow = TextOverflow.Ellipsis
                   )
+
+                  if (!isItemUnassessed) {
+                    Spacer(modifier = Modifier.height(8.dp))
+                    Row(
+                      modifier = Modifier
+                        .fillMaxWidth()
+                        .clip(SquircleShape(cornerRadius = 7.dp, smoothing = 0.88f))
+                        .background(MaterialTheme.colorScheme.surfaceVariant.copy(alpha = 0.36f))
+                        .padding(horizontal = 8.dp, vertical = 5.dp),
+                      horizontalArrangement = Arrangement.SpaceBetween,
+                      verticalAlignment = Alignment.CenterVertically
+                    ) {
+                      listOf(
+                        "METH" to itemRubric.methodology,
+                        "MATH" to itemRubric.mathematicalRigor,
+                        "SIG" to itemRubric.significance,
+                        "REPRO" to itemRubric.reproducibility,
+                        "ORIG" to itemRubric.originality,
+                        "CLAR" to itemRubric.clarity
+                      ).forEach { (axis, valScore) ->
+                        Text(
+                          text = "$axis $valScore",
+                          style = MaterialTheme.typography.labelSmall,
+                          fontFamily = JetBrainsMonoFamily,
+                          fontSize = 8.5.sp,
+                          fontWeight = FontWeight.Bold,
+                          color = if (valScore >= 7) CupertinoGreen else if (valScore >= 5) CupertinoBlue else CupertinoAmber,
+                          maxLines = 1,
+                          softWrap = false
+                        )
+                      }
+                    }
+                  }
 
                   Spacer(modifier = Modifier.height(10.dp))
                   HorizontalDivider(color = MaterialTheme.colorScheme.outlineVariant.copy(alpha = 0.35f))
@@ -655,7 +695,11 @@ fun ArchiveScreen(
               val avgMath = rubrics.map { it.mathematicalRigor }.average()
               val avgRepro = rubrics.map { it.reproducibility }.average()
 
-              Column(verticalArrangement = Arrangement.spacedBy(10.dp)) {
+              val highTierCount = rubrics.count { it.overallCredibilityScore >= 75 }
+              val moderateTierCount = rubrics.count { it.overallCredibilityScore in 55..74 }
+              val concernTierCount = rubrics.count { it.overallCredibilityScore < 55 }
+
+              Column(verticalArrangement = Arrangement.spacedBy(12.dp)) {
                 Text(
                   text = "Mean Portfolio Credibility Score: $avgCredibility / 100",
                   style = MaterialTheme.typography.titleSmall,
@@ -669,6 +713,56 @@ fun ArchiveScreen(
                     style = MaterialTheme.typography.labelSmall,
                     color = MaterialTheme.colorScheme.onSurfaceVariant
                   )
+                }
+
+                // Portfolio 6-Axis Radar Fingerprint + Mean Credibility Gauge
+                Row(
+                  modifier = Modifier.fillMaxWidth(),
+                  verticalAlignment = Alignment.CenterVertically,
+                  horizontalArrangement = Arrangement.spacedBy(12.dp)
+                ) {
+                  IosSixAxisRadarChart(
+                    methodology = avgMethodology.toInt(),
+                    mathRigor = avgMath.toInt(),
+                    significance = avgSignificance.toInt(),
+                    reproducibility = avgRepro.toInt(),
+                    originality = avgOriginality.toInt(),
+                    clarity = avgClarity.toInt(),
+                    isAssessed = true,
+                    size = 148.dp
+                  )
+                  Column(
+                    modifier = Modifier.weight(1f),
+                    horizontalAlignment = Alignment.CenterHorizontally,
+                    verticalArrangement = Arrangement.spacedBy(8.dp)
+                  ) {
+                    IosCredibilityArcGauge(
+                      score = avgCredibility,
+                      label = "PORTFOLIO",
+                      size = 78.dp,
+                      isAssessed = true
+                    )
+                    Column(
+                      modifier = Modifier.fillMaxWidth(),
+                      verticalArrangement = Arrangement.spacedBy(4.dp)
+                    ) {
+                      EditorialMetricPill(
+                        label = "HIGH (≥75)",
+                        value = "$highTierCount PAPER(S)",
+                        accentColor = CupertinoGreen
+                      )
+                      EditorialMetricPill(
+                        label = "MODERATE",
+                        value = "$moderateTierCount PAPER(S)",
+                        accentColor = CupertinoBlue
+                      )
+                      EditorialMetricPill(
+                        label = "CONCERNS",
+                        value = "$concernTierCount PAPER(S)",
+                        accentColor = CupertinoAmber
+                      )
+                    }
+                  }
                 }
 
                 val metrics = listOf(

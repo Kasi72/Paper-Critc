@@ -981,3 +981,422 @@ fun IosCredibilityArcGauge(
     }
   }
 }
+
+/**
+ * 6-Axis Scientific Appraisal Hexagonal Radar Chart rendered in a sculpted Neumorphic basin.
+ * Plots Methodology (25%), Math Rigor (20%), Significance (15%), Reproducibility (15%),
+ * Originality (15%), and Clarity (10%) on a 0..10 scale.
+ */
+@Composable
+fun IosSixAxisRadarChart(
+  methodology: Int,
+  mathRigor: Int,
+  significance: Int,
+  reproducibility: Int,
+  originality: Int,
+  clarity: Int,
+  isAssessed: Boolean,
+  modifier: Modifier = Modifier,
+  size: Dp = 156.dp
+) {
+  val palette = LocalNeumorphicPalette.current
+  val rawScores = listOf(
+    methodology.coerceIn(0, 10),
+    mathRigor.coerceIn(0, 10),
+    significance.coerceIn(0, 10),
+    reproducibility.coerceIn(0, 10),
+    originality.coerceIn(0, 10),
+    clarity.coerceIn(0, 10)
+  )
+  val avgScore = if (isAssessed) rawScores.average() else 0.0
+  val primaryColor = when {
+    !isAssessed -> CupertinoAmber
+    avgScore >= 7.5 -> CupertinoGreen
+    avgScore >= 5.5 -> CupertinoBlue
+    avgScore >= 4.0 -> CupertinoAmber
+    else -> CupertinoRed
+  }
+  val gridColor = MaterialTheme.colorScheme.onSurfaceVariant.copy(alpha = 0.22f)
+  val spokeColor = MaterialTheme.colorScheme.onSurfaceVariant.copy(alpha = 0.16f)
+
+  val animFactor by animateFloatAsState(
+    targetValue = if (isAssessed) 1f else 0.22f,
+    animationSpec = spring(stiffness = Spring.StiffnessLow),
+    label = "radarScaleAnim"
+  )
+
+  Column(
+    modifier = modifier,
+    horizontalAlignment = Alignment.CenterHorizontally,
+    verticalArrangement = Arrangement.spacedBy(6.dp)
+  ) {
+    Box(
+      contentAlignment = Alignment.Center,
+      modifier = Modifier
+        .size(size)
+        .neuRecessed(
+          cornerRadius = 22.dp,
+          depth = 4.dp,
+          cavityColor = palette.surfaceRecessed
+        )
+        .padding(10.dp)
+    ) {
+      Canvas(modifier = Modifier.size(size - 20.dp)) {
+        val cx = this.size.width / 2f
+        val cy = this.size.height / 2f
+        val maxR = min(cx, cy) * 0.84f
+
+        // 3 concentric hexagonal rings: 33%, 66%, 100%
+        listOf(0.33f, 0.67f, 1.0f).forEach { ringFrac ->
+          val ringPath = Path()
+          val r = maxR * ringFrac
+          for (i in 0 until 6) {
+            val angleRad = (-90.0 + i * 60.0) * PI / 180.0
+            val px = cx + (r * cos(angleRad)).toFloat()
+            val py = cy + (r * sin(angleRad)).toFloat()
+            if (i == 0) ringPath.moveTo(px, py) else ringPath.lineTo(px, py)
+          }
+          ringPath.close()
+          drawPath(
+            path = ringPath,
+            color = gridColor,
+            style = Stroke(width = if (ringFrac == 1.0f) 1.2.dp.toPx() else 0.8.dp.toPx())
+          )
+        }
+
+        // 6 radial spokes from center to vertices
+        for (i in 0 until 6) {
+          val angleRad = (-90.0 + i * 60.0) * PI / 180.0
+          val vx = cx + (maxR * cos(angleRad)).toFloat()
+          val vy = cy + (maxR * sin(angleRad)).toFloat()
+          drawLine(
+            color = spokeColor,
+            start = Offset(cx, cy),
+            end = Offset(vx, vy),
+            strokeWidth = 0.85.dp.toPx()
+          )
+        }
+
+        // Data polygon
+        val dataPath = Path()
+        val vertices = mutableListOf<Offset>()
+        for (i in 0 until 6) {
+          val normalized = if (isAssessed) {
+            (rawScores[i] / 10f).coerceIn(0.12f, 1.0f) * animFactor
+          } else {
+            0.25f
+          }
+          val r = maxR * normalized
+          val angleRad = (-90.0 + i * 60.0) * PI / 180.0
+          val px = cx + (r * cos(angleRad)).toFloat()
+          val py = cy + (r * sin(angleRad)).toFloat()
+          vertices.add(Offset(px, py))
+          if (i == 0) dataPath.moveTo(px, py) else dataPath.lineTo(px, py)
+        }
+        dataPath.close()
+
+        drawPath(
+          path = dataPath,
+          brush = Brush.radialGradient(
+            colors = listOf(
+              primaryColor.copy(alpha = 0.34f),
+              CupertinoIndigo.copy(alpha = 0.16f)
+            ),
+            center = Offset(cx, cy),
+            radius = maxR
+          )
+        )
+        drawPath(
+          path = dataPath,
+          color = primaryColor,
+          style = Stroke(width = 2.dp.toPx(), cap = StrokeCap.Round)
+        )
+
+        vertices.forEach { pt ->
+          drawCircle(
+            color = primaryColor,
+            radius = 3.2.dp.toPx(),
+            center = pt
+          )
+          drawCircle(
+            color = Color.White,
+            radius = 1.3.dp.toPx(),
+            center = pt
+          )
+        }
+      }
+
+      // Vertex labels around the perimeter inside the recessed box
+      Text(
+        text = if (isAssessed) "METH $methodology" else "METH",
+        style = MaterialTheme.typography.labelSmall,
+        fontFamily = JetBrainsMonoFamily,
+        fontSize = 7.5.sp,
+        fontWeight = FontWeight.ExtraBold,
+        color = primaryColor,
+        modifier = Modifier.align(Alignment.TopCenter)
+      )
+      Text(
+        text = if (isAssessed) "REPRO $reproducibility" else "REPRO",
+        style = MaterialTheme.typography.labelSmall,
+        fontFamily = JetBrainsMonoFamily,
+        fontSize = 7.5.sp,
+        fontWeight = FontWeight.Bold,
+        color = MaterialTheme.colorScheme.onSurfaceVariant,
+        modifier = Modifier.align(Alignment.BottomCenter)
+      )
+      Text(
+        text = if (isAssessed) "MATH $mathRigor" else "MATH",
+        style = MaterialTheme.typography.labelSmall,
+        fontFamily = JetBrainsMonoFamily,
+        fontSize = 7.sp,
+        fontWeight = FontWeight.Bold,
+        color = MaterialTheme.colorScheme.onSurfaceVariant,
+        modifier = Modifier
+          .align(Alignment.TopEnd)
+          .padding(top = 20.dp)
+      )
+      Text(
+        text = if (isAssessed) "SIG $significance" else "SIG",
+        style = MaterialTheme.typography.labelSmall,
+        fontFamily = JetBrainsMonoFamily,
+        fontSize = 7.sp,
+        fontWeight = FontWeight.Bold,
+        color = MaterialTheme.colorScheme.onSurfaceVariant,
+        modifier = Modifier
+          .align(Alignment.BottomEnd)
+          .padding(bottom = 20.dp)
+      )
+      Text(
+        text = if (isAssessed) "CLAR $clarity" else "CLAR",
+        style = MaterialTheme.typography.labelSmall,
+        fontFamily = JetBrainsMonoFamily,
+        fontSize = 7.sp,
+        fontWeight = FontWeight.Bold,
+        color = MaterialTheme.colorScheme.onSurfaceVariant,
+        modifier = Modifier
+          .align(Alignment.TopStart)
+          .padding(top = 20.dp)
+      )
+      Text(
+        text = if (isAssessed) "ORIG $originality" else "ORIG",
+        style = MaterialTheme.typography.labelSmall,
+        fontFamily = JetBrainsMonoFamily,
+        fontSize = 7.sp,
+        fontWeight = FontWeight.Bold,
+        color = MaterialTheme.colorScheme.onSurfaceVariant,
+        modifier = Modifier
+          .align(Alignment.BottomStart)
+          .padding(bottom = 20.dp)
+      )
+    }
+  }
+}
+
+/**
+ * Sculpted horizontal distribution bar for source-anchored Evidence Ledger findings.
+ */
+@Composable
+fun NeuStackedLedgerBar(
+  verifiedCount: Int,
+  partiallySupportedCount: Int,
+  unverifiedCount: Int,
+  contradictedCount: Int,
+  criticalCount: Int,
+  majorCount: Int,
+  modifier: Modifier = Modifier
+) {
+  val palette = LocalNeumorphicPalette.current
+  val total = (verifiedCount + partiallySupportedCount + unverifiedCount + contradictedCount).coerceAtLeast(1)
+
+  Column(
+    modifier = modifier
+      .fillMaxWidth()
+      .neuRecessed(
+        cornerRadius = 12.dp,
+        depth = 2.8.dp,
+        cavityColor = palette.surfaceRecessed
+      )
+      .padding(horizontal = 11.dp, vertical = 9.dp),
+    verticalArrangement = Arrangement.spacedBy(7.dp)
+  ) {
+    Row(
+      modifier = Modifier.fillMaxWidth(),
+      horizontalArrangement = Arrangement.SpaceBetween,
+      verticalAlignment = Alignment.CenterVertically
+    ) {
+      Text(
+        text = "EVIDENCE ANCHOR VERIFICATION TELEMETRY",
+        style = MaterialTheme.typography.labelSmall,
+        fontFamily = JetBrainsMonoFamily,
+        fontSize = 9.sp,
+        fontWeight = FontWeight.ExtraBold,
+        color = MaterialTheme.colorScheme.onSurfaceVariant
+      )
+      Row(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+        if (criticalCount > 0) {
+          Text(
+            text = "$criticalCount CRITICAL",
+            style = MaterialTheme.typography.labelSmall,
+            fontFamily = JetBrainsMonoFamily,
+            fontSize = 8.5.sp,
+            fontWeight = FontWeight.ExtraBold,
+            color = CupertinoRed
+          )
+        }
+        if (majorCount > 0) {
+          Text(
+            text = "$majorCount MAJOR",
+            style = MaterialTheme.typography.labelSmall,
+            fontFamily = JetBrainsMonoFamily,
+            fontSize = 8.5.sp,
+            fontWeight = FontWeight.ExtraBold,
+            color = CupertinoAmber
+          )
+        }
+      }
+    }
+
+    // Proportional bar
+    Row(
+      modifier = Modifier
+        .fillMaxWidth()
+        .height(8.dp)
+        .clip(RoundedCornerShape(4.dp))
+        .background(MaterialTheme.colorScheme.surfaceVariant.copy(alpha = 0.5f)),
+      horizontalArrangement = Arrangement.spacedBy(1.5.dp)
+    ) {
+      if (verifiedCount > 0) {
+        Box(
+          modifier = Modifier
+            .weight(verifiedCount.toFloat() / total)
+            .fillMaxHeight()
+            .background(CupertinoGreen)
+        )
+      }
+      if (partiallySupportedCount > 0) {
+        Box(
+          modifier = Modifier
+            .weight(partiallySupportedCount.toFloat() / total)
+            .fillMaxHeight()
+            .background(CupertinoBlue)
+        )
+      }
+      if (unverifiedCount > 0) {
+        Box(
+          modifier = Modifier
+            .weight(unverifiedCount.toFloat() / total)
+            .fillMaxHeight()
+            .background(CupertinoAmber)
+        )
+      }
+      if (contradictedCount > 0) {
+        Box(
+          modifier = Modifier
+            .weight(contradictedCount.toFloat() / total)
+            .fillMaxHeight()
+            .background(MaterialTheme.colorScheme.onSurfaceVariant.copy(alpha = 0.55f))
+        )
+      }
+    }
+
+    // Compact legend strip
+    Row(
+      modifier = Modifier.fillMaxWidth(),
+      horizontalArrangement = Arrangement.SpaceBetween,
+      verticalAlignment = Alignment.CenterVertically
+    ) {
+      LedgerLegendDot(label = "Verified ($verifiedCount)", color = CupertinoGreen)
+      if (partiallySupportedCount > 0) {
+        LedgerLegendDot(label = "Partial ($partiallySupportedCount)", color = CupertinoBlue)
+      }
+      LedgerLegendDot(label = "Unverified ($unverifiedCount)", color = CupertinoAmber)
+      LedgerLegendDot(
+        label = "Dismissed ($contradictedCount)",
+        color = MaterialTheme.colorScheme.onSurfaceVariant
+      )
+    }
+  }
+}
+
+@Composable
+private fun LedgerLegendDot(
+  label: String,
+  color: Color
+) {
+  Row(
+    verticalAlignment = Alignment.CenterVertically,
+    horizontalArrangement = Arrangement.spacedBy(4.dp)
+  ) {
+    Box(
+      modifier = Modifier
+        .size(6.dp)
+        .clip(CircleShape)
+        .background(color)
+    )
+    Text(
+      text = label,
+      style = MaterialTheme.typography.labelSmall,
+      fontFamily = JetBrainsMonoFamily,
+      fontSize = 8.5.sp,
+      fontWeight = FontWeight.SemiBold,
+      color = MaterialTheme.colorScheme.onSurfaceVariant,
+      maxLines = 1,
+      softWrap = false
+    )
+  }
+}
+
+/**
+ * Compact editorial status pill for key provenance, clinical, and methodological indicators.
+ */
+@Composable
+fun EditorialMetricPill(
+  label: String,
+  value: String,
+  accentColor: Color,
+  modifier: Modifier = Modifier
+) {
+  val palette = LocalNeumorphicPalette.current
+  Row(
+    modifier = modifier
+      .neuRaised(
+        cornerRadius = 9.dp,
+        elevation = 2.5.dp,
+        surfaceColor = palette.surfaceElevated,
+        accentGlowColor = accentColor.copy(alpha = 0.16f)
+      )
+      .padding(horizontal = 8.5.dp, vertical = 4.5.dp),
+    verticalAlignment = Alignment.CenterVertically,
+    horizontalArrangement = Arrangement.spacedBy(5.dp)
+  ) {
+    Box(
+      modifier = Modifier
+        .size(5.5.dp)
+        .clip(CircleShape)
+        .background(accentColor)
+    )
+    Text(
+      text = "$label:",
+      style = MaterialTheme.typography.labelSmall,
+      fontFamily = JetBrainsMonoFamily,
+      fontSize = 8.5.sp,
+      fontWeight = FontWeight.SemiBold,
+      color = MaterialTheme.colorScheme.onSurfaceVariant,
+      maxLines = 1,
+      softWrap = false
+    )
+    Text(
+      text = value,
+      style = MaterialTheme.typography.labelSmall,
+      fontFamily = JetBrainsMonoFamily,
+      fontSize = 8.8.sp,
+      fontWeight = FontWeight.ExtraBold,
+      color = accentColor,
+      maxLines = 1,
+      softWrap = false,
+      overflow = TextOverflow.Ellipsis
+    )
+  }
+}
+

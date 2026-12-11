@@ -12,6 +12,8 @@ import androidx.room.Room
 import androidx.room.RoomDatabase
 import androidx.room.migration.Migration
 import androidx.sqlite.db.SupportSQLiteDatabase
+import com.example.data.model.FindingRebuttalItem
+import com.example.data.model.FindingResolutionStatus
 import com.example.data.model.LedgerLoadState
 import com.example.data.model.PaperReview
 import com.example.data.model.ReviewMode
@@ -90,6 +92,15 @@ data class SqlReviewCacheEntity(
   val auditCommitment: String = "",
   val refereeCoverageJson: String = "",
   val serverAttestationJson: String = "",
+  val supersedesReviewId: String = "",
+  val revisionNumber: Int = 1,
+  val priorAttestationSha256: String = "",
+  val lineageCommitment: String = "",
+  val rebuttalsJson: String = "",
+  val rebuttalsDirty: Boolean = false,
+  val rebuttalsRevision: Long = 0L,
+  val supplementFileName: String = "",
+  val supplementSha256: String = "",
   val createdAtSeconds: Long = System.currentTimeMillis() / 1000L,
   val createdAtNanos: Int = 0,
   val updatedAtEpochMs: Long = System.currentTimeMillis()
@@ -142,6 +153,13 @@ data class SqlReviewCacheEntity(
       auditCommitment = auditCommitment,
       refereeCoverageJson = refereeCoverageJson,
       serverAttestationJson = serverAttestationJson,
+      supersedesReviewId = supersedesReviewId,
+      revisionNumber = revisionNumber,
+      priorAttestationSha256 = priorAttestationSha256,
+      lineageCommitment = lineageCommitment,
+      rebuttalsJson = rebuttalsJson,
+      supplementFileName = supplementFileName,
+      supplementSha256 = supplementSha256,
       abstractSummary = abstractSummary,
       researchQuestion = researchQuestion,
       keyMethodology = keyMethodology,
@@ -169,8 +187,10 @@ data class SqlReviewCacheEntity(
       searchGroundingReport: String = "",
       bookmarkDirty: Boolean = false,
       personalNotesDirty: Boolean = false,
+      rebuttalsDirty: Boolean = false,
       bookmarkRevision: Long = 0L,
       personalNotesRevision: Long = 0L,
+      rebuttalsRevision: Long = 0L,
       localAnnotationUpdatedAtMs: Long = 0L
     ): SqlReviewCacheEntity {
       val rubric = review.toRubric()
@@ -239,11 +259,61 @@ data class SqlReviewCacheEntity(
         auditCommitment = review.auditCommitment,
         refereeCoverageJson = review.refereeCoverageJson,
         serverAttestationJson = review.serverAttestationJson,
+        supersedesReviewId = review.supersedesReviewId,
+        revisionNumber = review.revisionNumber,
+        priorAttestationSha256 = review.priorAttestationSha256,
+        lineageCommitment = review.lineageCommitment,
+        rebuttalsJson = review.rebuttalsJson,
+        rebuttalsDirty = rebuttalsDirty,
+        rebuttalsRevision = rebuttalsRevision,
+        supplementFileName = review.supplementFileName,
+        supplementSha256 = review.supplementSha256,
         createdAtSeconds = review.createdAt?.seconds ?: 0L,
         createdAtNanos = review.createdAt?.nanoseconds ?: 0,
         updatedAtEpochMs = review.updatedAt?.toDate()?.time ?: System.currentTimeMillis()
       )
     }
+  }
+}
+
+@Entity(
+  tableName = "sql_finding_rebuttals",
+  primaryKeys = ["ownerScope", "reviewId", "findingId"]
+)
+data class SqlFindingRebuttalEntity(
+  val ownerScope: String = ANONYMOUS_OWNER_SCOPE,
+  val reviewId: String,
+  val findingId: String,
+  val resolutionStatus: String = FindingResolutionStatus.OPEN.name,
+  val authorResponseText: String = "",
+  val aiDraftedRebuttalText: String = "",
+  val manuscriptChangeLocation: String = "",
+  val updatedAtMs: Long = System.currentTimeMillis()
+) {
+  fun toDomain(): FindingRebuttalItem = FindingRebuttalItem(
+    findingId = findingId,
+    resolutionStatus = FindingResolutionStatus.fromNameOrDefault(resolutionStatus),
+    authorResponseText = authorResponseText,
+    aiDraftedRebuttalText = aiDraftedRebuttalText,
+    manuscriptChangeLocation = manuscriptChangeLocation,
+    updatedAtMs = updatedAtMs
+  )
+
+  companion object {
+    fun fromDomain(
+      ownerScope: String,
+      reviewId: String,
+      item: FindingRebuttalItem
+    ): SqlFindingRebuttalEntity = SqlFindingRebuttalEntity(
+      ownerScope = normalizeOwnerScope(ownerScope),
+      reviewId = reviewId,
+      findingId = item.findingId,
+      resolutionStatus = item.resolutionStatus.name,
+      authorResponseText = item.authorResponseText,
+      aiDraftedRebuttalText = item.aiDraftedRebuttalText,
+      manuscriptChangeLocation = item.manuscriptChangeLocation,
+      updatedAtMs = if (item.updatedAtMs > 0L) item.updatedAtMs else System.currentTimeMillis()
+    )
   }
 }
 
@@ -384,9 +454,61 @@ interface PaperCriticSqlDao {
   ): Int
 
   @Query(
-    "SELECT * FROM sql_review_cache WHERE ownerScope = :ownerScope AND (bookmarkDirty = 1 OR personalNotesDirty = 1)"
+    "UPDATE sql_review_cache SET rebuttalsJson = :rebuttalsJson, rebuttalsDirty = :dirty, " +
+      "rebuttalsRevision = rebuttalsRevision + 1, " +
+      "localAnnotationUpdatedAtMs = :updatedAtEpochMs, updatedAtEpochMs = :updatedAtEpochMs " +
+      "WHERE id = :reviewId AND ownerScope = :ownerScope"
+  )
+  suspend fun updateRebuttalsForOwner(
+    reviewId: String,
+    ownerScope: String,
+    rebuttalsJson: String,
+    dirty: Boolean = true,
+    updatedAtEpochMs: Long = System.currentTimeMillis()
+  ): Int
+
+  @Query(
+    "UPDATE sql_review_cache SET rebuttalsDirty = 0 " +
+      "WHERE id = :reviewId AND ownerScope = :ownerScope AND rebuttalsRevision = :acknowledgedRevision"
+  )
+  suspend fun clearRebuttalsDirtyIfRevisionMatches(
+    reviewId: String,
+    ownerScope: String,
+    acknowledgedRevision: Long
+  ): Int
+
+  @Query(
+    "SELECT * FROM sql_review_cache WHERE ownerScope = :ownerScope " +
+      "AND (bookmarkDirty = 1 OR personalNotesDirty = 1 OR rebuttalsDirty = 1)"
   )
   suspend fun getDirtyAnnotationReviewsForOwner(ownerScope: String): List<SqlReviewCacheEntity>
+
+  @Query(
+    "SELECT * FROM sql_finding_rebuttals WHERE reviewId = :reviewId AND ownerScope = :ownerScope " +
+      "ORDER BY findingId ASC"
+  )
+  fun observeFindingRebuttalsForReview(reviewId: String, ownerScope: String): Flow<List<SqlFindingRebuttalEntity>>
+
+  @Query(
+    "SELECT * FROM sql_finding_rebuttals WHERE reviewId = :reviewId AND ownerScope = :ownerScope " +
+      "ORDER BY findingId ASC"
+  )
+  suspend fun getFindingRebuttalsOnceForReview(reviewId: String, ownerScope: String): List<SqlFindingRebuttalEntity>
+
+  @Insert(onConflict = OnConflictStrategy.REPLACE)
+  suspend fun upsertFindingRebuttal(entity: SqlFindingRebuttalEntity)
+
+  @Insert(onConflict = OnConflictStrategy.REPLACE)
+  suspend fun upsertFindingRebuttals(entities: List<SqlFindingRebuttalEntity>)
+
+  @Query("DELETE FROM sql_finding_rebuttals WHERE reviewId = :reviewId AND ownerScope = :ownerScope")
+  suspend fun deleteFindingRebuttalsForReview(reviewId: String, ownerScope: String)
+
+  @Query(
+    "UPDATE sql_finding_rebuttals SET ownerScope = :targetOwnerScope " +
+      "WHERE reviewId = :reviewId AND ownerScope = '$ANONYMOUS_OWNER_SCOPE'"
+  )
+  suspend fun adoptAnonymousFindingRebuttalsToOwner(reviewId: String, targetOwnerScope: String): Int
 
   @Query(
     "UPDATE sql_review_cache SET searchGroundingReport = :report WHERE id = :reviewId AND ownerScope = :ownerScope"
@@ -467,9 +589,10 @@ interface PaperCriticSqlDao {
   entities = [
     SqlReviewCacheEntity::class,
     SqlChatMessageEntity::class,
-    SqlApiProviderEntity::class
+    SqlApiProviderEntity::class,
+    SqlFindingRebuttalEntity::class
   ],
-  version = 12,
+  version = 13,
   exportSchema = false
 )
 abstract class PaperCriticSqlDatabase : RoomDatabase() {
@@ -733,6 +856,35 @@ abstract class PaperCriticSqlDatabase : RoomDatabase() {
       }
     }
 
+    val MIGRATION_12_13 = object : Migration(12, 13) {
+      override fun migrate(db: SupportSQLiteDatabase) {
+        db.execSQL("ALTER TABLE sql_review_cache ADD COLUMN supersedesReviewId TEXT NOT NULL DEFAULT ''")
+        db.execSQL("ALTER TABLE sql_review_cache ADD COLUMN revisionNumber INTEGER NOT NULL DEFAULT 1")
+        db.execSQL("ALTER TABLE sql_review_cache ADD COLUMN priorAttestationSha256 TEXT NOT NULL DEFAULT ''")
+        db.execSQL("ALTER TABLE sql_review_cache ADD COLUMN lineageCommitment TEXT NOT NULL DEFAULT ''")
+        db.execSQL("ALTER TABLE sql_review_cache ADD COLUMN rebuttalsJson TEXT NOT NULL DEFAULT ''")
+        db.execSQL("ALTER TABLE sql_review_cache ADD COLUMN rebuttalsDirty INTEGER NOT NULL DEFAULT 0")
+        db.execSQL("ALTER TABLE sql_review_cache ADD COLUMN rebuttalsRevision INTEGER NOT NULL DEFAULT 0")
+        db.execSQL("ALTER TABLE sql_review_cache ADD COLUMN supplementFileName TEXT NOT NULL DEFAULT ''")
+        db.execSQL("ALTER TABLE sql_review_cache ADD COLUMN supplementSha256 TEXT NOT NULL DEFAULT ''")
+        db.execSQL(
+          """
+          CREATE TABLE IF NOT EXISTS sql_finding_rebuttals (
+            ownerScope TEXT NOT NULL,
+            reviewId TEXT NOT NULL,
+            findingId TEXT NOT NULL,
+            resolutionStatus TEXT NOT NULL DEFAULT 'OPEN',
+            authorResponseText TEXT NOT NULL DEFAULT '',
+            aiDraftedRebuttalText TEXT NOT NULL DEFAULT '',
+            manuscriptChangeLocation TEXT NOT NULL DEFAULT '',
+            updatedAtMs INTEGER NOT NULL DEFAULT 0,
+            PRIMARY KEY(ownerScope, reviewId, findingId)
+          )
+          """.trimIndent()
+        )
+      }
+    }
+
     fun getDatabase(context: Context): PaperCriticSqlDatabase {
       return INSTANCE ?: synchronized(this) {
         val instance = Room.databaseBuilder(
@@ -749,7 +901,8 @@ abstract class PaperCriticSqlDatabase : RoomDatabase() {
             MIGRATION_8_9,
             MIGRATION_9_10,
             MIGRATION_10_11,
-            MIGRATION_11_12
+            MIGRATION_11_12,
+            MIGRATION_12_13
           )
           .build()
         INSTANCE = instance

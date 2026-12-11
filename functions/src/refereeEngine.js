@@ -12,6 +12,7 @@ const UPLOAD_PATH_REGEX = /^users\/([a-zA-Z0-9_-]{1,128})\/manuscript_uploads\/(
 const MAX_INLINE_MANUSCRIPT_BYTES = 65_536; // 64KB strict inline Firestore bound
 const MAX_INLINE_CODE_BYTES = 32_768; // 32KB strict inline code bound
 const MAX_OBJECT_MANUSCRIPT_BYTES = 20 * 1024 * 1024; // 20MB object-storage manuscript bound
+const MAX_OBJECT_SUPPLEMENT_BYTES = 10 * 1024 * 1024; // 10MB object-storage supplement bound
 const MAX_OBJECT_CODE_BYTES = 5 * 1024 * 1024; // 5MB object-storage code bound
 const ALLOWED_STORAGE_PROFILE_ID = "DEFAULT_PRIVATE_ARTIFACTS";
 
@@ -34,6 +35,12 @@ const EVIDENCE_STATES = Object.freeze({
   HUMAN_CONFIRMED: "HUMAN_CONFIRMED",
   EXPERT_VERIFIED: "EXPERT_VERIFIED",
   UNVERIFIED: "UNVERIFIED",
+});
+
+const STATS_VERIFICATION_STATES = Object.freeze({
+  CLAIM_LOCATED: "CLAIM_LOCATED",
+  RESULT_RECONSTRUCTED: "RESULT_RECONSTRUCTED",
+  EXECUTION_VERIFIED: "EXECUTION_VERIFIED",
 });
 
 const VISION_VERIFICATION_STATES = Object.freeze({
@@ -455,6 +462,7 @@ async function retrieveAndVerifyManuscriptUpload({
     uploadDoc.storageMode || (uploadDoc.artifactStoragePath ? "PRIVATE_OBJECT_STORE" : "INLINE_BOUNDED")
   );
   let manuscriptText = "";
+  let supplementText = "";
   let replicationCodeText = "";
   let verifiedManuscriptObjectGeneration = 0;
   let verifiedManuscriptObjectEtag = "";
@@ -562,15 +570,41 @@ async function retrieveAndVerifyManuscriptUpload({
       });
       replicationCodeText = codeObj.content;
     }
+
+    if (uploadDoc.supplementStoragePath) {
+      const safeSuppPath = validatePrivateObjectPath(userId, uploadDoc.supplementStoragePath);
+      const suppObj = await readVerifiedPrivateObject({
+        store,
+        objectStore,
+        userId,
+        uploadId,
+        sessionId: `${uploadSessionId}_supp`,
+        safePath: safeSuppPath,
+        expectedGeneration: Number(uploadDoc.supplementObjectGeneration || sessionDoc.supplementObjectGeneration || 1),
+        expectedEtag: String(uploadDoc.supplementObjectEtag || sessionDoc.supplementObjectEtag || ""),
+        expectedByteSize: Number(uploadDoc.supplementByteSize || sessionDoc.supplementByteSize || 0),
+        expectedChunkCount: Number(sessionDoc.supplementChunkCount || 1),
+        serverBucketName,
+      });
+      supplementText = suppObj.content;
+    } else if (typeof uploadDoc.supplementText === "string" && uploadDoc.supplementText.trim()) {
+      supplementText = uploadDoc.supplementText;
+    }
   } else if (storageMode === "INLINE_BOUNDED") {
-    if (uploadDoc.artifactStoragePath || uploadDoc.codeStoragePath) {
+    if (uploadDoc.artifactStoragePath || uploadDoc.codeStoragePath || uploadDoc.supplementStoragePath) {
       throw makeCodedError("CONTENT_UNAVAILABLE", "INLINE_BOUNDED mode cannot reference object storage paths");
     }
     manuscriptText = typeof uploadDoc.manuscriptText === "string" ? uploadDoc.manuscriptText : "";
+    supplementText = typeof uploadDoc.supplementText === "string" ? uploadDoc.supplementText : "";
     replicationCodeText = typeof uploadDoc.replicationCodeText === "string" ? uploadDoc.replicationCodeText : "";
     const inlineManuscriptBytes = Buffer.byteLength(manuscriptText, "utf8");
+    const inlineSuppBytes = Buffer.byteLength(supplementText, "utf8");
     const inlineCodeBytes = Buffer.byteLength(replicationCodeText, "utf8");
-    if (inlineManuscriptBytes > MAX_INLINE_MANUSCRIPT_BYTES || inlineCodeBytes > MAX_INLINE_CODE_BYTES) {
+    if (
+      inlineManuscriptBytes > MAX_INLINE_MANUSCRIPT_BYTES ||
+      inlineSuppBytes > MAX_INLINE_MANUSCRIPT_BYTES ||
+      inlineCodeBytes > MAX_INLINE_CODE_BYTES
+    ) {
       throw makeCodedError(
         "PAYLOAD_TOO_LARGE",
         `Inline upload exceeds Firestore inline cap (${inlineManuscriptBytes} > ${MAX_INLINE_MANUSCRIPT_BYTES}); use PRIVATE_OBJECT_STORE`
@@ -581,12 +615,17 @@ async function retrieveAndVerifyManuscriptUpload({
   }
 
   const manuscriptBytes = Buffer.byteLength(manuscriptText, "utf8");
+  const suppBytes = Buffer.byteLength(supplementText, "utf8");
   const codeBytes = Buffer.byteLength(replicationCodeText, "utf8");
   if (manuscriptText.trim().length < 20) {
     throw makeCodedError("CONTENT_UNAVAILABLE", "Manuscript text is empty or below minimum length");
   }
-  if (manuscriptBytes > MAX_OBJECT_MANUSCRIPT_BYTES || codeBytes > MAX_OBJECT_CODE_BYTES) {
-    throw makeCodedError("PAYLOAD_TOO_LARGE", "Manuscript or replication code exceeds maximum size limit");
+  if (
+    manuscriptBytes > MAX_OBJECT_MANUSCRIPT_BYTES ||
+    suppBytes > MAX_OBJECT_SUPPLEMENT_BYTES ||
+    codeBytes > MAX_OBJECT_CODE_BYTES
+  ) {
+    throw makeCodedError("PAYLOAD_TOO_LARGE", "Manuscript, supplement, or replication code exceeds maximum size limit");
   }
 
   const recomputedManuscriptSha256 = sha256Hex(manuscriptText);
@@ -594,6 +633,16 @@ async function retrieveAndVerifyManuscriptUpload({
   const uploadDeclaredSha = String(uploadDoc.declaredManuscriptSha256 || "").trim().toLowerCase();
   if (recomputedManuscriptSha256 !== jobManuscriptSha || recomputedManuscriptSha256 !== uploadDeclaredSha) {
     throw makeCodedError("CONTENT_DIGEST_MISMATCH", "Manuscript SHA-256 mismatch on server recomputation");
+  }
+
+  const recomputedSupplementSha256 = supplementText ? sha256Hex(supplementText) : "";
+  const jobSuppSha = String(job.supplementSha256 || "").trim().toLowerCase();
+  const uploadSuppSha = String(uploadDoc.declaredSupplementSha256 || "").trim().toLowerCase();
+  if (jobSuppSha && recomputedSupplementSha256 !== jobSuppSha) {
+    throw makeCodedError("CONTENT_DIGEST_MISMATCH", "Supplement SHA-256 disagrees with job commitment");
+  }
+  if (uploadSuppSha && recomputedSupplementSha256 !== uploadSuppSha) {
+    throw makeCodedError("CONTENT_DIGEST_MISMATCH", "Supplement SHA-256 disagrees with upload commitment");
   }
 
   const recomputedReplicationCodeSha256 = replicationCodeText ? sha256Hex(replicationCodeText) : "";
@@ -625,10 +674,12 @@ async function retrieveAndVerifyManuscriptUpload({
     storageMode,
     uploadDoc,
     manuscriptText,
+    supplementText,
     replicationCodeText,
     pdfVisionManifestJson,
     pdfVisionState,
     recomputedManuscriptSha256,
+    recomputedSupplementSha256,
     recomputedReplicationCodeSha256,
     recomputedPdfVisionDigestSha256,
     verifiedManuscriptObjectGeneration,
@@ -921,9 +972,11 @@ async function runServerRefereeAdjudication({
   job,
   uploadDoc,
   manuscriptText,
+  supplementText = "",
   replicationCodeText,
   pdfVisionState = null,
   recomputedManuscriptSha256,
+  recomputedSupplementSha256 = "",
   recomputedReplicationCodeSha256,
   recomputedPdfVisionDigestSha256,
   executionContext = null,
@@ -946,6 +999,9 @@ async function runServerRefereeAdjudication({
   const refSection = [...sections].reverse().find((s) => s.sectionName === "REFERENCES");
   const refOffset = refSection ? refSection.startOffset : manuscriptText.length;
   const bodyText = manuscriptText.slice(0, refOffset);
+  const supplementTrimmed = String(supplementText || "").trim();
+  const supplementAttached = supplementTrimmed.length > 0;
+  const combinedProtocolText = supplementAttached ? `${bodyText}\n${supplementTrimmed}` : bodyText;
 
   const methodsPresent = sections.some(
     (s) =>
@@ -966,7 +1022,11 @@ async function runServerRefereeAdjudication({
   const tablesAndFiguresDetectable = /\b(?:table\s+\d+|figure\s+\d+|fig\.\s*\d+)\b/i.test(bodyText);
   const supplementReferenced = /\b(?:supplement(?:ary)?|appendix|eTable|Table\s+S\d+)\b/i.test(bodyText);
   const supplementInline = /^\s*(?:supplementary\s+(?:material|appendix|methods|tables?|results)|appendix\s+[a-z0-9])\b/im.test(manuscriptText);
-  const supplementStatus = supplementInline ? "PRESENT" : supplementReferenced ? "ABSENT" : "UNKNOWN";
+  const supplementStatus = supplementAttached || supplementInline
+    ? "PRESENT"
+    : supplementReferenced
+      ? "ABSENT"
+      : "UNKNOWN";
 
   const replacementRatio =
     manuscriptText.length > 0
@@ -1486,6 +1546,7 @@ async function runServerRefereeAdjudication({
         method: item.method,
         status: "ASSESSED",
         methodUseState: "METHOD_RESULT_RECONSTRUCTED",
+        statVerificationState: STATS_VERIFICATION_STATES.RESULT_RECONSTRUCTED,
         textLocated: true,
         numericReconstructionPassed: true,
         modelSpecificationVerified: false,
@@ -1524,6 +1585,7 @@ async function runServerRefereeAdjudication({
         method: spec.method,
         status: "MENTION_ONLY",
         methodUseState: "METHOD_MENTION_ONLY",
+        statVerificationState: STATS_VERIFICATION_STATES.CLAIM_LOCATED,
         textLocated: true,
         numericReconstructionPassed: false,
         modelSpecificationVerified: false,
@@ -1539,6 +1601,7 @@ async function runServerRefereeAdjudication({
         method: spec.method,
         status: "UNKNOWN_NOT_ASSESSED",
         methodUseState: "METHOD_UNKNOWN",
+        statVerificationState: STATS_VERIFICATION_STATES.CLAIM_LOCATED,
         textLocated: true,
         numericReconstructionPassed: false,
         modelSpecificationVerified: false,
@@ -1561,6 +1624,7 @@ async function runServerRefereeAdjudication({
         method: spec.method,
         status: "NOT_ASSESSED",
         methodUseState,
+        statVerificationState: STATS_VERIFICATION_STATES.CLAIM_LOCATED,
         textLocated: true,
         numericReconstructionPassed: false,
         modelSpecificationVerified: false,
@@ -1579,6 +1643,7 @@ async function runServerRefereeAdjudication({
         method: spec.method,
         status: "UNKNOWN_NOT_ASSESSED",
         methodUseState: "METHOD_UNKNOWN",
+        statVerificationState: STATS_VERIFICATION_STATES.CLAIM_LOCATED,
         textLocated: true,
         numericReconstructionPassed: false,
         modelSpecificationVerified: false,
@@ -1594,6 +1659,7 @@ async function runServerRefereeAdjudication({
         method: spec.method,
         status: "UNKNOWN_NOT_ASSESSED",
         methodUseState: "METHOD_UNKNOWN",
+        statVerificationState: STATS_VERIFICATION_STATES.CLAIM_LOCATED,
         textLocated: true,
         numericReconstructionPassed: false,
         modelSpecificationVerified: false,
@@ -1627,6 +1693,7 @@ async function runServerRefereeAdjudication({
       method: `Unrecognized Method: ${phrase}`,
       status: "UNKNOWN_NOT_ASSESSED",
       methodUseState: "METHOD_UNKNOWN",
+      statVerificationState: STATS_VERIFICATION_STATES.CLAIM_LOCATED,
       textLocated: true,
       numericReconstructionPassed: false,
       modelSpecificationVerified: false,
@@ -1685,7 +1752,9 @@ async function runServerRefereeAdjudication({
   const figuresOmittedCount = Math.max(0, detectedFigures.size - figuresExtractedCount);
   const equationsExtractedCount = Math.min(detectedEquationsCount, visionExtract.anchoredEquationsCount);
   const equationsOmittedCount = Math.max(0, detectedEquationsCount - equationsExtractedCount);
-  const supplementsExtractedCount = Math.min(detectedSupplements.size, visionExtract.anchoredSupplementsCount);
+  const supplementsExtractedCount = supplementAttached
+    ? Math.max(visionExtract.anchoredSupplementsCount, detectedSupplements.size)
+    : Math.min(detectedSupplements.size, visionExtract.anchoredSupplementsCount);
   const supplementsOmittedCount = Math.max(0, detectedSupplements.size - supplementsExtractedCount);
   const appendicesExtractedCount = Math.min(detectedAppendices.size, visionExtract.anchoredAppendicesCount);
   const appendicesOmittedCount = Math.max(0, detectedAppendices.size - appendicesExtractedCount);
@@ -1721,6 +1790,8 @@ async function runServerRefereeAdjudication({
       extractedCount: supplementsExtractedCount,
       omittedCount: supplementsOmittedCount,
       status: supplementStatus,
+      attachedFileName: String(uploadDoc?.supplementFileName || ""),
+      supplementSha256: recomputedSupplementSha256 || "",
     },
     appendices: {
       detectedCount: detectedAppendices.size,
@@ -1805,9 +1876,9 @@ async function runServerRefereeAdjudication({
   };
 
   // 6. Rule-Screened Methodological Signals (Explicitly labeled RULE_SCREENED, never EXPERT_VERIFIED)
-  const hasPrereg = /\b(?:NCT\d{6,8}|ISRCTN\d+|PROSPERO|CRD\d+|pre[\s-]?registered|registered\s+protocol)\b/i.test(bodyText);
-  const hasBlinding = /\b(?:double[\s-]?blind|triple[\s-]?blind|blinded\s+outcome|masked)\b/i.test(bodyText);
-  const hasConfoundingAdj = /\b(?:multivariable|multivariate|adjusted\s+for|propensity\s+score|instrumental\s+variable|directed\s+acyclic)\b/i.test(bodyText);
+  const hasPrereg = /\b(?:NCT\d{6,8}|ISRCTN\d+|PROSPERO|CRD\d+|pre[\s-]?registered|registered\s+protocol)\b/i.test(combinedProtocolText);
+  const hasBlinding = /\b(?:double[\s-]?blind|triple[\s-]?blind|blinded\s+outcome|masked)\b/i.test(combinedProtocolText);
+  const hasConfoundingAdj = /\b(?:multivariable|multivariate|adjusted\s+for|propensity\s+score|instrumental\s+variable|directed\s+acyclic)\b/i.test(combinedProtocolText);
   const hasLeakageRisk = /\b(?:normalized\s+before\s+splitting|feature\s+selection\s+on\s+the\s+full\s+dataset|tuned\s+on\s+the\s+test\s+set|without\s+external\s+validation)\b/i.test(bodyText);
 
   const methodsSection = sections.find((s) => s.sectionName === "METHODS" && s.startOffset < refOffset);
@@ -2219,6 +2290,35 @@ async function runServerRefereeAdjudication({
       : []),
   ].join("\n");
 
+  const copyeditSuggestions = [
+    `[STAGE 09a — REPORTING HYGIENE & STRUCTURE FOR "${title}"]`,
+    `1. Align Abstract and Results claims with the screened study design (${design} / ${equatorCodes}) and state primary vs. exploratory analyses explicitly.`,
+    `2. Harmonize every numerical denominator, interval bound, and p-value across main text, tables, and supplement (${claimsReconstructed} arithmetic check(s); ${majorStatisticalDiscrepancies} discrepancy).`,
+    ...(codeAuditState.codeBound
+      ? [`3. Ensure locked dependency environment, run instructions, and hash-bound input/output checks accompany the replication archive (${finalCodeReproducibilityState}).`]
+      : [`3. Disclose analysis code, locked dependencies, and data availability status clearly to close reproducibility gaps (${finalCodeReproducibilityState}).`]),
+    ...(totalOmittedVisualAndSupplementaryItems > 0
+      ? [`4. Resolve ${totalOmittedVisualAndSupplementaryItems} visual/supplementary item(s) omitted or unverified in text-only screening by supplying source captions and full tables.`]
+      : []),
+  ].join("\n");
+
+  const questionEntries = [];
+  findings.slice(0, 6).forEach((f, idx) => {
+    const detail = f.recommendedCorrection || f.overturnEvidence || f.allegation;
+    questionEntries.push(`${idx + 1}. [${f.id} • ${f.severity}] Concerning "${f.title}": ${detail}`);
+  });
+  if (abstentionReasons.length > 0) {
+    abstentionReasons.slice(0, 3).forEach((reason) => {
+      questionEntries.push(`${questionEntries.length + 1}. [COMPLETENESS GATE] Please supply missing manuscript evidence to resolve: ${reason}`);
+    });
+  }
+  if (questionEntries.length === 0) {
+    questionEntries.push(
+      `1. Please confirm exact sample denominators, prespecified primary outcome definitions, and missing-data sensitivity analyses across all tables and supplementary appendices.`
+    );
+  }
+  const reviewerQuestions = questionEntries.join("\n");
+
   const formattedDossier = [
     `# Automated Scientific Screening Dossier (Cryptographic Provenance): ${title}`,
     `Authors: ${authors} (confidence=${metadataExtraction.authors.confidence}) | Year: ${publicationYear || "Unconfirmed"} (confidence=${metadataExtraction.publicationYear.confidence})`,
@@ -2295,12 +2395,16 @@ async function runServerRefereeAdjudication({
     mathAuditReport,
     codeAuditReport,
     editorNote,
+    copyeditSuggestions,
+    reviewerQuestions,
     formattedDossier,
     replicationCodeSha256: recomputedReplicationCodeSha256,
     pdfVisionDigestSha256: recomputedPdfVisionDigestSha256,
     pdfVisionState,
     codeAuditState,
     metadataExtraction,
+    supplementFileName: String(uploadDoc?.supplementFileName || ""),
+    supplementSha256: recomputedSupplementSha256 || "",
     humanAdjudicationRequired: true,
     externallyValidated: false,
     providerRoute: "PaperCriticAutomatedScreeningV3",
@@ -2427,6 +2531,7 @@ async function purgeExpiredManuscriptUploads({
         }
 
         const artifactStoragePath = String(uploadDoc?.artifactStoragePath || existingAudit?.artifactStoragePath || "");
+        const supplementStoragePath = String(uploadDoc?.supplementStoragePath || existingAudit?.supplementStoragePath || "");
         const codeStoragePath = String(uploadDoc?.codeStoragePath || existingAudit?.codeStoragePath || "");
         const uploadSessionId = String(uploadDoc?.uploadSessionId || existingAudit?.uploadSessionId || "");
         const manuscriptSha256 = String(uploadDoc?.declaredManuscriptSha256 || existingAudit?.manuscriptSha256 || "");
@@ -2449,6 +2554,11 @@ async function purgeExpiredManuscriptUploads({
           await objectStore.deleteObject(safePath, serverBucketName);
           perUploadCounts.storageObjects++;
         }
+        if (supplementStoragePath && objectStore && typeof objectStore.deleteObject === "function") {
+          const safeSuppPath = validatePrivateObjectPath(userId, supplementStoragePath);
+          await objectStore.deleteObject(safeSuppPath, serverBucketName);
+          perUploadCounts.storageObjects++;
+        }
         if (codeStoragePath && objectStore && typeof objectStore.deleteObject === "function") {
           const safeCodePath = validatePrivateObjectPath(userId, codeStoragePath);
           await objectStore.deleteObject(safeCodePath, serverBucketName);
@@ -2462,7 +2572,10 @@ async function purgeExpiredManuscriptUploads({
             (b) =>
               b.data &&
               (b.data.uploadId === uploadId ||
-                (uploadSessionId && (b.data.sessionId === uploadSessionId || b.data.sessionId === `${uploadSessionId}_code`)))
+                (uploadSessionId &&
+                  (b.data.sessionId === uploadSessionId ||
+                    b.data.sessionId === `${uploadSessionId}_supp` ||
+                    b.data.sessionId === `${uploadSessionId}_code`)))
           )
           .map((b) => b.path);
 
@@ -2619,9 +2732,11 @@ async function purgeExpiredManuscriptUploads({
 
 module.exports = {
   EVIDENCE_STATES,
+  STATS_VERIFICATION_STATES,
   VISION_VERIFICATION_STATES,
   MAX_INLINE_MANUSCRIPT_BYTES,
   MAX_INLINE_CODE_BYTES,
+  MAX_OBJECT_SUPPLEMENT_BYTES,
   ALLOWED_STORAGE_PROFILE_ID,
   retrieveAndVerifyManuscriptUpload,
   inspectPdfVisionManifest,

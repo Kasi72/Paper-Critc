@@ -10,6 +10,7 @@ import androidx.lifecycle.ViewModelProvider.AndroidViewModelFactory.Companion.AP
 import androidx.lifecycle.viewModelScope
 import androidx.lifecycle.viewmodel.initializer
 import androidx.lifecycle.viewmodel.viewModelFactory
+import com.example.BuildConfig
 import com.example.R
 import com.example.data.ai.ChatTurnInput
 import com.example.data.ai.ChatbotRolePersona
@@ -20,7 +21,10 @@ import com.example.data.ai.GroundedWebSource
 import com.example.data.ai.ManuscriptForensicEngine
 import com.example.data.ai.Reviewer2PipelineService
 import com.example.data.ai.SearchGroundingResult
+import com.example.data.ai.referee.AnalysisManifest
+import com.example.data.ai.referee.AttestationKeyRegistryLoader
 import com.example.data.ai.referee.LocalReferenceCleanupHook
+import com.example.data.ai.referee.ServerAttestation
 import com.example.data.ai.referee.TamperEvidentAuditLog
 import com.example.data.local.ANONYMOUS_OWNER_SCOPE
 import com.example.data.local.PaperCriticSqlDatabase
@@ -31,19 +35,34 @@ import com.example.data.model.ApiProtocolType
 import com.example.data.model.BenchmarkManuscript
 import com.example.data.model.BenchmarkManuscriptCatalog
 import com.example.data.model.DefaultAiProviderCatalog
+import com.example.data.model.FindingRebuttalCodec
+import com.example.data.model.FindingRebuttalItem
+import com.example.data.model.FindingResolutionStatus
 import com.example.data.model.LedgerLoadState
 import com.example.data.model.PaperReview
 import com.example.data.model.PipelineOptions
+import com.example.data.model.ReviewFinding
 import com.example.data.model.ReviewMode
+import com.example.data.model.RevisionDiffReport
+import com.example.data.remote.ScholarlyDocumentFetcher
+import com.example.data.repository.AdjudicationAuditEventItem
 import com.example.data.repository.LocalReviewRepository
+import com.example.data.repository.RedactedAdjudicationSummary
 import com.example.data.repository.ReviewRepository
+import com.example.data.repository.UploadStorageMode
 import com.example.util.DocumentCoverageReport
 import com.example.util.ExtractedManuscriptFile
+import com.example.util.ExtractedSupplementFile
 import com.example.util.ManuscriptExtractor
 import com.example.util.ManuscriptInputFormat
 import com.example.util.NetworkHealthChecker
+import com.example.util.PdfSourceCache
+import com.example.util.PdfVisionHasher
+import com.example.util.RevisionDiffEngine
 import com.google.firebase.firestore.FirebaseFirestore
 import com.google.firebase.firestore.FirebaseFirestoreException
+import java.io.File
+import java.util.Locale
 import java.util.UUID
 import java.util.concurrent.atomic.AtomicLong
 import kotlinx.coroutines.CancellationException
@@ -66,6 +85,7 @@ import kotlinx.coroutines.flow.map
 import kotlinx.coroutines.flow.mapLatest
 import kotlinx.coroutines.flow.onEach
 import kotlinx.coroutines.flow.stateIn
+import kotlinx.coroutines.flow.takeWhile
 import kotlinx.coroutines.flow.update
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
@@ -100,6 +120,7 @@ data class PdfVisionContentDigest(
 data class RemoteInferenceConsentRecord(
   val manuscriptContentSha256: String,
   val replicationCodeSha256: String,
+  val supplementSha256: String = "",
   val pdfBitmapCount: Int,
   val visionEnabled: Boolean = true,
   val selectedVisionPages: List<Int> = emptyList(),
@@ -159,6 +180,45 @@ sealed interface SearchGroundingUiState {
   data class Error(val message: String) : SearchGroundingUiState
 }
 
+enum class ExecutionEngineMode(val label: String, val subtitle: String) {
+  CLIENT_PREVIEW(
+    label = "Client Preview",
+    subtitle = "On-device + fast Gemini preview (unattested draft)"
+  ),
+  SERVER_VERIFIED(
+    label = "Trusted Server (Attested)",
+    subtitle = "Private cloud upload, consent binding & ECDSA attestation"
+  )
+}
+
+sealed interface ServerVerificationJobState {
+  data object Idle : ServerVerificationJobState
+  data class AwaitingConsentConfirmation(
+    val title: String,
+    val manuscriptSha256: String,
+    val codeSha256: String,
+    val supplementSha256: String,
+    val visionDigestSha256: String,
+    val reviewMode: ReviewMode,
+    val providerSummary: String,
+    val linkedPriorReviewId: String? = null
+  ) : ServerVerificationJobState
+  data class UploadingArtifacts(val detail: String, val progress: Float) : ServerVerificationJobState
+  data class Queued(val jobId: String, val detail: String) : ServerVerificationJobState
+  data class Running(val jobId: String, val attemptCount: Int, val detail: String) : ServerVerificationJobState
+  data class Completed(val review: PaperReview) : ServerVerificationJobState
+  data class Error(val message: String) : ServerVerificationJobState
+}
+
+data class AttestationKeyringUiState(
+  val isRefreshing: Boolean = false,
+  val lastOutcomeDetail: String = "",
+  val manifestVersion: Int = 0,
+  val activeKeyId: String = "",
+  val etag: String = "",
+  val revokedCount: Int = 0
+)
+
 data class RefereeChatMessageUi(
   val id: Long = 0L,
   val role: String, // "user" or "model"
@@ -183,7 +243,7 @@ data class RefereeChatUiState(
 
 data class WorkbenchFormState(
   val draftId: String = UUID.randomUUID().toString(),
-  val inputModeIndex: Int = 0, // 0 = PDF/Word/Text File, 1 = Paste/Edit Text, 2 = Sample Papers
+  val inputModeIndex: Int = 0, // 0 = PDF/Word/Text File, 1 = Paste/Edit Text, 2 = Sample Papers, 3 = DOI / arXiv
   val title: String = BenchmarkManuscriptCatalog.samples.first().title,
   val authors: String = BenchmarkManuscriptCatalog.samples.first().authors,
   val year: String = BenchmarkManuscriptCatalog.samples.first().year,
@@ -194,6 +254,7 @@ data class WorkbenchFormState(
   val importedWordCount: Int = 240,
   val importedPageCount: Int = 1,
   val pdfPageBitmaps: List<Bitmap> = emptyList(),
+  val pdfSourceCachePath: String? = null,
   val coverageReport: DocumentCoverageReport? = DocumentCoverageReport.forCompleteText(
     text = BenchmarkManuscriptCatalog.samples.first().manuscriptText,
     engine = "Benchmark Sample Text"
@@ -202,6 +263,15 @@ data class WorkbenchFormState(
   val replicationCodeFileName: String? = null,
   val replicationCodeText: String = "",
   val replicationCodeBoundDraftId: String? = null,
+  val supplementFileName: String? = null,
+  val supplementText: String = "",
+  val supplementFormat: ManuscriptInputFormat = ManuscriptInputFormat.TEXT,
+  val supplementWordCount: Int = 0,
+  val supplementSha256: String = "",
+  val supplementBoundDraftId: String? = null,
+  val doiOrArxivQuery: String = "",
+  val isFetchingScholarly: Boolean = false,
+  val linkedPriorReviewId: String? = null,
   val userEditedMetadataFields: Set<String> = emptySet(),
   val metadataNeedsReconfirmation: Boolean = false,
   val options: PipelineOptions = PipelineOptions()
@@ -363,6 +433,12 @@ class PaperCriticViewModel(
                         localRepository.clearPersonalNotesDirtyIfRevisionMatches(dirty.id, uid, ackRev)
                       }
                     }
+                    if (dirty.rebuttalsDirty) {
+                      val ackRev = dirty.rebuttalsRevision
+                      if (repository.updateRebuttals(dirty.id, dirty.rebuttalsJson, expectedUserId = uid).isSuccess) {
+                        localRepository.clearRebuttalsDirtyIfRevisionMatches(dirty.id, uid, ackRev)
+                      }
+                    }
                   }
                 }
               }
@@ -445,6 +521,11 @@ class PaperCriticViewModel(
               cloudReview.copy(
                 bookmarked = localCached.bookmarked,
                 personalNotes = localCached.personalNotes,
+                rebuttalsJson = if (localCached.rebuttalsJson.isNotBlank() && cloudReview.rebuttalsJson.isBlank()) {
+                  localCached.rebuttalsJson
+                } else {
+                  cloudReview.rebuttalsJson
+                },
                 structuredFindingsJson = if (restoreIntactLocalFindings) localCached.structuredFindingsJson else cloudReview.structuredFindingsJson,
                 abstractSummary = if (restoreIntactLocalNarratives) localCached.abstractSummary else cloudReview.abstractSummary,
                 researchQuestion = if (restoreIntactLocalNarratives) localCached.researchQuestion else cloudReview.researchQuestion,
@@ -564,7 +645,13 @@ class PaperCriticViewModel(
   @OptIn(FlowPreview::class, ExperimentalCoroutinesApi::class)
   val preFlightReport: StateFlow<ForensicPreFlightReport> = _formState
     .map {
-      listOf(it.manuscriptText, it.options.isEmpirical, resolveBoundReplicationCode(it), it.coverageReport)
+      listOf(
+        it.manuscriptText,
+        it.options.isEmpirical,
+        resolveBoundReplicationCode(it),
+        resolveBoundSupplementText(it),
+        it.coverageReport
+      )
     }
     .distinctUntilChanged()
     .debounce(260L)
@@ -572,7 +659,8 @@ class PaperCriticViewModel(
       val text = tuple[0] as String
       val isEmpirical = tuple[1] as Boolean
       val code = tuple[2] as String
-      val cov = tuple[3] as DocumentCoverageReport?
+      val suppText = tuple[3] as String
+      val cov = tuple[4] as DocumentCoverageReport?
       val resolvedCov = cov ?: if (text.isNotBlank()) {
         DocumentCoverageReport.forDirectPastedText(text, engine = "Direct Text Editor")
       } else {
@@ -583,7 +671,8 @@ class PaperCriticViewModel(
           text = text,
           isEmpiricalTrack = isEmpirical,
           replicationCode = code,
-          coverageReport = resolvedCov
+          coverageReport = resolvedCov,
+          supplementText = suppText
         )
       }
     }
@@ -607,6 +696,10 @@ class PaperCriticViewModel(
   private var activeSyncJob: Job? = null
   private var activeImportJob: Job? = null
   private var activeCodeImportJob: Job? = null
+  private var activeSupplementImportJob: Job? = null
+  private var activeScholarlyFetchJob: Job? = null
+  private var activeServerJob: Job? = null
+  private var activeKeyringJob: Job? = null
 
   private suspend inline fun <T> runSuspendCatching(crossinline block: suspend () -> T): Result<T> =
     try {
@@ -620,8 +713,69 @@ class PaperCriticViewModel(
   private val _pipelineState = MutableStateFlow<PipelineExecutionState>(PipelineExecutionState.Idle)
   val pipelineState: StateFlow<PipelineExecutionState> = _pipelineState.asStateFlow()
 
+  private val _executionEngineMode = MutableStateFlow(ExecutionEngineMode.CLIENT_PREVIEW)
+  val executionEngineMode: StateFlow<ExecutionEngineMode> = _executionEngineMode.asStateFlow()
+
+  private val _serverVerificationState = MutableStateFlow<ServerVerificationJobState>(ServerVerificationJobState.Idle)
+  val serverVerificationState: StateFlow<ServerVerificationJobState> = _serverVerificationState.asStateFlow()
+
+  private val _attestationKeyringState = MutableStateFlow(AttestationKeyringUiState())
+  val attestationKeyringState: StateFlow<AttestationKeyringUiState> = _attestationKeyringState.asStateFlow()
+
+  private val _attestationRefreshEpoch = MutableStateFlow(0)
+  val attestationRefreshEpoch: StateFlow<Int> = _attestationRefreshEpoch.asStateFlow()
+
   private val _selectedDossier = MutableStateFlow<PaperReview?>(null)
   val selectedDossier: StateFlow<PaperReview?> = _selectedDossier.asStateFlow()
+
+  @OptIn(ExperimentalCoroutinesApi::class)
+  val redactedAdjudications: StateFlow<List<RedactedAdjudicationSummary>> = combine(
+    _selectedDossier,
+    _authenticatedUserId
+  ) { dossier, uid ->
+    dossier?.id.orEmpty() to uid.orEmpty()
+  }.flatMapLatest { (reviewId, uid) ->
+    if (uid.isBlank() || reviewId.isBlank() || reviewId.startsWith("local_") || reviewId.startsWith("sql_")) {
+      flowOf(emptyList())
+    } else {
+      repository.observeRedactedAdjudications(reviewId, expectedUserId = uid).catch { emit(emptyList()) }
+    }
+  }.stateIn(viewModelScope, SharingStarted.WhileSubscribed(STOP_TIMEOUT_MILLIS), emptyList())
+
+  @OptIn(ExperimentalCoroutinesApi::class)
+  val adjudicationAuditEvents: StateFlow<List<AdjudicationAuditEventItem>> = _authenticatedUserId
+    .flatMapLatest { uid ->
+      if (uid.isNullOrBlank()) {
+        flowOf(emptyList())
+      } else {
+        repository.observeAdjudicationAuditEvents(expectedUserId = uid).catch { emit(emptyList()) }
+      }
+    }.stateIn(viewModelScope, SharingStarted.WhileSubscribed(STOP_TIMEOUT_MILLIS), emptyList())
+
+  @OptIn(ExperimentalCoroutinesApi::class)
+  val activeDossierRebuttals: StateFlow<List<FindingRebuttalItem>> = combine(
+    _selectedDossier,
+    activeOwnerScope
+  ) { dossier, scope ->
+    dossier to scope
+  }.flatMapLatest { (dossier, scope) ->
+    val reviewId = dossier?.id.orEmpty()
+    if (reviewId.isBlank()) {
+      flowOf(dossier?.parsedRebuttals().orEmpty())
+    } else {
+      localRepository.observeFindingRebuttals(reviewId, scope)
+        .map { sqlItems ->
+          if (sqlItems.isNotEmpty()) sqlItems else dossier?.parsedRebuttals().orEmpty()
+        }
+        .catch { emit(dossier?.parsedRebuttals().orEmpty()) }
+    }
+  }.stateIn(viewModelScope, SharingStarted.WhileSubscribed(STOP_TIMEOUT_MILLIS), emptyList())
+
+  private val _aiDraftingFindingIds = MutableStateFlow<Set<String>>(emptySet())
+  val aiDraftingFindingIds: StateFlow<Set<String>> = _aiDraftingFindingIds.asStateFlow()
+
+  private val _activeRevisionDiff = MutableStateFlow<RevisionDiffReport?>(null)
+  val activeRevisionDiff: StateFlow<RevisionDiffReport?> = _activeRevisionDiff.asStateFlow()
 
   private val _followUpState = MutableStateFlow<FollowUpQaState>(FollowUpQaState.Idle)
   val followUpState: StateFlow<FollowUpQaState> = _followUpState.asStateFlow()
@@ -729,11 +883,22 @@ class PaperCriticViewModel(
     activeImportJob = null
     activeCodeImportJob?.cancel()
     activeCodeImportJob = null
+    activeSupplementImportJob?.cancel()
+    activeSupplementImportJob = null
+    activeScholarlyFetchJob?.cancel()
+    activeScholarlyFetchJob = null
+    activeServerJob?.cancel()
+    activeServerJob = null
+    activeKeyringJob?.cancel()
+    activeKeyringJob = null
 
     _localReviews.value = emptyList()
     _selectedDossier.value = null
     _remoteInferenceConsent.value = null
     _pipelineState.value = PipelineExecutionState.Idle
+    _serverVerificationState.value = ServerVerificationJobState.Idle
+    _activeRevisionDiff.value = null
+    _aiDraftingFindingIds.value = emptySet()
     _followUpState.value = FollowUpQaState.Idle
     _searchGroundingState.value = SearchGroundingUiState.Idle
     _apiTestResultMessage.value = null
@@ -752,7 +917,7 @@ class PaperCriticViewModel(
     val reloadedSettings = loadSettingsFromPrefs(prefs, nextScope)
     _settingsState.value = reloadedSettings
 
-    // P0-02: Wipe workbench manuscript text, replication code, metadata, and PDF page bitmaps
+    // P0-02: Wipe workbench manuscript text, replication code, supplement, metadata, and PDF page bitmaps
     _formState.value = WorkbenchFormState(
       inputModeIndex = _formState.value.inputModeIndex,
       title = "",
@@ -765,10 +930,19 @@ class PaperCriticViewModel(
       importedWordCount = 0,
       importedPageCount = 0,
       pdfPageBitmaps = emptyList(),
+      pdfSourceCachePath = null,
       coverageReport = null,
       importedFileBanner = null,
       replicationCodeFileName = null,
       replicationCodeText = "",
+      supplementFileName = null,
+      supplementText = "",
+      supplementSha256 = "",
+      supplementWordCount = 0,
+      supplementBoundDraftId = null,
+      doiOrArxivQuery = "",
+      isFetchingScholarly = false,
+      linkedPriorReviewId = null,
       options = reloadedSettings.defaultOptions
     )
 
@@ -901,6 +1075,14 @@ class PaperCriticViewModel(
               syncedAnnotationsCount++
             }
           }
+          if (dirty.rebuttalsDirty) {
+            val ackRev = dirty.rebuttalsRevision
+            val res = repository.updateRebuttals(dirty.id, dirty.rebuttalsJson, expectedUserId = uid)
+            if (res.isSuccess) {
+              runSuspendCatching { localRepository.clearRebuttalsDirtyIfRevisionMatches(dirty.id, uid, ackRev) }
+              syncedAnnotationsCount++
+            }
+          }
         }
 
         // Strictly scope upload candidates to records already owned by [uid] — NEVER auto-upload
@@ -980,7 +1162,16 @@ class PaperCriticViewModel(
   }
 
   fun updateInputModeIndex(index: Int) {
-    _formState.update { it.copy(inputModeIndex = index.coerceIn(0, 2)) }
+    _formState.update { it.copy(inputModeIndex = index.coerceIn(0, 3)) }
+  }
+
+  fun updateDoiOrArxivQuery(query: String) {
+    _formState.update { it.copy(doiOrArxivQuery = query) }
+  }
+
+  fun setLinkedPriorReviewId(reviewId: String?) {
+    val cleanId = reviewId?.trim()?.takeIf { it.isNotBlank() }
+    _formState.update { it.copy(linkedPriorReviewId = cleanId) }
   }
 
   fun updateTitle(value: String) {
@@ -1063,9 +1254,15 @@ class PaperCriticViewModel(
           importedWordCount = words,
           importedPageCount = (words / 350).coerceAtLeast(1),
           pdfPageBitmaps = emptyList(),
+          pdfSourceCachePath = null,
           replicationCodeFileName = null,
           replicationCodeText = "",
           replicationCodeBoundDraftId = null,
+          supplementFileName = null,
+          supplementText = "",
+          supplementWordCount = 0,
+          supplementSha256 = "",
+          supplementBoundDraftId = null,
           metadataNeedsReconfirmation = retainedAnyUserMetadata,
           coverageReport = updatedCoverage
         )
@@ -1076,6 +1273,7 @@ class PaperCriticViewModel(
           importedWordCount = words,
           importedPageCount = (words / 350).coerceAtLeast(1),
           pdfPageBitmaps = emptyList(),
+          pdfSourceCachePath = null,
           coverageReport = updatedCoverage
         )
       }
@@ -1140,9 +1338,16 @@ class PaperCriticViewModel(
         importedWordCount = words,
         importedPageCount = 1,
         pdfPageBitmaps = emptyList(),
+        pdfSourceCachePath = null,
         replicationCodeFileName = null,
         replicationCodeText = "",
         replicationCodeBoundDraftId = null,
+        supplementFileName = null,
+        supplementText = "",
+        supplementWordCount = 0,
+        supplementSha256 = "",
+        supplementBoundDraftId = null,
+        linkedPriorReviewId = null,
         userEditedMetadataFields = emptySet(),
         metadataNeedsReconfirmation = false,
         coverageReport = DocumentCoverageReport.forCompleteText(
@@ -1171,11 +1376,20 @@ class PaperCriticViewModel(
         importedWordCount = 0,
         importedPageCount = 0,
         pdfPageBitmaps = emptyList(),
+        pdfSourceCachePath = null,
         coverageReport = null,
         importedFileBanner = null,
         replicationCodeFileName = null,
         replicationCodeText = "",
         replicationCodeBoundDraftId = null,
+        supplementFileName = null,
+        supplementText = "",
+        supplementWordCount = 0,
+        supplementSha256 = "",
+        supplementBoundDraftId = null,
+        doiOrArxivQuery = "",
+        isFetchingScholarly = false,
+        linkedPriorReviewId = null,
         userEditedMetadataFields = emptySet(),
         metadataNeedsReconfirmation = false,
         options = _settingsState.value.defaultOptions
@@ -1194,7 +1408,11 @@ class PaperCriticViewModel(
   internal fun applyExtractedManuscriptIfSessionValid(
     extracted: ExtractedManuscriptFile,
     initiatingOwnerScope: String,
-    initiatingSessionGen: Long
+    initiatingSessionGen: Long,
+    pdfSourceCachePath: String? = null,
+    fetchedAuthors: String = "",
+    fetchedYear: String = "",
+    fetchedVenue: String = ""
   ): Boolean {
     if (!canCommitInferenceResult(initiatingOwnerScope, initiatingSessionGen, currentOwnerScope(), sessionGeneration.get())) {
       Log.w(TAG, "Account switched during manuscript extraction; discarding extracted document to prevent cross-account leak.")
@@ -1203,30 +1421,38 @@ class PaperCriticViewModel(
     _remoteInferenceConsent.value = null
     val hadAttachedCode = _formState.value.replicationCodeText.isNotBlank() ||
       _formState.value.replicationCodeFileName != null
+    val hadAttachedSupp = _formState.value.supplementText.isNotBlank() ||
+      _formState.value.supplementFileName != null
     _formState.update { current ->
       current.copy(
         draftId = UUID.randomUUID().toString(),
         title = extracted.inferredTitle,
-        authors = "",
-        year = "",
-        venueOrCitation = "",
+        authors = fetchedAuthors,
+        year = fetchedYear,
+        venueOrCitation = fetchedVenue,
         manuscriptText = extracted.extractedText,
         importedFileName = extracted.fileName,
         importedFormat = extracted.format,
         importedWordCount = extracted.wordCount,
         importedPageCount = extracted.pageCount,
         pdfPageBitmaps = extracted.pdfPageBitmaps,
+        pdfSourceCachePath = pdfSourceCachePath,
         replicationCodeFileName = null,
         replicationCodeText = "",
         replicationCodeBoundDraftId = null,
+        supplementFileName = null,
+        supplementText = "",
+        supplementWordCount = 0,
+        supplementSha256 = "",
+        supplementBoundDraftId = null,
         userEditedMetadataFields = emptySet(),
         metadataNeedsReconfirmation = false,
         coverageReport = extracted.coverageReport,
         importedFileBanner = extracted.summaryNotice
       )
     }
-    _statusBanner.value = if (hadAttachedCode) {
-      "${extracted.summaryNotice} Previous replication code attachment was cleared for the new manuscript."
+    _statusBanner.value = if (hadAttachedCode || hadAttachedSupp) {
+      "${extracted.summaryNotice} Previous attachments were cleared for the new manuscript."
     } else {
       extracted.summaryNotice
     }
@@ -1266,6 +1492,179 @@ class PaperCriticViewModel(
     return true
   }
 
+  internal fun applyExtractedSupplementIfSessionValid(
+    extracted: ExtractedSupplementFile,
+    initiatingOwnerScope: String,
+    initiatingSessionGen: Long,
+    expectedDraftId: String? = null
+  ): Boolean {
+    if (!canCommitInferenceResult(initiatingOwnerScope, initiatingSessionGen, currentOwnerScope(), sessionGeneration.get())) {
+      return false
+    }
+    val currentDraftId = _formState.value.draftId
+    if (!expectedDraftId.isNullOrBlank() && expectedDraftId != currentDraftId) {
+      return false
+    }
+    _remoteInferenceConsent.value = null
+    _formState.update {
+      it.copy(
+        supplementFileName = extracted.fileName,
+        supplementText = extracted.extractedText,
+        supplementFormat = extracted.format,
+        supplementWordCount = extracted.wordCount,
+        supplementSha256 = extracted.sha256Hex,
+        supplementBoundDraftId = it.draftId
+      )
+    }
+    _statusBanner.value = extracted.summaryNotice
+    return true
+  }
+
+  fun importSupplementFromUri(context: Context, uri: Uri) {
+    val initiatingOwnerScope = currentOwnerScope()
+    val initiatingSessionGen = sessionGeneration.get()
+    val initiatingDraftId = _formState.value.draftId
+    activeSupplementImportJob?.cancel()
+    activeSupplementImportJob = viewModelScope.launch {
+      val currentJob = coroutineContext[Job]
+      try {
+        _statusBanner.value = "Extracting supplementary material..."
+        val result = ManuscriptExtractor.extractSupplementFromUri(context, uri)
+        result.onSuccess { supp ->
+          applyExtractedSupplementIfSessionValid(
+            extracted = supp,
+            initiatingOwnerScope = initiatingOwnerScope,
+            initiatingSessionGen = initiatingSessionGen,
+            expectedDraftId = initiatingDraftId
+          )
+        }.onFailure { error ->
+          if (canCommitInferenceResult(initiatingOwnerScope, initiatingSessionGen, currentOwnerScope(), sessionGeneration.get())) {
+            _statusBanner.value = "Could not load supplement: ${error.localizedMessage ?: "Unknown error"}"
+          }
+        }
+      } finally {
+        if (activeSupplementImportJob === currentJob) {
+          activeSupplementImportJob = null
+        }
+      }
+    }
+  }
+
+  fun clearSupplementAttachment() {
+    _remoteInferenceConsent.value = null
+    _formState.update {
+      it.copy(
+        supplementFileName = null,
+        supplementText = "",
+        supplementWordCount = 0,
+        supplementSha256 = "",
+        supplementBoundDraftId = null
+      )
+    }
+    _statusBanner.value = "Removed supplementary material attachment."
+  }
+
+  fun fetchScholarlyDocument(context: Context, rawQuery: String) {
+    val cleanQuery = rawQuery.trim()
+    if (cleanQuery.isBlank()) {
+      _statusBanner.value = "Enter a DOI or arXiv identifier to fetch."
+      return
+    }
+    if (!isNetworkAvailable()) {
+      _statusBanner.value = "Internet connection required to query Crossref / arXiv."
+      return
+    }
+    val initiatingOwnerScope = currentOwnerScope()
+    val initiatingSessionGen = sessionGeneration.get()
+    val renderVision = _settingsState.value.enablePdfVisionPages
+    activeScholarlyFetchJob?.cancel()
+    activeScholarlyFetchJob = viewModelScope.launch {
+      val currentJob = coroutineContext[Job]
+      _formState.update { it.copy(doiOrArxivQuery = cleanQuery, isFetchingScholarly = true) }
+      try {
+        _statusBanner.value = "Resolving DOI / arXiv metadata & open-access PDF..."
+        val result = ScholarlyDocumentFetcher.fetchScholarlyDocument(
+          context = context,
+          rawQuery = cleanQuery,
+          ownerScope = initiatingOwnerScope,
+          renderPdfBitmaps = renderVision
+        )
+        if (!canCommitInferenceResult(initiatingOwnerScope, initiatingSessionGen, currentOwnerScope(), sessionGeneration.get())) {
+          return@launch
+        }
+        result.onSuccess { doc ->
+          val extracted = doc.extractedManuscript
+          if (extracted != null) {
+            // Also index cached PDF by manuscript text SHA-256 so DossierDetailView can open it later
+            if (doc.cachedPdfFile != null && doc.cachedPdfFile.exists()) {
+              val textKey = sha256Hex(extracted.extractedText)
+              runSuspendCatching {
+                PdfSourceCache.saveUriToCache(context, initiatingOwnerScope, textKey, Uri.fromFile(doc.cachedPdfFile))
+              }
+            }
+            applyExtractedManuscriptIfSessionValid(
+              extracted = extracted,
+              initiatingOwnerScope = initiatingOwnerScope,
+              initiatingSessionGen = initiatingSessionGen,
+              pdfSourceCachePath = doc.cachedPdfFile?.absolutePath,
+              fetchedAuthors = doc.metadata.authors,
+              fetchedYear = doc.metadata.year,
+              fetchedVenue = doc.metadata.venueOrCitation
+            )
+            _statusBanner.value = doc.notice
+          } else {
+            _formState.update {
+              it.copy(
+                title = doc.metadata.title.ifBlank { it.title },
+                authors = doc.metadata.authors.ifBlank { it.authors },
+                year = doc.metadata.year.ifBlank { it.year },
+                venueOrCitation = doc.metadata.venueOrCitation.ifBlank { it.venueOrCitation }
+              )
+            }
+            _statusBanner.value = doc.notice
+          }
+        }.onFailure { err ->
+          _statusBanner.value = "Lookup failed: ${err.localizedMessage ?: "Unable to fetch DOI/arXiv."}"
+        }
+      } finally {
+        if (canCommitInferenceResult(initiatingOwnerScope, initiatingSessionGen, currentOwnerScope(), sessionGeneration.get())) {
+          _formState.update { it.copy(isFetchingScholarly = false) }
+        }
+        if (activeScholarlyFetchJob === currentJob) {
+          activeScholarlyFetchJob = null
+        }
+      }
+    }
+  }
+
+  fun resolvePdfFileForReview(context: Context, review: PaperReview?): File? {
+    val scope = currentOwnerScope()
+    val form = _formState.value
+    // Check currently loaded form PDF first if it matches title or digest
+    val loadedPath = form.pdfSourceCachePath
+    if (!loadedPath.isNullOrBlank()) {
+      val loadedFile = File(loadedPath)
+      if (loadedFile.exists() && loadedFile.isFile) {
+        if (review == null ||
+          (form.title.isNotBlank() && form.title.equals(review.title, ignoreCase = true))
+        ) {
+          return loadedFile
+        }
+      }
+    }
+    if (review == null) return null
+    val sha = AnalysisManifest.fromJson(review.analysisManifestJson)?.manuscriptSha256?.trim().orEmpty()
+    if (sha.isNotBlank()) {
+      val bySha = PdfSourceCache.fileForKey(context, scope, sha)
+      if (bySha.exists() && bySha.isFile) return bySha
+    }
+    val byId = review.id.trim().takeIf { it.isNotBlank() }?.let {
+      PdfSourceCache.fileForKey(context, scope, it)
+    }
+    if (byId != null && byId.exists() && byId.isFile) return byId
+    return null
+  }
+
   fun importManuscriptFromUri(context: Context, uri: Uri) {
     val initiatingOwnerScope = currentOwnerScope()
     val initiatingSessionGen = sessionGeneration.get()
@@ -1277,7 +1676,18 @@ class PaperCriticViewModel(
         val renderVision = _settingsState.value.enablePdfVisionPages
         val result = ManuscriptExtractor.extractFromUri(context, uri, renderPdfBitmaps = renderVision)
         result.onSuccess { extracted ->
-          applyExtractedManuscriptIfSessionValid(extracted, initiatingOwnerScope, initiatingSessionGen)
+          val cachedPdfPath = if (extracted.format == ManuscriptInputFormat.PDF) {
+            val textSha = sha256Hex(extracted.extractedText)
+            PdfSourceCache.saveUriToCache(context, initiatingOwnerScope, textSha, uri)?.absolutePath
+          } else {
+            null
+          }
+          applyExtractedManuscriptIfSessionValid(
+            extracted = extracted,
+            initiatingOwnerScope = initiatingOwnerScope,
+            initiatingSessionGen = initiatingSessionGen,
+            pdfSourceCachePath = cachedPdfPath
+          )
         }.onFailure { error ->
           if (canCommitInferenceResult(initiatingOwnerScope, initiatingSessionGen, currentOwnerScope(), sessionGeneration.get())) {
             Log.e(TAG, "Failed to extract manuscript file", error)
@@ -1408,17 +1818,24 @@ class PaperCriticViewModel(
       enablePdfVisionPages = settings.enablePdfVisionPages
     )
     val consentDigestSha = TamperEvidentAuditLog.sha256Hex(
-      "${consentAtDispatch.manuscriptContentSha256}|${consentAtDispatch.replicationCodeSha256}|${consentAtDispatch.pdfVisionDigestSha256}|${consentAtDispatch.providerFingerprint}"
+      "${consentAtDispatch.manuscriptContentSha256}|${consentAtDispatch.replicationCodeSha256}|${consentAtDispatch.supplementSha256}|${consentAtDispatch.pdfVisionDigestSha256}|${consentAtDispatch.providerFingerprint}"
     )
     if (settings.confidentialLocalOnly && _remoteInferenceConsent.value != consentAtDispatch) {
-      val msg = "Remote AI inference consent is required for this exact manuscript content, PDF page images, code attachment, and provider under Local-Only Report Storage."
+      val msg = "Remote AI inference consent is required for this exact manuscript content, PDF page images, supplement, code attachment, and provider under Local-Only Report Storage."
       _pipelineState.value = PipelineExecutionState.Error(msg)
       _statusBanner.value = msg
       return
     }
 
-    // Finding 6: Strictly enforce draft-bound replication code at the analysis boundary
+    // Strictly enforce draft-bound replication code and supplement at the analysis boundary
     val boundReplicationCode = resolveBoundReplicationCode(form)
+    val boundSupplementText = resolveBoundSupplementText(form)
+    val boundSupplementSha = resolveBoundSupplementSha256(form)
+    val boundSupplementFileName = if (boundSupplementText.isNotBlank()) form.supplementFileName.orEmpty() else ""
+    val linkedPrior = form.linkedPriorReviewId?.let { id ->
+      val combined = (_localReviews.value + sqlReviewsFlow.value)
+      combined.firstOrNull { it.id == id }
+    }
     val cleanupHook = LocalReferenceCleanupHook()
 
     activePipelineJob = viewModelScope.launch {
@@ -1438,6 +1855,9 @@ class PaperCriticViewModel(
           venueOrCitation = form.venueOrCitation.ifBlank { settings.defaultVenue },
           manuscriptText = form.manuscriptText,
           replicationCodeText = boundReplicationCode,
+          supplementText = boundSupplementText,
+          supplementFileName = boundSupplementFileName,
+          supplementSha256 = boundSupplementSha,
           pdfPageBitmaps = if (settings.enablePdfVisionPages) form.pdfPageBitmaps else emptyList(),
           coverageReport = form.coverageReport ?: if (form.manuscriptText.isNotBlank()) {
             DocumentCoverageReport.forDirectPastedText(
@@ -1473,7 +1893,27 @@ class PaperCriticViewModel(
           return@launch
         }
 
-        val scopedReview = generatedReview.copy(userId = initiatingUid.orEmpty())
+        val generatedSha256 = AnalysisManifest.fromJson(generatedReview.analysisManifestJson)
+          ?.manuscriptSha256?.trim().orEmpty()
+          .ifBlank { sha256Hex(form.manuscriptText) }
+        val lineageRevNum = if (linkedPrior != null) (linkedPrior.revisionNumber.coerceAtLeast(1) + 1) else 1
+        val lineageCommitment = if (linkedPrior != null) {
+          TamperEvidentAuditLog.sha256Hex(
+            "lineage_v1|${linkedPrior.id}|${linkedPrior.auditCommitment}|$generatedSha256|$lineageRevNum"
+          )
+        } else {
+          ""
+        }
+        val priorAttestSig = linkedPrior?.let {
+          ServerAttestation.fromJson(it.serverAttestationJson)?.signatureHex.orEmpty()
+        }.orEmpty()
+        val scopedReview = generatedReview.copy(
+          userId = initiatingUid.orEmpty(),
+          supersedesReviewId = linkedPrior?.id.orEmpty(),
+          revisionNumber = lineageRevNum,
+          priorAttestationSha256 = if (priorAttestSig.isNotBlank()) TamperEvidentAuditLog.sha256Hex(priorAttestSig) else "",
+          lineageCommitment = lineageCommitment
+        )
         val shouldSyncCloud = !settings.confidentialLocalOnly && settings.autoSaveToCloud && initiatingUid != null
         val finalReview = if (shouldSyncCloud) {
           val saveResult = repository.createReview(scopedReview, expectedUserId = initiatingUid!!)
@@ -1538,6 +1978,466 @@ class PaperCriticViewModel(
         }
       }
     }
+  }
+
+  // ==========================================================================
+  // TRUSTED SERVER VERIFICATION, DYNAMIC KEYRING ATTESTATION, REBUTTALS & DIFF
+  // ==========================================================================
+
+  fun setExecutionEngineMode(mode: ExecutionEngineMode) {
+    _executionEngineMode.value = mode
+    _serverVerificationState.value = ServerVerificationJobState.Idle
+  }
+
+  fun cancelServerVerification() {
+    activeServerJob?.cancel()
+    activeServerJob = null
+    _serverVerificationState.value = ServerVerificationJobState.Idle
+    _statusBanner.value = "Trusted server verification cancelled."
+  }
+
+  fun dismissServerVerificationPrompt() {
+    if (_serverVerificationState.value is ServerVerificationJobState.AwaitingConsentConfirmation ||
+      _serverVerificationState.value is ServerVerificationJobState.Error ||
+      _serverVerificationState.value is ServerVerificationJobState.Completed
+    ) {
+      _serverVerificationState.value = ServerVerificationJobState.Idle
+    }
+  }
+
+  fun refreshAttestationKeyring(context: Context) {
+    if (_attestationKeyringState.value.isRefreshing) return
+    val initiatingScope = currentOwnerScope()
+    val initiatingGen = sessionGeneration.get()
+    activeKeyringJob?.cancel()
+    activeKeyringJob = viewModelScope.launch {
+      _attestationKeyringState.update { it.copy(isRefreshing = true) }
+      try {
+        val outcome = AttestationKeyRegistryLoader.fetchAndRefreshDynamicKeyring(
+          context = context.applicationContext,
+          buildConfigPublicKeySpkiB64 = BuildConfig.ATTESTATION_PUBLIC_KEY_SPKI_B64,
+          buildConfigKeyId = BuildConfig.ATTESTATION_KEY_ID,
+          buildConfigIssuer = BuildConfig.ATTESTATION_ISSUER,
+          buildConfigRevokedKeyIds = BuildConfig.ATTESTATION_REVOKED_KEY_IDS
+        )
+        if (!canCommitInferenceResult(initiatingScope, initiatingGen, currentOwnerScope(), sessionGeneration.get())) {
+          return@launch
+        }
+        _attestationKeyringState.value = AttestationKeyringUiState(
+          isRefreshing = false,
+          lastOutcomeDetail = outcome.detail,
+          manifestVersion = outcome.manifestVersion,
+          activeKeyId = outcome.activeKeyId,
+          etag = outcome.etag,
+          revokedCount = outcome.revokedKeyIds.size
+        )
+        _attestationRefreshEpoch.update { it + 1 }
+        _statusBanner.value = outcome.detail
+      } finally {
+        _attestationKeyringState.update { it.copy(isRefreshing = false) }
+        activeKeyringJob = null
+      }
+    }
+  }
+
+  fun runTrustedServerVerification(
+    context: Context,
+    consentConfirmed: Boolean = false,
+    revalidationOfReviewId: String? = null
+  ) {
+    if (activeServerJob?.isActive == true) return
+    val uid = _authenticatedUserId.value?.takeIf { it.isNotBlank() }
+    if (uid == null) {
+      val msg = "Sign in with Google to verify manuscripts on the Trusted Server and receive ECDSA attestations."
+      _serverVerificationState.value = ServerVerificationJobState.Error(msg)
+      _statusBanner.value = msg
+      return
+    }
+    val form = _formState.value
+    val settings = _settingsState.value
+    if (settings.confidentialLocalOnly) {
+      val msg = "Local-Only Storage is enabled in Settings. Disable it before uploading manuscripts to the Trusted Server."
+      _serverVerificationState.value = ServerVerificationJobState.Error(msg)
+      _statusBanner.value = msg
+      return
+    }
+    if (form.manuscriptText.isBlank()) {
+      val msg = "Import a PDF, Word, Text, or DOI/arXiv manuscript before running server verification."
+      _serverVerificationState.value = ServerVerificationJobState.Error(msg)
+      return
+    }
+    if (!isNetworkAvailable()) {
+      val msg = "Internet connection required for Trusted Server verification."
+      _serverVerificationState.value = ServerVerificationJobState.Error(msg)
+      _statusBanner.value = msg
+      return
+    }
+
+    val boundCode = resolveBoundReplicationCode(form)
+    val boundSuppText = resolveBoundSupplementText(form)
+    val manuscriptSha = sha256Hex(form.manuscriptText)
+    val codeSha = if (boundCode.isNotBlank()) sha256Hex(boundCode) else ""
+    val suppSha = if (boundSuppText.isNotBlank()) resolveBoundSupplementSha256(form) else ""
+    val visionManifest = PdfVisionHasher.computeManifest(
+      bitmaps = if (settings.enablePdfVisionPages) form.pdfPageBitmaps else emptyList(),
+      visionEnabled = settings.enablePdfVisionPages,
+      selectedPageIndices = form.coverageReport?.visionPageNumbers.orEmpty()
+    )
+
+    val serverVisionManifestJson = visionManifest.toJsonString()
+    val serverVisionDigest = visionManifest.computeServerManifestDigestSha256()
+
+    if (!consentConfirmed) {
+      _serverVerificationState.value = ServerVerificationJobState.AwaitingConsentConfirmation(
+        title = form.title.ifBlank { form.importedFileName ?: "Untitled Manuscript" },
+        manuscriptSha256 = manuscriptSha,
+        codeSha256 = codeSha,
+        supplementSha256 = suppSha,
+        visionDigestSha256 = serverVisionDigest,
+        reviewMode = form.options.reviewMode,
+        providerSummary = "Trusted Server Screening Engine V3 (${form.options.reviewMode.shortLabel})",
+        linkedPriorReviewId = revalidationOfReviewId ?: form.linkedPriorReviewId
+      )
+      return
+    }
+
+    val initiatingScope = currentOwnerScope()
+    val initiatingGen = sessionGeneration.get()
+    val effectivePriorId = (revalidationOfReviewId ?: form.linkedPriorReviewId)?.trim()?.takeIf { it.isNotBlank() }
+    val appCtx = context.applicationContext
+
+    activeServerJob = viewModelScope.launch {
+      val currentJob = coroutineContext[Job]
+      try {
+        _serverVerificationState.value = ServerVerificationJobState.UploadingArtifacts(
+          detail = "Streaming private artifacts & SHA-256 digests...",
+          progress = 0.25f
+        )
+        val usePrivateObjectStore = form.manuscriptText.length > 60_000 ||
+          boundCode.length > 20_000 ||
+          boundSuppText.length > 20_000
+        val storageMode = if (usePrivateObjectStore) {
+          UploadStorageMode.PRIVATE_OBJECT_STORE
+        } else {
+          UploadStorageMode.INLINE_BOUNDED
+        }
+        val uploadRef = repository.createManuscriptUpload(
+          manuscriptText = form.manuscriptText,
+          replicationCodeText = boundCode,
+          supplementText = boundSuppText,
+          pdfVisionManifestJson = serverVisionManifestJson,
+          declaredPdfVisionDigestSha256 = serverVisionDigest,
+          storageMode = storageMode,
+          title = form.title,
+          authors = form.authors,
+          publicationYear = form.year,
+          venueOrCitation = form.venueOrCitation.ifBlank { settings.defaultVenue },
+          expectedUserId = uid
+        )
+        if (!canCommitInferenceResult(initiatingScope, initiatingGen, currentOwnerScope(), sessionGeneration.get())) {
+          return@launch
+        }
+
+        _serverVerificationState.value = ServerVerificationJobState.UploadingArtifacts(
+          detail = "Recording cryptographic consent bound to ${form.options.reviewMode.shortLabel}...",
+          progress = 0.52f
+        )
+        val consentRef = repository.createConsentRecord(
+          uploadRef = uploadRef,
+          reviewMode = form.options.reviewMode,
+          expectedUserId = uid
+        )
+        if (!canCommitInferenceResult(initiatingScope, initiatingGen, currentOwnerScope(), sessionGeneration.get())) {
+          return@launch
+        }
+
+        _serverVerificationState.value = ServerVerificationJobState.UploadingArtifacts(
+          detail = "Enqueuing server analysis job...",
+          progress = 0.78f
+        )
+        val jobId = repository.enqueueAnalysisJob(
+          uploadRef = uploadRef,
+          consentRef = consentRef,
+          reviewMode = form.options.reviewMode,
+          revalidationOfReviewId = effectivePriorId,
+          expectedUserId = uid
+        )
+        if (!canCommitInferenceResult(initiatingScope, initiatingGen, currentOwnerScope(), sessionGeneration.get())) {
+          return@launch
+        }
+
+        _serverVerificationState.value = ServerVerificationJobState.Queued(
+          jobId = jobId,
+          detail = "Job $jobId queued on Trusted Server..."
+        )
+
+        var terminalSnapshot: com.example.data.repository.AnalysisJobSnapshot? = null
+        repository.observeAnalysisJob(jobId, expectedUserId = uid)
+          .takeWhile { snap ->
+            if (!canCommitInferenceResult(initiatingScope, initiatingGen, currentOwnerScope(), sessionGeneration.get())) {
+              false
+            } else if (snap == null) {
+              true
+            } else {
+              val st = snap.status.uppercase(Locale.US)
+              when (st) {
+                "QUEUED", "PENDING" -> {
+                  _serverVerificationState.value = ServerVerificationJobState.Queued(
+                    jobId = snap.jobId,
+                    detail = "Queued in Trusted Server execution queue..."
+                  )
+                  true
+                }
+                "RUNNING", "PROCESSING", "IN_PROGRESS" -> {
+                  _serverVerificationState.value = ServerVerificationJobState.Running(
+                    jobId = snap.jobId,
+                    attemptCount = snap.attemptCount,
+                    detail = "Running server referee & ECDSA attestation signer (attempt ${snap.attemptCount.coerceAtLeast(1)})..."
+                  )
+                  true
+                }
+                "COMPLETED", "FAILED", "ERROR", "DEAD_LETTER", "REJECTED", "CANCELLED" -> {
+                  terminalSnapshot = snap
+                  false
+                }
+                else -> {
+                  _serverVerificationState.value = ServerVerificationJobState.Running(
+                    jobId = snap.jobId,
+                    attemptCount = snap.attemptCount,
+                    detail = "Server status: ${snap.status}"
+                  )
+                  true
+                }
+              }
+            }
+          }
+          .collect { }
+
+        if (!canCommitInferenceResult(initiatingScope, initiatingGen, currentOwnerScope(), sessionGeneration.get())) {
+          return@launch
+        }
+
+        val doneSnap = terminalSnapshot
+          ?: throw IllegalStateException("Server job observation ended before completion.")
+        val doneStatus = doneSnap.status.uppercase(Locale.US)
+        if (doneStatus != "COMPLETED" || doneSnap.reviewId.isBlank()) {
+          val reason = doneSnap.errorMessage.ifBlank {
+            "Server job ended with status ${doneSnap.status} (${doneSnap.errorCode.ifBlank { "UNKNOWN" }})."
+          }
+          _serverVerificationState.value = ServerVerificationJobState.Error(reason)
+          _statusBanner.value = reason
+          return@launch
+        }
+
+        runSuspendCatching {
+          AttestationKeyRegistryLoader.fetchAndRefreshDynamicKeyring(
+            context = appCtx,
+            buildConfigPublicKeySpkiB64 = BuildConfig.ATTESTATION_PUBLIC_KEY_SPKI_B64,
+            buildConfigKeyId = BuildConfig.ATTESTATION_KEY_ID,
+            buildConfigIssuer = BuildConfig.ATTESTATION_ISSUER,
+            buildConfigRevokedKeyIds = BuildConfig.ATTESTATION_REVOKED_KEY_IDS
+          )
+        }.onSuccess { _attestationRefreshEpoch.update { it + 1 } }
+
+        val fetchedReview = repository.getReviewById(doneSnap.reviewId, ownerUserId = uid).getOrThrow()
+        val withSupp = if (boundSuppText.isNotBlank() && fetchedReview.supplementFileName.isBlank()) {
+          fetchedReview.copy(
+            supplementFileName = form.supplementFileName.orEmpty(),
+            supplementSha256 = suppSha
+          )
+        } else {
+          fetchedReview
+        }
+
+        // Preserve local cached PDF copy under the final manuscriptSha256 & reviewId if available
+        val cachedFormPdf = form.pdfSourceCachePath?.let { File(it) }?.takeIf { it.exists() }
+        if (cachedFormPdf != null) {
+          runSuspendCatching {
+            val bytes = cachedFormPdf.readBytes()
+            val finalSha = AnalysisManifest.fromJson(withSupp.analysisManifestJson)?.manuscriptSha256?.trim().orEmpty()
+              .ifBlank { doneSnap.manuscriptSha256.ifBlank { manuscriptSha } }
+            PdfSourceCache.saveBytesToCache(appCtx, initiatingScope, finalSha, bytes)
+            PdfSourceCache.saveBytesToCache(appCtx, initiatingScope, withSupp.id, bytes)
+          }
+        }
+
+        runSuspendCatching {
+          localRepository.cacheReviewOffline(withSupp, ownerScope = initiatingScope)
+        }
+
+        _serverVerificationState.value = ServerVerificationJobState.Completed(withSupp)
+        _selectedDossier.value = withSupp
+        _activeMainTab.value = 1
+        _statusBanner.value = "Trusted Server dossier attested and synced (${withSupp.id.take(8)})."
+      } catch (e: CancellationException) {
+        if (_serverVerificationState.value !is ServerVerificationJobState.Idle) {
+          _serverVerificationState.value = ServerVerificationJobState.Idle
+        }
+        throw e
+      } catch (e: Exception) {
+        Log.e(TAG, "Trusted server verification failed", e)
+        if (canCommitInferenceResult(initiatingScope, initiatingGen, currentOwnerScope(), sessionGeneration.get())) {
+          val msg = Reviewer2PipelineService.formatThrowableDetails(e)
+          _serverVerificationState.value = ServerVerificationJobState.Error(msg)
+          _statusBanner.value = "Server verification failed: $msg"
+        }
+      } finally {
+        if (activeServerJob === currentJob) {
+          activeServerJob = null
+        }
+      }
+    }
+  }
+
+  fun revalidateDossierOnServer(context: Context, review: PaperReview) {
+    _formState.update { it.copy(linkedPriorReviewId = review.id.ifBlank { null }) }
+    setExecutionEngineMode(ExecutionEngineMode.SERVER_VERIFIED)
+    val hasDraftText = _formState.value.manuscriptText.isNotBlank() &&
+      (_formState.value.title.equals(review.title, ignoreCase = true) || _formState.value.title.isBlank())
+    if (hasDraftText) {
+      runTrustedServerVerification(context = context, consentConfirmed = false, revalidationOfReviewId = review.id)
+    } else {
+      _activeMainTab.value = 0
+      _statusBanner.value = "Linked prior dossier '${review.title.take(30)}' for server revalidation. Confirm consent or attach revised PDF in Upload."
+    }
+  }
+
+  fun updateFindingRebuttal(review: PaperReview, updatedItem: FindingRebuttalItem) {
+    val ownerScope = currentOwnerScope()
+    val activeUid = _authenticatedUserId.value
+    val initiatingSession = sessionGeneration.get()
+    val normalizedItem = updatedItem.copy(updatedAtMs = System.currentTimeMillis())
+
+    val currentList = activeDossierRebuttals.value.ifEmpty { review.parsedRebuttals() }.toMutableList()
+    val existingIdx = currentList.indexOfFirst { it.findingId == normalizedItem.findingId }
+    if (existingIdx >= 0) currentList[existingIdx] = normalizedItem else currentList.add(normalizedItem)
+    val encoded = FindingRebuttalCodec.encode(currentList)
+    val updatedReview = review.copy(rebuttalsJson = encoded)
+
+    _localReviews.update { list ->
+      list.map { if (it.id == review.id) updatedReview else it }
+    }
+    _selectedDossier.update { current ->
+      if (current?.id == review.id) updatedReview else current
+    }
+
+    val canCloudSync = !activeUid.isNullOrBlank() &&
+      !_settingsState.value.confidentialLocalOnly &&
+      review.id.isNotBlank() &&
+      !review.id.startsWith("local_") &&
+      !review.id.startsWith("sql_")
+
+    viewModelScope.launch {
+      val ackRev = runSuspendCatching {
+        localRepository.upsertFindingRebuttal(
+          review = updatedReview,
+          item = normalizedItem,
+          ownerScope = ownerScope,
+          markDirty = true
+        )
+      }.getOrElse { return@launch }
+
+      if (!canCloudSync) return@launch
+      val cloudRes = repository.updateRebuttals(review.id, encoded, expectedUserId = activeUid)
+      if (!canCommitInferenceResult(ownerScope, initiatingSession, currentOwnerScope(), sessionGeneration.get())) {
+        return@launch
+      }
+      cloudRes.onSuccess {
+        runSuspendCatching {
+          localRepository.clearRebuttalsDirtyIfRevisionMatches(review.id, ownerScope, ackRev)
+        }
+      }
+    }
+  }
+
+  fun aiDraftFindingRebuttal(review: PaperReview, finding: ReviewFinding) {
+    if (finding.id in _aiDraftingFindingIds.value) return
+    if (!isNetworkAvailable()) {
+      _statusBanner.value = "Internet connection required for AI rebuttal drafting."
+      return
+    }
+    val providerRoute = resolveAiProviderRoute(_settingsState.value, apiProviders.value)
+    val activeExternal = when (providerRoute) {
+      is AiProviderRoute.BuiltInKeyless -> null
+      is AiProviderRoute.CustomProvider -> providerRoute.provider
+      is AiProviderRoute.UnavailableCustomProvider -> {
+        _statusBanner.value = providerRoute.reason
+        return
+      }
+    }
+
+    val initiatingScope = currentOwnerScope()
+    val initiatingGen = sessionGeneration.get()
+    val existingItem = activeDossierRebuttals.value.firstOrNull { it.findingId == finding.id }
+      ?: review.parsedRebuttals().firstOrNull { it.findingId == finding.id }
+      ?: FindingRebuttalItem(findingId = finding.id)
+
+    _aiDraftingFindingIds.update { it + finding.id }
+    viewModelScope.launch {
+      try {
+        val result = pipelineService.draftFindingRebuttal(
+          review = review,
+          finding = finding,
+          authorNotes = existingItem.authorResponseText,
+          manuscriptChangeLocation = existingItem.manuscriptChangeLocation,
+          externalProvider = activeExternal
+        )
+        if (!canCommitInferenceResult(initiatingScope, initiatingGen, currentOwnerScope(), sessionGeneration.get())) {
+          return@launch
+        }
+        result.onSuccess { draftText ->
+          val nextStatus = when (existingItem.resolutionStatus) {
+            FindingResolutionStatus.OPEN, FindingResolutionStatus.IN_PROGRESS ->
+              FindingResolutionStatus.REBUTTAL_DRAFTED
+            else -> existingItem.resolutionStatus
+          }
+          val mergedItem = existingItem.copy(
+            resolutionStatus = nextStatus,
+            aiDraftedRebuttalText = draftText,
+            authorResponseText = existingItem.authorResponseText.ifBlank { draftText },
+            updatedAtMs = System.currentTimeMillis()
+          )
+          updateFindingRebuttal(review, mergedItem)
+          _statusBanner.value = "AI rebuttal drafted for ${finding.id}."
+        }.onFailure { err ->
+          _statusBanner.value = "Could not draft rebuttal: ${err.localizedMessage ?: "AI error"}"
+        }
+      } finally {
+        _aiDraftingFindingIds.update { it - finding.id }
+      }
+    }
+  }
+
+  fun openRevisionDiffAgainst(v2: PaperReview, v1Id: String? = null) {
+    val targetV1Id = v1Id?.trim()?.takeIf { it.isNotBlank() }
+      ?: v2.supersedesReviewId.trim().takeIf { it.isNotBlank() }
+    val ownerScope = currentOwnerScope()
+    val activeUid = _authenticatedUserId.value
+    viewModelScope.launch {
+      val pool = (_localReviews.value + sqlReviewsFlow.value)
+        .filter { it.id != v2.id && it.id.isNotBlank() }
+        .distinctBy { it.id }
+
+      var prior: PaperReview? = if (targetV1Id != null) {
+        pool.firstOrNull { it.id == targetV1Id }
+          ?: localRepository.getCachedReviewsOnce(ownerScope).firstOrNull { it.id == targetV1Id }
+      } else {
+        pool.firstOrNull()
+      }
+
+      if (prior == null && targetV1Id != null && !activeUid.isNullOrBlank()) {
+        prior = repository.getReviewById(targetV1Id, ownerUserId = activeUid).getOrNull()
+      }
+      if (prior == null) {
+        _statusBanner.value = "No prior manuscript version found to compare against."
+        return@launch
+      }
+      _activeRevisionDiff.value = RevisionDiffEngine.compareVersions(priorV1 = prior, revisedV2 = v2)
+    }
+  }
+
+  fun dismissRevisionDiff() {
+    _activeRevisionDiff.value = null
   }
 
   fun cacheReviewOfflineNow(review: PaperReview) {
@@ -2180,12 +3080,20 @@ class PaperCriticViewModel(
     activeSyncJob?.cancel()
     activeImportJob?.cancel()
     activeCodeImportJob?.cancel()
+    activeSupplementImportJob?.cancel()
+    activeScholarlyFetchJob?.cancel()
+    activeServerJob?.cancel()
+    activeKeyringJob?.cancel()
     activePipelineJob = null
     activeChatJob = null
     activeSearchGroundingJob = null
     activeSyncJob = null
     activeImportJob = null
     activeCodeImportJob = null
+    activeSupplementImportJob = null
+    activeScholarlyFetchJob = null
+    activeServerJob = null
+    activeKeyringJob = null
     _formState.update { it.copy(pdfPageBitmaps = emptyList()) }
     super.onCleared()
   }
@@ -2252,6 +3160,20 @@ class PaperCriticViewModel(
         ""
       }
 
+    internal fun resolveBoundSupplementText(form: WorkbenchFormState): String =
+      if (form.supplementText.isNotBlank() && form.supplementBoundDraftId == form.draftId) {
+        form.supplementText
+      } else {
+        ""
+      }
+
+    internal fun resolveBoundSupplementSha256(form: WorkbenchFormState): String =
+      if (form.supplementText.isNotBlank() && form.supplementBoundDraftId == form.draftId) {
+        form.supplementSha256.ifBlank { sha256Hex(form.supplementText) }
+      } else {
+        ""
+      }
+
     private fun sha256Hex(text: String): String {
       val digest = java.security.MessageDigest.getInstance("SHA-256")
       return digest.digest(text.toByteArray(Charsets.UTF_8)).joinToString("") { "%02x".format(it) }
@@ -2302,6 +3224,7 @@ class PaperCriticViewModel(
       return RemoteInferenceConsentRecord(
         manuscriptContentSha256 = sha256Hex(form.manuscriptText),
         replicationCodeSha256 = sha256Hex(resolveBoundReplicationCode(form)),
+        supplementSha256 = resolveBoundSupplementSha256(form),
         pdfBitmapCount = visionDigest.bitmapCount,
         visionEnabled = visionDigest.visionEnabled,
         selectedVisionPages = visionDigest.selectedPageIndices,

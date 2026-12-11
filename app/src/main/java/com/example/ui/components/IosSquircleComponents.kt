@@ -13,8 +13,11 @@ import androidx.compose.foundation.interaction.MutableInteractionSource
 import androidx.compose.foundation.interaction.collectIsPressedAsState
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
+import androidx.compose.foundation.layout.BoxWithConstraints
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.ColumnScope
+import androidx.compose.foundation.layout.ExperimentalLayoutApi
+import androidx.compose.foundation.layout.FlowRow
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.RowScope
 import androidx.compose.foundation.layout.Spacer
@@ -50,9 +53,11 @@ import androidx.compose.ui.graphics.Shape
 import androidx.compose.ui.graphics.StrokeCap
 import androidx.compose.ui.graphics.drawscope.Stroke
 import androidx.compose.ui.graphics.vector.ImageVector
+import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.semantics.Role
 import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.Density
 import androidx.compose.ui.unit.Dp
@@ -369,8 +374,9 @@ fun IosSegmentedControl(
   val palette = LocalNeumorphicPalette.current
   val outerRadius = 18.dp
   val innerRadius = 13.dp
+  val fontScale = LocalDensity.current.fontScale.coerceAtLeast(1f)
 
-  Box(
+  BoxWithConstraints(
     modifier = modifier
       .fillMaxWidth()
       .neuRecessed(
@@ -380,8 +386,21 @@ fun IosSegmentedControl(
       )
       .padding(5.dp)
   ) {
+    val gapCount = (items.size - 1).coerceAtLeast(0)
+    val availPerItemDp = ((maxWidth.value - 10f - gapCount * 5f) / items.size.coerceAtLeast(1)).coerceAtLeast(1f)
+    val maxLabelLen = items.maxOfOrNull { it.length } ?: 0
+    val estLabelWidthDp = maxLabelLen * 6.8f * fontScale + 14f
+    val useHorizontalScroll = items.size >= 3 && estLabelWidthDp > availPerItemDp
+
+    val scrollState = rememberScrollState()
     Row(
-      modifier = Modifier.fillMaxWidth(),
+      modifier = if (useHorizontalScroll) {
+        Modifier
+          .fillMaxWidth()
+          .horizontalScroll(scrollState)
+      } else {
+        Modifier.fillMaxWidth()
+      },
       horizontalArrangement = Arrangement.spacedBy(5.dp),
       verticalAlignment = Alignment.CenterVertically
     ) {
@@ -400,7 +419,7 @@ fun IosSegmentedControl(
         Box(
           contentAlignment = Alignment.Center,
           modifier = Modifier
-            .weight(1f)
+            .then(if (useHorizontalScroll) Modifier else Modifier.weight(1f))
             .heightIn(min = 38.dp)
             .then(
               if (isSelected) {
@@ -415,15 +434,22 @@ fun IosSegmentedControl(
             )
             .clip(thumbShape)
             .clickable { onSelect(index) }
-            .padding(horizontal = 6.dp, vertical = 7.dp)
+            .padding(
+              horizontal = if (useHorizontalScroll) 12.dp else 6.dp,
+              vertical = 7.dp
+            )
         ) {
           Text(
             text = label,
             style = MaterialTheme.typography.labelMedium,
+            fontSize = 11.5.sp,
+            lineHeight = 14.sp,
+            textAlign = TextAlign.Center,
             fontWeight = if (isSelected) FontWeight.ExtraBold else FontWeight.SemiBold,
             color = textColor,
             letterSpacing = (-0.1).sp,
-            maxLines = 1,
+            maxLines = if (useHorizontalScroll) 1 else 2,
+            softWrap = !useHorizontalScroll,
             overflow = TextOverflow.Ellipsis
           )
         }
@@ -1196,6 +1222,7 @@ fun IosSixAxisRadarChart(
 /**
  * Sculpted horizontal distribution bar for source-anchored Evidence Ledger findings.
  */
+@OptIn(ExperimentalLayoutApi::class)
 @Composable
 fun NeuStackedLedgerBar(
   verifiedCount: Int,
@@ -1220,10 +1247,10 @@ fun NeuStackedLedgerBar(
       .padding(horizontal = 11.dp, vertical = 9.dp),
     verticalArrangement = Arrangement.spacedBy(7.dp)
   ) {
-    Row(
+    FlowRow(
       modifier = Modifier.fillMaxWidth(),
       horizontalArrangement = Arrangement.SpaceBetween,
-      verticalAlignment = Alignment.CenterVertically
+      verticalArrangement = Arrangement.spacedBy(4.dp)
     ) {
       Text(
         text = "EVIDENCE ANCHOR VERIFICATION TELEMETRY",
@@ -1233,26 +1260,28 @@ fun NeuStackedLedgerBar(
         fontWeight = FontWeight.ExtraBold,
         color = MaterialTheme.colorScheme.onSurfaceVariant
       )
-      Row(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
-        if (criticalCount > 0) {
-          Text(
-            text = "$criticalCount CRITICAL",
-            style = MaterialTheme.typography.labelSmall,
-            fontFamily = JetBrainsMonoFamily,
-            fontSize = 8.5.sp,
-            fontWeight = FontWeight.ExtraBold,
-            color = CupertinoRed
-          )
-        }
-        if (majorCount > 0) {
-          Text(
-            text = "$majorCount MAJOR",
-            style = MaterialTheme.typography.labelSmall,
-            fontFamily = JetBrainsMonoFamily,
-            fontSize = 8.5.sp,
-            fontWeight = FontWeight.ExtraBold,
-            color = CupertinoAmber
-          )
+      if (criticalCount > 0 || majorCount > 0) {
+        Row(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+          if (criticalCount > 0) {
+            Text(
+              text = "$criticalCount CRITICAL",
+              style = MaterialTheme.typography.labelSmall,
+              fontFamily = JetBrainsMonoFamily,
+              fontSize = 8.5.sp,
+              fontWeight = FontWeight.ExtraBold,
+              color = CupertinoRed
+            )
+          }
+          if (majorCount > 0) {
+            Text(
+              text = "$majorCount MAJOR",
+              style = MaterialTheme.typography.labelSmall,
+              fontFamily = JetBrainsMonoFamily,
+              fontSize = 8.5.sp,
+              fontWeight = FontWeight.ExtraBold,
+              color = CupertinoAmber
+            )
+          }
         }
       }
     }
@@ -1300,11 +1329,11 @@ fun NeuStackedLedgerBar(
       }
     }
 
-    // Compact legend strip
-    Row(
+    // Compact legend strip (wrap-safe)
+    FlowRow(
       modifier = Modifier.fillMaxWidth(),
-      horizontalArrangement = Arrangement.SpaceBetween,
-      verticalAlignment = Alignment.CenterVertically
+      horizontalArrangement = Arrangement.spacedBy(10.dp),
+      verticalArrangement = Arrangement.spacedBy(4.dp)
     ) {
       LedgerLegendDot(label = "Verified ($verifiedCount)", color = CupertinoGreen)
       if (partiallySupportedCount > 0) {

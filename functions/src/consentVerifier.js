@@ -34,7 +34,9 @@ function toMillis(ts) {
 }
 
 /**
- * Canonical consent serialization format (paper_critic_consent_v1).
+ * Canonical consent serialization format:
+ * - `paper_critic_consent_v1` when no supplement artifact is bound (byte-for-byte legacy parity)
+ * - `paper_critic_consent_v2` when `supplementSha256` is non-empty
  * Mode-bound and operation-bound: includes `reviewMode` and `purpose` so a consent granted for
  * POST_PUBLICATION_APPRAISAL can never be replayed for CLINICAL_EVIDENCE_APPRAISAL or JOURNAL_REFEREE.
  * Must match Android Kotlin `ReviewRepository.buildCanonicalConsentPayload` byte-for-byte.
@@ -46,6 +48,7 @@ function buildCanonicalConsentPayload({
   manuscriptSha256,
   replicationCodeSha256 = "",
   pdfVisionDigestSha256 = "",
+  supplementSha256 = "",
   reviewMode = "POST_PUBLICATION_APPRAISAL",
   purpose,
   providerRoute,
@@ -54,22 +57,29 @@ function buildCanonicalConsentPayload({
   termsVersion,
   approvedAtMs,
 }) {
-  return [
-    "paper_critic_consent_v1",
+  const normalizedSupp = String(supplementSha256 || "").trim().toLowerCase();
+  const lines = [
+    normalizedSupp ? "paper_critic_consent_v2" : "paper_critic_consent_v1",
     `userId=${String(userId || "").trim()}`,
     `uploadId=${String(uploadId || "").trim()}`,
     `manuscriptUploadPath=${String(manuscriptUploadPath || "").trim()}`,
     `manuscriptSha256=${String(manuscriptSha256 || "").trim().toLowerCase()}`,
     `replicationCodeSha256=${String(replicationCodeSha256 || "").trim().toLowerCase()}`,
     `pdfVisionDigestSha256=${String(pdfVisionDigestSha256 || "").trim().toLowerCase()}`,
+  ];
+  if (normalizedSupp) {
+    lines.push(`supplementSha256=${normalizedSupp}`);
+  }
+  lines.push(
     `reviewMode=${String(reviewMode || "POST_PUBLICATION_APPRAISAL").trim()}`,
     `purpose=${String(purpose || "").trim()}`,
     `providerRoute=${String(providerRoute || "").trim()}`,
     `modelId=${String(modelId || "").trim()}`,
     `policyVersion=${String(policyVersion || "").trim()}`,
     `termsVersion=${String(termsVersion || "").trim()}`,
-    `approvedAtMs=${Number(approvedAtMs || 0)}`,
-  ].join("\n");
+    `approvedAtMs=${Number(approvedAtMs || 0)}`
+  );
+  return lines.join("\n");
 }
 
 function computeCanonicalConsentDigest(record) {
@@ -90,6 +100,7 @@ async function retrieveAndVerifyConsentRecord({
   expectedManuscriptSha256,
   expectedReplicationCodeSha256 = "",
   expectedPdfVisionDigestSha256 = "",
+  expectedSupplementSha256 = "",
   expectedManuscriptObjectGeneration = 0,
   nowMs = Date.now(),
   maxConsentAgeMs = 24 * 60 * 60 * 1000,
@@ -148,6 +159,18 @@ async function retrieveAndVerifyConsentRecord({
     normalizedRecVisionSha !== String(expectedPdfVisionDigestSha256).toLowerCase()
   ) {
     throw makeCodedError("CONSENT_VERIFICATION_FAILED", "Consent record pdfVisionDigestSha256 disagrees with verified PDF vision digest");
+  }
+  const normalizedJobSuppSha = String(job.supplementSha256 || "").trim().toLowerCase();
+  const normalizedRecSuppSha = String(record.supplementSha256 || "").trim().toLowerCase();
+  if (normalizedJobSuppSha && normalizedRecSuppSha !== normalizedJobSuppSha) {
+    throw makeCodedError("CONSENT_VERIFICATION_FAILED", "Consent record supplementSha256 mismatch");
+  }
+  if (
+    normalizedRecSuppSha &&
+    expectedSupplementSha256 &&
+    normalizedRecSuppSha !== String(expectedSupplementSha256).toLowerCase()
+  ) {
+    throw makeCodedError("CONSENT_VERIFICATION_FAILED", "Consent record supplementSha256 disagrees with verified supplement");
   }
 
   const recordMode = String(record.reviewMode || "").trim();

@@ -240,6 +240,34 @@
           "type": "string",
           "description": "User's private referee or reading notes on the manuscript"
         },
+        "rebuttalsJson": {
+          "type": "string",
+          "description": "Serialized JSON array of finding-linked FindingRebuttalItem revision statuses and responses"
+        },
+        "supersedesReviewId": {
+          "type": "string",
+          "description": "Optional prior v1 review ID linked for v1->v2 flaw resolution lineage"
+        },
+        "revisionNumber": {
+          "type": "integer",
+          "description": "Revision sequence number (1 for initial dossier, >=2 for linked revisions)"
+        },
+        "priorAttestationSha256": {
+          "type": "string",
+          "description": "Optional SHA-256 digest of superseded dossier attestation"
+        },
+        "lineageCommitment": {
+          "type": "string",
+          "description": "SHA-256 commitment binding prior and current revisions"
+        },
+        "supplementFileName": {
+          "type": "string",
+          "description": "Optional attached supplementary appendix filename"
+        },
+        "supplementSha256": {
+          "type": "string",
+          "description": "Optional 64-hex SHA-256 digest of supplied supplementary material"
+        },
         "createdAt": {
           "type": "string",
           "format": "date-time",
@@ -311,6 +339,10 @@
         "replicationCodeSha256": {
           "type": "string",
           "description": "Optional 64-hex SHA-256 digest of attached replication code"
+        },
+        "supplementSha256": {
+          "type": "string",
+          "description": "Optional 64-hex SHA-256 digest of attached supplementary material"
         },
         "pdfVisionDigestSha256": {
           "type": "string",
@@ -464,6 +496,14 @@
           "type": "integer",
           "description": "UTF-8 byte size of optional replication code artifact"
         },
+        "supplementStoragePath": {
+          "type": "string",
+          "description": "Optional owner-scoped private object storage path for supplementary material"
+        },
+        "supplementByteSize": {
+          "type": "integer",
+          "description": "UTF-8 byte size of optional supplementary material"
+        },
         "manuscriptText": {
           "type": "string",
           "description": "Bounded inline manuscript text (<=64KB, INLINE_BOUNDED mode only)"
@@ -472,6 +512,10 @@
           "type": "string",
           "description": "Optional bounded inline replication script text (<=32KB, INLINE_BOUNDED mode only)"
         },
+        "supplementText": {
+          "type": "string",
+          "description": "Optional bounded inline supplementary text (<=64KB, INLINE_BOUNDED mode only)"
+        },
         "pdfVisionManifestJson": {
           "type": "string",
           "description": "Optional canonical PDF vision page-hash manifest JSON"
@@ -479,6 +523,10 @@
         "declaredManuscriptSha256": {
           "type": "string",
           "description": "64-hex SHA-256 digest of manuscript bytes"
+        },
+        "declaredSupplementSha256": {
+          "type": "string",
+          "description": "Optional 64-hex SHA-256 digest of supplementary material bytes"
         },
         "createdAt": {
           "type": "string",
@@ -529,6 +577,7 @@
         "manuscriptUploadPath": { "type": "string" },
         "manuscriptSha256": { "type": "string" },
         "replicationCodeSha256": { "type": "string" },
+        "supplementSha256": { "type": "string" },
         "pdfVisionDigestSha256": { "type": "string" },
         "reviewMode": {
           "type": "string",

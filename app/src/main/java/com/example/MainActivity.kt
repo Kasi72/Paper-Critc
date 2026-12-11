@@ -107,6 +107,7 @@ import com.example.ui.viewmodel.ThemeModePreference
 import com.example.util.configureAppCheck
 import com.google.firebase.Firebase
 import com.google.firebase.auth.auth
+import java.io.File
 import kotlinx.coroutines.flow.MutableStateFlow
 
 private sealed interface IncomingPaperIntent {
@@ -281,6 +282,15 @@ fun PaperCriticAuthenticatedShell(
   val anonymousCustomProviderCount by viewModel.anonymousCustomProviderCount.collectAsStateWithLifecycle()
   val isRetryingHydration by viewModel.isRetryingHydration.collectAsStateWithLifecycle()
   val isSyncingPortfolio by viewModel.isSyncingPortfolio.collectAsStateWithLifecycle()
+  val executionEngineMode by viewModel.executionEngineMode.collectAsStateWithLifecycle()
+  val serverVerificationState by viewModel.serverVerificationState.collectAsStateWithLifecycle()
+  val attestationKeyringState by viewModel.attestationKeyringState.collectAsStateWithLifecycle()
+  val attestationRefreshEpoch by viewModel.attestationRefreshEpoch.collectAsStateWithLifecycle()
+  val redactedAdjudications by viewModel.redactedAdjudications.collectAsStateWithLifecycle()
+  val adjudicationAuditEvents by viewModel.adjudicationAuditEvents.collectAsStateWithLifecycle()
+  val activeDossierRebuttals by viewModel.activeDossierRebuttals.collectAsStateWithLifecycle()
+  val aiDraftingFindingIds by viewModel.aiDraftingFindingIds.collectAsStateWithLifecycle()
+  val activeRevisionDiff by viewModel.activeRevisionDiff.collectAsStateWithLifecycle()
 
   var showCloudSyncDialog by remember { mutableStateOf(false) }
 
@@ -424,10 +434,15 @@ fun PaperCriticAuthenticatedShell(
                 "Firebase Gemini (Built-in Cloud AI)"
               }
               val hasValidRemoteConsent by viewModel.hasValidRemoteInferenceConsent.collectAsStateWithLifecycle()
+              val formPdfFile = remember(formState.pdfSourceCachePath) {
+                formState.pdfSourceCachePath?.let { File(it) }?.takeIf { it.exists() }
+              }
               WorkbenchScreen(
                 formState = formState,
                 preFlight = preFlightReport,
                 pipelineState = pipelineState,
+                priorReviews = allReviews,
+                pdfSourceFile = formPdfFile,
                 onInputModeChange = viewModel::updateInputModeIndex,
                 onTitleChange = viewModel::updateTitle,
                 onAuthorsChange = viewModel::updateAuthors,
@@ -440,17 +455,35 @@ fun PaperCriticAuthenticatedShell(
                 onClearForm = viewModel::clearManuscriptForm,
                 onImportDocumentUri = { uri -> viewModel.importManuscriptFromUri(context, uri) },
                 onImportReplicationCodeUri = { uri -> viewModel.importReplicationCodeFromUri(context, uri) },
+                onImportSupplementUri = { uri -> viewModel.importSupplementFromUri(context, uri) },
+                onClearSupplement = viewModel::clearSupplementAttachment,
+                onDoiOrArxivQueryChange = viewModel::updateDoiOrArxivQuery,
+                onFetchScholarlyDocument = { query -> viewModel.fetchScholarlyDocument(context, query) },
+                onLinkPriorReview = viewModel::setLinkedPriorReviewId,
                 onRunPipeline = viewModel::runAdversarialReviewAndSave,
                 onCancelPipeline = viewModel::cancelRunningPipeline,
                 onOpenCompletedDossier = viewModel::openDossier,
                 confidentialLocalOnly = settingsState.confidentialLocalOnly,
                 activeAiProviderSummary = activeProviderSummary,
                 hasValidRemoteConsent = hasValidRemoteConsent,
-                onConfirmRemoteInferenceConsent = viewModel::confirmRemoteInferenceForCurrentDraft
+                onConfirmRemoteInferenceConsent = viewModel::confirmRemoteInferenceForCurrentDraft,
+                executionEngineMode = executionEngineMode,
+                serverVerificationState = serverVerificationState,
+                isSignedIn = isSignedIn,
+                onExecutionEngineModeChange = viewModel::setExecutionEngineMode,
+                onRunServerVerification = { confirmed ->
+                  viewModel.runTrustedServerVerification(context, consentConfirmed = confirmed)
+                },
+                onCancelServerVerification = viewModel::cancelServerVerification,
+                onDismissServerPrompt = viewModel::dismissServerVerificationPrompt
               )
             }
 
             1 -> {
+              val activeDossierForPdf = selectedDossier ?: allReviews.firstOrNull()
+              val dossierPdfFile = remember(activeDossierForPdf?.id, formState.pdfSourceCachePath) {
+                viewModel.resolvePdfFileForReview(context, activeDossierForPdf)
+              }
               OutputTabScreen(
                 review = selectedDossier,
                 allReviews = allReviews,
@@ -473,7 +506,21 @@ fun PaperCriticAuthenticatedShell(
                 onUpdateChatSearchGrounding = viewModel::updateChatSearchGrounding,
                 onRunGoogleSearchVerification = viewModel::runStage03bGoogleSearchVerification,
                 isRetryingHydration = isRetryingHydration,
-                onRetryHydration = viewModel::retryHydrateSelectedDossier
+                onRetryHydration = viewModel::retryHydrateSelectedDossier,
+                onRequestServerRevalidation = { rev -> viewModel.revalidateDossierOnServer(context, rev) },
+                pdfSourceFile = dossierPdfFile,
+                rebuttals = activeDossierRebuttals,
+                aiDraftingFindingIds = aiDraftingFindingIds,
+                attestationKeyringState = attestationKeyringState,
+                attestationRefreshEpoch = attestationRefreshEpoch,
+                redactedAdjudications = redactedAdjudications,
+                adjudicationAuditEvents = adjudicationAuditEvents,
+                activeRevisionDiff = activeRevisionDiff,
+                onRefreshAttestationKeyring = { viewModel.refreshAttestationKeyring(context) },
+                onUpdateFindingRebuttal = viewModel::updateFindingRebuttal,
+                onAiDraftFindingRebuttal = viewModel::aiDraftFindingRebuttal,
+                onOpenRevisionDiff = viewModel::openRevisionDiffAgainst,
+                onDismissRevisionDiff = viewModel::dismissRevisionDiff
               )
             }
 
@@ -547,7 +594,7 @@ private fun IosTopHeaderBar(
 ) {
   val palette = LocalNeumorphicPalette.current
   val subtitle = when (activeTab) {
-    0 -> "30-STAGE PEER REVIEW"
+    0 -> "30-STAGE AUDIT"
     1 -> "REFEREE DOSSIER"
     2 -> "HISTORY ($reviewCount)"
     else -> "PREFERENCES"
@@ -562,38 +609,41 @@ private fun IosTopHeaderBar(
       modifier = Modifier
         .fillMaxWidth()
         .statusBarsPadding()
-        .padding(horizontal = 16.dp, vertical = 12.dp),
+        .padding(horizontal = 12.dp, vertical = 10.dp),
       verticalAlignment = Alignment.CenterVertically,
       horizontalArrangement = Arrangement.SpaceBetween
     ) {
       Row(
         modifier = Modifier.weight(1f),
         verticalAlignment = Alignment.CenterVertically,
-        horizontalArrangement = Arrangement.spacedBy(12.dp)
+        horizontalArrangement = Arrangement.spacedBy(9.dp)
       ) {
         IosSquircleIconBadge(
           icon = Icons.Default.Gavel,
           tint = MaterialTheme.colorScheme.primary,
-          size = 42.dp,
-          cornerRadius = 21.dp
+          size = 38.dp,
+          cornerRadius = 19.dp
         )
-        Column(verticalArrangement = Arrangement.spacedBy(2.dp)) {
+        Column(verticalArrangement = Arrangement.spacedBy(1.5.dp)) {
           Text(
             text = "Paper Critic",
             style = MaterialTheme.typography.titleMedium,
             fontFamily = PlayfairDisplayFamily,
-            fontSize = 19.sp,
+            fontSize = 17.5.sp,
             fontWeight = FontWeight.Bold,
             letterSpacing = (-0.2).sp,
+            maxLines = 1,
+            softWrap = false,
+            overflow = TextOverflow.Ellipsis,
             color = MaterialTheme.colorScheme.onSurface
           )
           Row(
             verticalAlignment = Alignment.CenterVertically,
-            horizontalArrangement = Arrangement.spacedBy(5.dp)
+            horizontalArrangement = Arrangement.spacedBy(4.dp)
           ) {
             Box(
               modifier = Modifier
-                .size(6.dp)
+                .size(5.5.dp)
                 .clip(SquircleShape(cornerRadius = 3.dp, smoothing = 0.88f))
                 .background(if (isSignedIn) CupertinoGreen else MaterialTheme.colorScheme.primary)
             )
@@ -601,11 +651,12 @@ private fun IosTopHeaderBar(
               text = subtitle,
               style = MaterialTheme.typography.labelSmall,
               fontFamily = JetBrainsMonoFamily,
-              fontSize = 9.5.sp,
-              letterSpacing = 0.85.sp,
+              fontSize = 8.8.sp,
+              letterSpacing = 0.45.sp,
               fontWeight = FontWeight.Bold,
               color = MaterialTheme.colorScheme.primary,
               maxLines = 1,
+              softWrap = false,
               overflow = TextOverflow.Ellipsis
             )
           }
@@ -614,76 +665,80 @@ private fun IosTopHeaderBar(
 
       Row(
         verticalAlignment = Alignment.CenterVertically,
-        horizontalArrangement = Arrangement.spacedBy(9.dp)
+        horizontalArrangement = Arrangement.spacedBy(5.dp)
       ) {
         // Active AI Engine Raised Clay Pill
         val engineColor = if (usesCustomProvider) CupertinoIndigo else CupertinoTeal
-        val engineShape = SquircleShape(cornerRadius = 12.dp, smoothing = 0.86f)
+        val engineShape = SquircleShape(cornerRadius = 11.dp, smoothing = 0.86f)
         Row(
           modifier = Modifier
             .neuRaised(
-              cornerRadius = 12.dp,
-              elevation = 4.5.dp,
+              cornerRadius = 11.dp,
+              elevation = 4.dp,
               surfaceColor = palette.surfaceRaised
             )
             .clip(engineShape)
             .clickable { onOpenApiSettings() }
-            .padding(horizontal = 9.dp, vertical = 7.dp)
+            .padding(horizontal = 7.dp, vertical = 6.dp)
             .testTag("top_bar_api_engine_badge"),
           verticalAlignment = Alignment.CenterVertically,
-          horizontalArrangement = Arrangement.spacedBy(4.dp)
+          horizontalArrangement = Arrangement.spacedBy(3.dp)
         ) {
           Icon(
             imageVector = Icons.Default.Key,
             contentDescription = "AI Engine",
             tint = engineColor,
-            modifier = Modifier.size(12.dp)
+            modifier = Modifier.size(11.dp)
           )
           Text(
             text = if (usesCustomProvider) "CUSTOM" else "KEYLESS",
             style = MaterialTheme.typography.labelSmall,
             fontFamily = JetBrainsMonoFamily,
-            fontSize = 9.sp,
+            fontSize = 8.5.sp,
             fontWeight = FontWeight.Bold,
+            maxLines = 1,
+            softWrap = false,
             color = engineColor
           )
         }
 
         // Cloud Sync Raised Clay Pill
         val badgeColor = if (isSignedIn) CupertinoGreen else MaterialTheme.colorScheme.primary
-        val badgeShape = SquircleShape(cornerRadius = 12.dp, smoothing = 0.86f)
+        val badgeShape = SquircleShape(cornerRadius = 11.dp, smoothing = 0.86f)
         Row(
           modifier = Modifier
             .neuRaised(
-              cornerRadius = 12.dp,
-              elevation = 4.5.dp,
+              cornerRadius = 11.dp,
+              elevation = 4.dp,
               surfaceColor = palette.surfaceRaised
             )
             .clip(badgeShape)
             .clickable { onOpenAccountSettings() }
-            .padding(horizontal = 9.dp, vertical = 7.dp)
+            .padding(horizontal = 7.dp, vertical = 6.dp)
             .testTag("top_bar_cloud_sync_badge"),
           verticalAlignment = Alignment.CenterVertically,
-          horizontalArrangement = Arrangement.spacedBy(4.dp)
+          horizontalArrangement = Arrangement.spacedBy(3.dp)
         ) {
           Icon(
             imageVector = if (isSignedIn) Icons.Default.CloudDone else Icons.Default.AccountCircle,
             contentDescription = if (isSignedIn) "Cloud Synced" else "Sign In",
             tint = badgeColor,
-            modifier = Modifier.size(13.dp)
+            modifier = Modifier.size(12.dp)
           )
           Text(
             text = if (isSignedIn) "SYNCED" else "SIGN IN",
             style = MaterialTheme.typography.labelSmall,
             fontFamily = JetBrainsMonoFamily,
-            fontSize = 9.sp,
+            fontSize = 8.5.sp,
             fontWeight = FontWeight.Bold,
+            maxLines = 1,
+            softWrap = false,
             color = badgeColor
           )
         }
 
         // Tactile Circular Light / Dark Theme Medallion (48dp accessible touch target)
-        val themeBtnShape = SquircleShape(cornerRadius = 19.dp, smoothing = 0.86f)
+        val themeBtnShape = SquircleShape(cornerRadius = 18.dp, smoothing = 0.86f)
         IconButton(
           onClick = onToggleTheme,
           modifier = Modifier
@@ -692,10 +747,10 @@ private fun IosTopHeaderBar(
         ) {
           Box(
             modifier = Modifier
-              .size(38.dp)
+              .size(36.dp)
               .neuRaised(
-                cornerRadius = 19.dp,
-                elevation = 4.5.dp,
+                cornerRadius = 18.dp,
+                elevation = 4.dp,
                 surfaceColor = palette.surfaceRaised
               )
               .clip(themeBtnShape),
@@ -705,7 +760,7 @@ private fun IosTopHeaderBar(
               imageVector = if (isDarkActive) Icons.Default.LightMode else Icons.Default.DarkMode,
               contentDescription = if (isDarkActive) "Switch to Light Mode" else "Switch to Dark Mode",
               tint = if (isDarkActive) AmberGold400 else MaterialTheme.colorScheme.primary,
-              modifier = Modifier.size(17.dp)
+              modifier = Modifier.size(16.dp)
             )
           }
         }

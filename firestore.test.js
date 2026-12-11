@@ -1387,6 +1387,86 @@ test("Referee provenance, manifest, abstention, auditCommitment immutability, an
   await assertFails(aliceDb.collection("benchmark_validations").doc("bench_srv_1").get());
   await assertFails(bobDb.collection("benchmark_validations").doc("bench_srv_1").get());
 
+  // Owner can update finding-linked rebuttalsJson ONLY as a bounded JSON array without mutating scores/attestation
+  const validRebuttalArray = JSON.stringify([
+    {
+      findingId: "F-01",
+      resolutionStatus: "ADDRESSED_IN_REVISION",
+      authorResponseText: "Added sensitivity check in Table S2.",
+      aiDraftedRebuttalText: "",
+      manuscriptChangeLocation: "Section 3.2, p. 12",
+      updatedAtMs: 1750000001000,
+    },
+  ]);
+  await assertSucceeds(
+    aliceDb.collection("users").doc(ALICE_UID).collection("reviews").doc("rev_code_token_screened").update({
+      rebuttalsJson: validRebuttalArray,
+      updatedAt: Timestamp.now(),
+    })
+  );
+  await assertFails(
+    aliceDb.collection("users").doc(ALICE_UID).collection("reviews").doc("rev_code_token_screened").update({
+      rebuttalsJson: "{not_an_array}",
+      updatedAt: Timestamp.now(),
+    })
+  );
+  await assertFails(
+    aliceDb.collection("users").doc(ALICE_UID).collection("reviews").doc("rev_code_token_screened").update({
+      rebuttalsJson: validRebuttalArray,
+      validationStatus: "VERIFIED",
+      updatedAt: Timestamp.now(),
+    })
+  );
+
+  // Client can record optional v1->v2 revision lineage and supplement digest safely
+  await assertSucceeds(
+    aliceDb.collection("users").doc(ALICE_UID).collection("reviews").doc("rev_v2_lineage").set(
+      buildFullV5ReviewPayload(ALICE_UID, created, {
+        supersedesReviewId: "rev_code_token_screened",
+        revisionNumber: 2,
+        supplementFileName: "appendix_s1.pdf",
+        supplementSha256: "b".repeat(64),
+      })
+    )
+  );
+  await assertFails(
+    aliceDb.collection("users").doc(ALICE_UID).collection("reviews").doc("rev_v2_bad_supp_sha").set(
+      buildFullV5ReviewPayload(ALICE_UID, created, {
+        supplementSha256: "not-a-hex-digest",
+      })
+    )
+  );
+  await assertSucceeds(
+    aliceDb.collection("users").doc(ALICE_UID).collection("reviews").doc("rev_v2_lineage").delete()
+  );
+
+  // Supplement hash and inline supplement text allowed cleanly on manuscript_uploads, consents, and analysis_jobs
+  await assertSucceeds(
+    uploadsCol.doc("upload_with_supp").set({
+      userId: ALICE_UID,
+      uploadId: "upload_with_supp",
+      storageMode: "INLINE_BOUNDED",
+      manuscriptText: "Revised randomized trial manuscript text with full Table S1 sensitivity appendix.",
+      supplementText: "Supplementary Appendix Table S1: Full sensitivity regression coefficients.",
+      declaredManuscriptSha256: "c".repeat(64),
+      declaredSupplementSha256: "d".repeat(64),
+      createdAt: created,
+    })
+  );
+  await assertFails(
+    uploadsCol.doc("upload_bad_supp_sha").set({
+      userId: ALICE_UID,
+      uploadId: "upload_bad_supp_sha",
+      storageMode: "INLINE_BOUNDED",
+      manuscriptText: "Revised randomized trial manuscript text with invalid supplement sha.",
+      supplementText: "Appendix S1",
+      declaredManuscriptSha256: "c".repeat(64),
+      declaredSupplementSha256: "bad_sha",
+      createdAt: created,
+    })
+  );
+  await assertSucceeds(uploadsCol.doc("upload_with_supp").delete());
+
   await assertSucceeds(
     aliceDb.collection("users").doc(ALICE_UID).collection("reviews").doc("rev_code_token_screened").delete()
   );
@@ -1402,5 +1482,6 @@ test("Referee provenance, manifest, abstention, auditCommitment immutability, an
   await assertSucceeds(provRef.delete());
   await assertSucceeds(ref.delete());
 });
+
 
 

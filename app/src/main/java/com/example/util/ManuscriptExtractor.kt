@@ -301,7 +301,35 @@ data class PdfVisionManifestResult(
   val selectedPageIndices: List<Int>,
   val pageRecords: List<PdfVisionPageRecord>,
   val sha256Hex: String
-)
+) {
+  fun toJsonString(): String {
+    if (!visionEnabled || pageRecords.isEmpty()) return ""
+    val root = org.json.JSONObject()
+    val pagesArr = org.json.JSONArray()
+    pageRecords.forEach { rec ->
+      val p = org.json.JSONObject()
+      p.put("pageNumber", rec.pageNumber)
+      p.put("sha256Hex", rec.sha256Hex)
+      p.put("width", rec.width)
+      p.put("height", rec.height)
+      p.put("config", rec.config)
+      pagesArr.put(p)
+    }
+    root.put("pages", pagesArr)
+    root.put("totalDocumentPages", pageRecords.size)
+    return root.toString()
+  }
+
+  fun computeServerManifestDigestSha256(): String {
+    if (!visionEnabled || pageRecords.isEmpty()) return ""
+    val rows = pageRecords.joinToString("\n") { rec ->
+      "${rec.pageNumber}:${rec.sha256Hex.trim().lowercase(Locale.US)}:${rec.width}x${rec.height}"
+    }
+    val digest = MessageDigest.getInstance("SHA-256")
+    return digest.digest("pdf_vision_manifest_v1\n$rows".toByteArray(Charsets.UTF_8))
+      .joinToString("") { "%02x".format(it) }
+  }
+}
 
 /**
  * Shared canonical PDF page-bitmap cryptographic hasher.
@@ -402,6 +430,15 @@ data class ExtractedManuscriptFile(
     extractionEngine = format.displayBadge,
     extractionConfidence = 5
   ),
+  val summaryNotice: String
+)
+
+data class ExtractedSupplementFile(
+  val fileName: String,
+  val format: ManuscriptInputFormat,
+  val wordCount: Int,
+  val extractedText: String,
+  val sha256Hex: String,
   val summaryNotice: String
 )
 
@@ -1687,6 +1724,81 @@ object ManuscriptExtractor {
     } catch (e: Throwable) {
       Result.failure(e)
     }
+  }
+
+  /**
+   * Extracts a dedicated supplementary material artifact (PDF, Word `.docx`/`.doc`, `.csv`, `.tsv`,
+   * `.txt`, `.md`) with UTF-8 SHA-256 commitment and readable-text validation.
+   */
+  suspend fun extractSupplementFromUri(
+    context: Context,
+    uri: Uri
+  ): Result<ExtractedSupplementFile> = withContext(Dispatchers.IO) {
+    try {
+      val contentResolver = context.contentResolver
+      val fileName = resolveFileName(context, uri) ?: "supplementary_material.pdf"
+      val lowerName = fileName.lowercase(Locale.US)
+      val mimeType = contentResolver.getType(uri)?.lowercase(Locale.US).orEmpty()
+
+      val extracted = when {
+        mimeType.contains("pdf") || lowerName.endsWith(".pdf") -> {
+          extractPdfContent(context, uri, fileName, renderPdfBitmaps = false)
+        }
+        mimeType.contains("officedocument.wordprocessingml") || lowerName.endsWith(".docx") -> {
+          extractDocxContent(context, uri, fileName)
+        }
+        mimeType.contains("msword") || mimeType.contains("rtf") ||
+          lowerName.endsWith(".doc") || lowerName.endsWith(".rtf") -> {
+          extractLegacyDocOrRtfContent(context, uri, fileName)
+        }
+        else -> {
+          extractPlainTextContent(context, uri, fileName)
+        }
+      }
+
+      val cleanText = extracted.extractedText.trim().take(MAX_EXTRACTED_CHARS)
+      if (cleanText.length < 10) {
+        throw IllegalStateException("Supplement '$fileName' did not contain extractable text or table rows.")
+      }
+      val digest = computeSha256Hex(cleanText)
+      val words = countWords(cleanText)
+      Result.success(
+        ExtractedSupplementFile(
+          fileName = fileName,
+          format = extracted.format,
+          wordCount = words,
+          extractedText = cleanText,
+          sha256Hex = digest,
+          summaryNotice = "Attached supplement: $fileName ($words words • SHA-256 ${digest.take(12)})"
+        )
+      )
+    } catch (e: CancellationException) {
+      throw e
+    } catch (e: Throwable) {
+      Result.failure(e)
+    }
+  }
+
+  internal fun extractSupplementFromPlainString(
+    fileName: String,
+    rawText: String
+  ): ExtractedSupplementFile {
+    val clean = rawText.trim().take(MAX_EXTRACTED_CHARS)
+    val digest = computeSha256Hex(clean)
+    val words = countWords(clean)
+    return ExtractedSupplementFile(
+      fileName = fileName,
+      format = ManuscriptInputFormat.TEXT,
+      wordCount = words,
+      extractedText = clean,
+      sha256Hex = digest,
+      summaryNotice = "Attached supplement: $fileName ($words words • SHA-256 ${digest.take(12)})"
+    )
+  }
+
+  internal fun computeSha256Hex(text: String): String {
+    val bytes = MessageDigest.getInstance("SHA-256").digest(text.toByteArray(Charsets.UTF_8))
+    return bytes.joinToString("") { "%02x".format(it) }
   }
 
   private fun readBytesBounded(input: InputStream, maxBytes: Int): ByteArray {

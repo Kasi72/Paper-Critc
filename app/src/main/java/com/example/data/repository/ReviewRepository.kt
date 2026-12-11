@@ -518,6 +518,144 @@ class ReviewRepository(
   }
 
   /**
+   * Field-level partial update for [rebuttalsJson] under strict Firestore allowlist rules.
+   */
+  suspend fun updateRebuttals(
+    reviewId: String,
+    rebuttalsJson: String,
+    expectedUserId: String? = null
+  ): Result<Unit> {
+    val uid = try {
+      requireUserId(expectedUserId)
+    } catch (e: Exception) {
+      return Result.failure(e)
+    }
+    if (reviewId.isBlank()) {
+      return Result.failure(IllegalArgumentException("Review ID must not be blank for rebuttal update"))
+    }
+    val trimmed = rebuttalsJson.trim()
+    require(trimmed.length <= 60_000 && (trimmed.isEmpty() || (trimmed.startsWith("[") && trimmed.endsWith("]")))) {
+      "rebuttalsJson must be a valid JSON array <= 60KB."
+    }
+    val docRef = db.collection("users").document(uid).collection("reviews").document(reviewId)
+    return try {
+      docRef.update(buildRebuttalsPatchPayload(trimmed)).await()
+      Result.success(Unit)
+    } catch (e: CancellationException) {
+      throw e
+    } catch (e: Exception) {
+      handleFirestoreError(e, OperationType.UPDATE, docRef.path)
+      Result.failure(e)
+    }
+  }
+
+  fun observeAnalysisJob(
+    jobId: String,
+    expectedUserId: String? = null
+  ): Flow<AnalysisJobSnapshot?> = flow {
+    val uid = requireUserId(expectedUserId)
+    val docRef = db.collection("users").document(uid).collection("analysis_jobs").document(jobId)
+    emitAll(
+      docRef.snapshots()
+        .map { snap ->
+          if (!snap.exists()) null
+          else AnalysisJobSnapshot(
+            jobId = snap.id,
+            status = snap.getString("status").orEmpty(),
+            attemptCount = snap.getLong("attemptCount")?.toInt() ?: 0,
+            reviewId = snap.getString("reviewId").orEmpty(),
+            errorCode = snap.getString("errorCode").orEmpty(),
+            errorMessage = snap.getString("errorMessage").orEmpty(),
+            reviewMode = ReviewMode.fromNameOrDefault(snap.getString("reviewMode")),
+            manuscriptSha256 = snap.getString("manuscriptSha256").orEmpty(),
+            supplementSha256 = snap.getString("supplementSha256").orEmpty(),
+            updatedAtMs = snap.getTimestamp("leaseExpiresAt")?.toDate()?.time
+              ?: snap.getTimestamp("createdAt")?.toDate()?.time ?: 0L
+          )
+        }
+        .catch { error ->
+          if (error is CancellationException) throw error
+          val firestoreError = generateSequence(error) { it.cause }
+            .filterIsInstance<FirebaseFirestoreException>()
+            .firstOrNull()
+          val exceptionToLog = firestoreError ?: (error as? Exception)
+          if (exceptionToLog != null && auth.currentUser?.uid == uid) {
+            handleFirestoreError(exceptionToLog, OperationType.GET, docRef.path)
+          }
+          throw error
+        }
+    )
+  }
+
+  fun observeRedactedAdjudications(
+    reviewId: String,
+    expectedUserId: String? = null
+  ): Flow<List<RedactedAdjudicationSummary>> = flow {
+    val uid = requireUserId(expectedUserId)
+    if (reviewId.isBlank()) {
+      emit(emptyList())
+      return@flow
+    }
+    val colRef = db.collection("users").document(uid)
+      .collection("reviews").document(reviewId)
+      .collection("redacted_adjudications")
+    emitAll(
+      colRef.snapshots()
+        .map { snap ->
+          snap.documents.map { doc ->
+            RedactedAdjudicationSummary(
+              adjudicationId = doc.id,
+              status = doc.getString("status").orEmpty(),
+              promotedEvidenceState = doc.getString("promotedEvidenceState").orEmpty(),
+              revisionVersion = doc.getLong("revisionVersion")?.toInt() ?: 1,
+              primaryReviewerPseudonym = doc.getString("primaryReviewerPseudonym").orEmpty(),
+              secondaryReviewerPseudonym = doc.getString("secondaryReviewerPseudonym").orEmpty(),
+              redactedRationale = doc.getString("redactedRationale").orEmpty(),
+              attestationHash = doc.getString("attestationSha256").orEmpty(),
+              recordedAtMs = doc.getTimestamp("recordedAt")?.toDate()?.time ?: 0L
+            )
+          }.sortedByDescending { it.revisionVersion }
+        }
+        .catch { error ->
+          if (error is CancellationException) throw error
+          Log.w(REPO_TAG, "Failed to observe redacted_adjudications for $reviewId", error)
+          emit(emptyList())
+        }
+    )
+  }
+
+  fun observeAdjudicationAuditEvents(
+    expectedUserId: String? = null
+  ): Flow<List<AdjudicationAuditEventItem>> = flow {
+    val uid = requireUserId(expectedUserId)
+    val colRef = db.collection("users").document(uid).collection("adjudication_audit_events")
+    emitAll(
+      colRef.orderBy("createdAt", Query.Direction.DESCENDING)
+        .limit(40)
+        .snapshots()
+        .map { snap ->
+          snap.documents.map { doc ->
+            AdjudicationAuditEventItem(
+              eventId = doc.id,
+              eventType = doc.getString("eventType").orEmpty(),
+              reviewId = doc.getString("reviewId").orEmpty(),
+              findingId = doc.getString("findingId").orEmpty(),
+              outcome = doc.getString("outcome").orEmpty(),
+              detail = doc.getString("redactedSummary").orEmpty()
+                .ifBlank { doc.getString("detail").orEmpty() },
+              timestampMs = doc.getTimestamp("createdAt")?.toDate()?.time ?: 0L
+            )
+          }
+        }
+        .catch { error ->
+          if (error is CancellationException) throw error
+          Log.w(REPO_TAG, "Failed to observe adjudication_audit_events for $uid", error)
+          emit(emptyList())
+        }
+    )
+  }
+
+  /**
    * Fail-Visible Recursive Deletion:
    * - Enumerates ALL child chunks (`findings_chunks` and `narrative_chunks`) WITHOUT swallowing
    *   errors. If enumeration fails, nothing is deleted.
@@ -687,6 +825,14 @@ class ReviewRepository(
       updatedAtValue: Any = FieldValue.serverTimestamp()
     ): Map<String, Any> = mapOf(
       "personalNotes" to notes.trim().take(5000),
+      "updatedAt" to updatedAtValue
+    )
+
+    internal fun buildRebuttalsPatchPayload(
+      rebuttalsJson: String,
+      updatedAtValue: Any = FieldValue.serverTimestamp()
+    ): Map<String, Any> = mapOf(
+      "rebuttalsJson" to rebuttalsJson.trim().take(60_000),
       "updatedAt" to updatedAtValue
     )
 
@@ -877,6 +1023,27 @@ class ReviewRepository(
       if (review.codeReproducibilityState.isNotBlank()) {
         basePayload["codeReproducibilityState"] = review.codeReproducibilityState.trim()
       }
+      if (review.rebuttalsJson.isNotBlank()) {
+        basePayload["rebuttalsJson"] = review.rebuttalsJson.trim().take(60_000)
+      }
+      if (review.supersedesReviewId.isNotBlank()) {
+        basePayload["supersedesReviewId"] = review.supersedesReviewId.trim().take(128)
+      }
+      if (review.revisionNumber > 1 || review.supersedesReviewId.isNotBlank()) {
+        basePayload["revisionNumber"] = review.revisionNumber.coerceIn(1, 100)
+      }
+      if (review.priorAttestationSha256.isNotBlank()) {
+        basePayload["priorAttestationSha256"] = review.priorAttestationSha256.trim().lowercase(Locale.US)
+      }
+      if (review.lineageCommitment.isNotBlank()) {
+        basePayload["lineageCommitment"] = review.lineageCommitment.trim().lowercase(Locale.US)
+      }
+      if (review.supplementFileName.isNotBlank()) {
+        basePayload["supplementFileName"] = review.supplementFileName.trim().take(300)
+      }
+      if (review.supplementSha256.isNotBlank()) {
+        basePayload["supplementSha256"] = review.supplementSha256.trim().lowercase(Locale.US)
+      }
       return basePayload
     }
 
@@ -1019,23 +1186,31 @@ class ReviewRepository(
       modelId: String,
       policyVersion: String,
       termsVersion: String,
-      approvedAtMs: Long
-    ): String = listOf(
-      "paper_critic_consent_v1",
-      "userId=${userId.trim()}",
-      "uploadId=${uploadId.trim()}",
-      "manuscriptUploadPath=${manuscriptUploadPath.trim()}",
-      "manuscriptSha256=${manuscriptSha256.trim().lowercase(Locale.US)}",
-      "replicationCodeSha256=${replicationCodeSha256.trim().lowercase(Locale.US)}",
-      "pdfVisionDigestSha256=${pdfVisionDigestSha256.trim().lowercase(Locale.US)}",
-      "reviewMode=${reviewMode.name}",
-      "purpose=${purpose.trim()}",
-      "providerRoute=${providerRoute.trim()}",
-      "modelId=${modelId.trim()}",
-      "policyVersion=${policyVersion.trim()}",
-      "termsVersion=${termsVersion.trim()}",
-      "approvedAtMs=$approvedAtMs"
-    ).joinToString("\n")
+      approvedAtMs: Long,
+      supplementSha256: String = ""
+    ): String {
+      val cleanSuppSha = supplementSha256.trim().lowercase(Locale.US)
+      val baseLines = mutableListOf(
+        if (cleanSuppSha.isEmpty()) "paper_critic_consent_v1" else "paper_critic_consent_v2",
+        "userId=${userId.trim()}",
+        "uploadId=${uploadId.trim()}",
+        "manuscriptUploadPath=${manuscriptUploadPath.trim()}",
+        "manuscriptSha256=${manuscriptSha256.trim().lowercase(Locale.US)}",
+        "replicationCodeSha256=${replicationCodeSha256.trim().lowercase(Locale.US)}",
+        "pdfVisionDigestSha256=${pdfVisionDigestSha256.trim().lowercase(Locale.US)}",
+        "reviewMode=${reviewMode.name}",
+        "purpose=${purpose.trim()}",
+        "providerRoute=${providerRoute.trim()}",
+        "modelId=${modelId.trim()}",
+        "policyVersion=${policyVersion.trim()}",
+        "termsVersion=${termsVersion.trim()}",
+        "approvedAtMs=$approvedAtMs"
+      )
+      if (cleanSuppSha.isNotEmpty()) {
+        baseLines.add("supplementSha256=$cleanSuppSha")
+      }
+      return baseLines.joinToString("\n")
+    }
 
     fun computeCanonicalConsentDigest(
       userId: String,
@@ -1050,7 +1225,8 @@ class ReviewRepository(
       modelId: String,
       policyVersion: String,
       termsVersion: String,
-      approvedAtMs: Long
+      approvedAtMs: Long,
+      supplementSha256: String = ""
     ): String = ReviewFindingCodec.sha256Hex(
       buildCanonicalConsentPayload(
         userId = userId,
@@ -1065,7 +1241,8 @@ class ReviewRepository(
         modelId = modelId,
         policyVersion = policyVersion,
         termsVersion = termsVersion,
-        approvedAtMs = approvedAtMs
+        approvedAtMs = approvedAtMs,
+        supplementSha256 = supplementSha256
       )
     )
 
@@ -1147,7 +1324,9 @@ class ReviewRepository(
       declaredManuscriptSha256: String,
       manuscriptText: String = "",
       replicationCodeText: String = "",
+      supplementText: String = "",
       declaredReplicationCodeSha256: String = "",
+      declaredSupplementSha256: String = "",
       pdfVisionManifestJson: String = "",
       declaredPdfVisionDigestSha256: String = "",
       privateUploadReceipt: PrivateArtifactUploadReceipt? = null,
@@ -1214,6 +1393,16 @@ class ReviewRepository(
             payload["codeObjectEtag"] = receipt.codeObjectEtag.trim()
             payload["codeByteSize"] = receipt.codeByteSize.coerceIn(0, MAX_PRIVATE_OBJECT_CODE_BYTES)
           }
+          if (receipt.supplementStoragePath.isNotBlank()) {
+            require(
+              receipt.supplementStoragePath.startsWith("private_artifacts/$uid/") &&
+                !receipt.supplementStoragePath.contains("..")
+            ) { "supplementStoragePath must be confined to private_artifacts/$uid/." }
+            payload["supplementStoragePath"] = receipt.supplementStoragePath.trim()
+            payload["supplementObjectGeneration"] = receipt.supplementObjectGeneration.coerceAtLeast(1L)
+            payload["supplementObjectEtag"] = receipt.supplementObjectEtag.trim()
+            payload["supplementByteSize"] = receipt.supplementByteSize.coerceIn(0, MAX_PRIVATE_OBJECT_SUPPLEMENT_BYTES)
+          }
         }
         UploadStorageMode.INLINE_BOUNDED -> {
           val textBytes = manuscriptText.toByteArray(Charsets.UTF_8).size
@@ -1227,6 +1416,12 @@ class ReviewRepository(
             }
             payload["replicationCodeText"] = replicationCodeText
           }
+          if (supplementText.isNotEmpty()) {
+            require(supplementText.toByteArray(Charsets.UTF_8).size <= MAX_INLINE_MANUSCRIPT_BYTES) {
+              "Inline supplementText must be <= 64KB; use PRIVATE_OBJECT_STORE for larger supplements."
+            }
+            payload["supplementText"] = supplementText
+          }
         }
       }
       if (declaredReplicationCodeSha256.isNotBlank()) {
@@ -1234,6 +1429,12 @@ class ReviewRepository(
           "declaredReplicationCodeSha256 must be 64-char hex."
         }
         payload["declaredReplicationCodeSha256"] = declaredReplicationCodeSha256.trim().lowercase(Locale.US)
+      }
+      if (declaredSupplementSha256.isNotBlank()) {
+        require(HEX64_REGEX.matches(declaredSupplementSha256.trim())) {
+          "declaredSupplementSha256 must be 64-char hex."
+        }
+        payload["declaredSupplementSha256"] = declaredSupplementSha256.trim().lowercase(Locale.US)
       }
       if (pdfVisionManifestJson.isNotBlank()) {
         require(pdfVisionManifestJson.length <= 40_000) { "pdfVisionManifestJson exceeds 40KB cap." }
@@ -1294,7 +1495,8 @@ class ReviewRepository(
         modelId = modelId,
         policyVersion = policyVersion,
         termsVersion = termsVersion,
-        approvedAtMs = approvedAtMs
+        approvedAtMs = approvedAtMs,
+        supplementSha256 = uploadRef.supplementSha256
       )
       val payload = mutableMapOf<String, Any>(
         "userId" to uid,
@@ -1321,6 +1523,9 @@ class ReviewRepository(
       }
       if (uploadRef.replicationCodeSha256.isNotBlank()) {
         payload["replicationCodeSha256"] = uploadRef.replicationCodeSha256.lowercase(Locale.US)
+      }
+      if (uploadRef.supplementSha256.isNotBlank()) {
+        payload["supplementSha256"] = uploadRef.supplementSha256.lowercase(Locale.US)
       }
       if (uploadRef.pdfVisionDigestSha256.isNotBlank()) {
         payload["pdfVisionDigestSha256"] = uploadRef.pdfVisionDigestSha256.lowercase(Locale.US)
@@ -1407,6 +1612,12 @@ class ReviewRepository(
         }
         payload["replicationCodeSha256"] = uploadRef.replicationCodeSha256.trim().lowercase(Locale.US)
       }
+      if (uploadRef.supplementSha256.isNotBlank()) {
+        require(HEX64_REGEX.matches(uploadRef.supplementSha256.trim())) {
+          "supplementSha256 must be 64-char hex."
+        }
+        payload["supplementSha256"] = uploadRef.supplementSha256.trim().lowercase(Locale.US)
+      }
       if (uploadRef.pdfVisionDigestSha256.isNotBlank()) {
         require(HEX64_REGEX.matches(uploadRef.pdfVisionDigestSha256.trim())) {
           "pdfVisionDigestSha256 must be 64-char hex."
@@ -1431,6 +1642,7 @@ class ReviewRepository(
     private const val MAX_INLINE_CODE_BYTES = 32_768
     private const val MAX_PRIVATE_OBJECT_MANUSCRIPT_BYTES = 20_971_520
     private const val MAX_PRIVATE_OBJECT_CODE_BYTES = 5_242_880
+    private const val MAX_PRIVATE_OBJECT_SUPPLEMENT_BYTES = 10_485_760
     private val HEX64_REGEX = Regex("^[0-9a-fA-F]{64}$")
     private val NONCE_REGEX = Regex("^[a-zA-Z0-9_\\-]{16,128}$")
 
@@ -1455,6 +1667,7 @@ class ReviewRepository(
     uploadId: String,
     manuscriptStream: java.io.InputStream,
     replicationCodeStream: java.io.InputStream? = null,
+    supplementStream: java.io.InputStream? = null,
     objectGeneration: Long = 1L,
     retentionDays: Long = 7L,
     expectedUserId: String? = null
@@ -1487,6 +1700,26 @@ class ReviewRepository(
       codeByteSize = streamedCode.byteSize
       codeSha256Hex = streamedCode.sha256Hex
       codeChunks = streamedCode.chunks
+    }
+
+    var supplementStoragePath = ""
+    var supplementObjectGeneration = 0L
+    var supplementObjectEtag = ""
+    var supplementByteSize = 0
+    var supplementSha256Hex = ""
+    var supplementChunks: List<StreamedObjectChunk> = emptyList()
+
+    if (supplementStream != null) {
+      val streamedSupplement = streamAndHashUtf8Chunks(
+        inputStream = supplementStream,
+        maxTotalBytes = MAX_PRIVATE_OBJECT_SUPPLEMENT_BYTES
+      )
+      supplementStoragePath = "private_artifacts/$uid/$uploadId/supplement_g$objectGeneration.txt"
+      supplementObjectGeneration = objectGeneration
+      supplementObjectEtag = "etag_${objectGeneration}_${streamedSupplement.sha256Hex.take(32)}"
+      supplementByteSize = streamedSupplement.byteSize
+      supplementSha256Hex = streamedSupplement.sha256Hex
+      supplementChunks = streamedSupplement.chunks
     }
 
     val userDoc = db.collection("users").document(uid)
@@ -1537,6 +1770,28 @@ class ReviewRepository(
         }
       }
 
+      if (supplementChunks.isNotEmpty()) {
+        val suppSessionId = "${sessionId}_supp"
+        for (chunk in supplementChunks) {
+          val blobId = "${suppSessionId}_chunk_${chunk.chunkIndex}"
+          val blobPayload = mapOf(
+            "userId" to uid,
+            "blobId" to blobId,
+            "sessionId" to suppSessionId,
+            "uploadId" to uploadId,
+            "artifactStoragePath" to supplementStoragePath,
+            "objectGeneration" to supplementObjectGeneration,
+            "chunkIndex" to chunk.chunkIndex,
+            "totalChunks" to supplementChunks.size,
+            "payloadUtf8" to chunk.payloadUtf8,
+            "chunkSha256Hex" to chunk.chunkSha256Hex,
+            "byteSize" to chunk.byteSize,
+            "createdAt" to FieldValue.serverTimestamp()
+          )
+          blobsCol.document(blobId).set(blobPayload).await()
+        }
+      }
+
       val sessionPayload = mutableMapOf<String, Any>(
         "userId" to uid,
         "sessionId" to sessionId,
@@ -1561,6 +1816,14 @@ class ReviewRepository(
         sessionPayload["codeSha256Hex"] = codeSha256Hex
         sessionPayload["codeChunkCount"] = codeChunks.size
       }
+      if (supplementStoragePath.isNotBlank()) {
+        sessionPayload["supplementStoragePath"] = supplementStoragePath
+        sessionPayload["supplementObjectGeneration"] = supplementObjectGeneration
+        sessionPayload["supplementObjectEtag"] = supplementObjectEtag
+        sessionPayload["supplementByteSize"] = supplementByteSize
+        sessionPayload["supplementSha256Hex"] = supplementSha256Hex
+        sessionPayload["supplementChunkCount"] = supplementChunks.size
+      }
       sessionRef.set(sessionPayload).await()
 
       return PrivateArtifactUploadReceipt(
@@ -1579,7 +1842,13 @@ class ReviewRepository(
         codeObjectEtag = codeObjectEtag,
         codeByteSize = codeByteSize,
         codeSha256Hex = codeSha256Hex,
-        codeChunkCount = codeChunks.size
+        codeChunkCount = codeChunks.size,
+        supplementStoragePath = supplementStoragePath,
+        supplementObjectGeneration = supplementObjectGeneration,
+        supplementObjectEtag = supplementObjectEtag,
+        supplementByteSize = supplementByteSize,
+        supplementSha256Hex = supplementSha256Hex,
+        supplementChunkCount = supplementChunks.size
       )
     } catch (e: CancellationException) {
       throw e
@@ -1589,20 +1858,13 @@ class ReviewRepository(
     }
   }
 
-  /**
-   * Creates an immutable owner-isolated `users/{uid}/manuscript_uploads/{uploadId}` document:
-   * - In `INLINE_BOUNDED` mode (<= 64KB UTF-8), hashes `manuscriptText` and stores it bounded inline.
-   * - In `PRIVATE_OBJECT_STORE` mode, streams the real manuscript/code bytes via [streamPrivateArtifactUpload]
-   *   (or consumes a pre-verified [privateUploadReceipt]), binding the server-configured
-   *   `storageProfileId = "DEFAULT_PRIVATE_ARTIFACTS"`, `uploadSessionId`, `manuscriptObjectGeneration`,
-   *   and `manuscriptObjectEtag` into the upload metadata document. Never trusts caller-declared
-   *   digests without an actual uploaded artifact.
-   */
   suspend fun createManuscriptUpload(
     manuscriptText: String = "",
     replicationCodeText: String = "",
+    supplementText: String = "",
     manuscriptStream: java.io.InputStream? = null,
     replicationCodeStream: java.io.InputStream? = null,
+    supplementStream: java.io.InputStream? = null,
     privateUploadReceipt: PrivateArtifactUploadReceipt? = null,
     pdfVisionManifestJson: String = "",
     declaredPdfVisionDigestSha256: String = "",
@@ -1636,6 +1898,9 @@ class ReviewRepository(
             uploadId = uploadId,
             manuscriptStream = manuscriptStream,
             replicationCodeStream = replicationCodeStream,
+            supplementStream = supplementStream ?: supplementText.takeIf { it.isNotEmpty() }?.let {
+              java.io.ByteArrayInputStream(it.toByteArray(Charsets.UTF_8))
+            },
             retentionDays = retentionDays,
             expectedUserId = uid
           )
@@ -1646,6 +1911,11 @@ class ReviewRepository(
               java.io.ByteArrayInputStream(replicationCodeText.toByteArray(Charsets.UTF_8))
             } else {
               replicationCodeStream
+            },
+            supplementStream = if (supplementText.isNotEmpty()) {
+              java.io.ByteArrayInputStream(supplementText.toByteArray(Charsets.UTF_8))
+            } else {
+              supplementStream
             },
             retentionDays = retentionDays,
             expectedUserId = uid
@@ -1666,6 +1936,11 @@ class ReviewRepository(
         if (replicationCodeText.isNotEmpty()) ReviewFindingCodec.sha256Hex(replicationCodeText) else ""
       UploadStorageMode.PRIVATE_OBJECT_STORE -> verifiedReceipt!!.codeSha256Hex.lowercase(Locale.US)
     }
+    val resolvedSupplementSha = when (storageMode) {
+      UploadStorageMode.INLINE_BOUNDED ->
+        if (supplementText.isNotEmpty()) ReviewFindingCodec.sha256Hex(supplementText) else ""
+      UploadStorageMode.PRIVATE_OBJECT_STORE -> verifiedReceipt!!.supplementSha256Hex.lowercase(Locale.US)
+    }
     val resolvedVisionSha = declaredPdfVisionDigestSha256.trim().lowercase(Locale.US)
 
     val payload = buildManuscriptUploadPayload(
@@ -1675,7 +1950,9 @@ class ReviewRepository(
       declaredManuscriptSha256 = resolvedManuscriptSha,
       manuscriptText = if (storageMode == UploadStorageMode.INLINE_BOUNDED) manuscriptText else "",
       replicationCodeText = if (storageMode == UploadStorageMode.INLINE_BOUNDED) replicationCodeText else "",
+      supplementText = if (storageMode == UploadStorageMode.INLINE_BOUNDED) supplementText else "",
       declaredReplicationCodeSha256 = resolvedCodeSha,
+      declaredSupplementSha256 = resolvedSupplementSha,
       pdfVisionManifestJson = pdfVisionManifestJson,
       declaredPdfVisionDigestSha256 = resolvedVisionSha,
       privateUploadReceipt = verifiedReceipt,
@@ -1697,6 +1974,7 @@ class ReviewRepository(
         storageMode = storageMode,
         manuscriptSha256 = resolvedManuscriptSha,
         replicationCodeSha256 = resolvedCodeSha,
+        supplementSha256 = resolvedSupplementSha,
         pdfVisionDigestSha256 = resolvedVisionSha,
         storageProfileId = if (storageMode == UploadStorageMode.PRIVATE_OBJECT_STORE) DEFAULT_STORAGE_PROFILE_ID else "",
         uploadSessionId = verifiedReceipt?.sessionId.orEmpty(),
@@ -1771,6 +2049,7 @@ class ReviewRepository(
         manuscriptUploadPath = uploadRef.uploadPath,
         manuscriptSha256 = uploadRef.manuscriptSha256,
         replicationCodeSha256 = uploadRef.replicationCodeSha256,
+        supplementSha256 = uploadRef.supplementSha256,
         pdfVisionDigestSha256 = uploadRef.pdfVisionDigestSha256,
         reviewMode = reviewMode,
         purpose = purpose,
@@ -1868,7 +2147,13 @@ data class PrivateArtifactUploadReceipt(
   val codeObjectEtag: String = "",
   val codeByteSize: Int = 0,
   val codeSha256Hex: String = "",
-  val codeChunkCount: Int = 0
+  val codeChunkCount: Int = 0,
+  val supplementStoragePath: String = "",
+  val supplementObjectGeneration: Long = 0L,
+  val supplementObjectEtag: String = "",
+  val supplementByteSize: Int = 0,
+  val supplementSha256Hex: String = "",
+  val supplementChunkCount: Int = 0
 )
 
 data class ManuscriptUploadRef(
@@ -1878,6 +2163,7 @@ data class ManuscriptUploadRef(
   val storageMode: UploadStorageMode,
   val manuscriptSha256: String,
   val replicationCodeSha256: String = "",
+  val supplementSha256: String = "",
   val pdfVisionDigestSha256: String = "",
   val storageProfileId: String = "",
   val uploadSessionId: String = "",
@@ -1894,6 +2180,7 @@ data class ConsentRecordRef(
   val manuscriptUploadPath: String,
   val manuscriptSha256: String,
   val replicationCodeSha256: String = "",
+  val supplementSha256: String = "",
   val pdfVisionDigestSha256: String = "",
   val reviewMode: ReviewMode = ReviewMode.POST_PUBLICATION_APPRAISAL,
   val purpose: String,
@@ -1903,5 +2190,40 @@ data class ConsentRecordRef(
   val termsVersion: String,
   val approvedAtMs: Long,
   val canonicalConsentDigestSha256: String
+)
+
+data class AnalysisJobSnapshot(
+  val jobId: String,
+  val status: String,
+  val attemptCount: Int,
+  val reviewId: String,
+  val errorCode: String,
+  val errorMessage: String,
+  val reviewMode: ReviewMode,
+  val manuscriptSha256: String,
+  val supplementSha256: String = "",
+  val updatedAtMs: Long = 0L
+)
+
+data class RedactedAdjudicationSummary(
+  val adjudicationId: String,
+  val status: String,
+  val promotedEvidenceState: String,
+  val revisionVersion: Int,
+  val primaryReviewerPseudonym: String,
+  val secondaryReviewerPseudonym: String = "",
+  val redactedRationale: String = "",
+  val attestationHash: String = "",
+  val recordedAtMs: Long = 0L
+)
+
+data class AdjudicationAuditEventItem(
+  val eventId: String,
+  val eventType: String,
+  val reviewId: String,
+  val findingId: String = "",
+  val outcome: String = "",
+  val detail: String = "",
+  val timestampMs: Long = 0L
 )
 

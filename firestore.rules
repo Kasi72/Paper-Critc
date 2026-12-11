@@ -99,7 +99,9 @@ service cloud.firestore {
         'redTeamCritique', 'blueTeamVerification', 'mathAuditReport',
         'codeAuditReport', 'editorNote', 'copyeditSuggestions',
         'reviewerQuestions', 'formattedDossier', 'bookmarked',
-        'personalNotes', 'createdAt', 'updatedAt'
+        'personalNotes', 'rebuttalsJson', 'supersedesReviewId', 'revisionNumber',
+        'priorAttestationSha256', 'lineageCommitment', 'supplementFileName', 'supplementSha256',
+        'createdAt', 'updatedAt'
       ]) &&
       d.userId == userId &&
       d.schemaVersion is int && d.schemaVersion >= 5 && d.schemaVersion <= 20 &&
@@ -125,6 +127,13 @@ service cloud.firestore {
       d.formattedDossier is string && d.formattedDossier != '' && d.formattedDossier.size() <= 40000 &&
       d.bookmarked is bool &&
       d.personalNotes is string && d.personalNotes.size() <= 5000 &&
+      (!('rebuttalsJson' in d) || (d.rebuttalsJson is string && d.rebuttalsJson.size() <= 60000 && (d.rebuttalsJson == '' || d.rebuttalsJson.matches('(?s)^\\[.*\\]$')))) &&
+      (!('supersedesReviewId' in d) || d.supersedesReviewId == '' || isValidId(d.supersedesReviewId)) &&
+      (!('revisionNumber' in d) || (d.revisionNumber is int && d.revisionNumber >= 1 && d.revisionNumber <= 100)) &&
+      (!('priorAttestationSha256' in d) || d.priorAttestationSha256 == '' || isValidSha256Hex(d.priorAttestationSha256)) &&
+      (!('lineageCommitment' in d) || d.lineageCommitment == '' || isValidSha256Hex(d.lineageCommitment)) &&
+      (!('supplementFileName' in d) || (d.supplementFileName is string && d.supplementFileName.size() <= 300)) &&
+      (!('supplementSha256' in d) || d.supplementSha256 == '' || isValidSha256Hex(d.supplementSha256)) &&
       d.createdAt is timestamp && d.createdAt <= request.time &&
       d.updatedAt is timestamp && d.updatedAt <= request.time &&
       d.refereeConfidence is int && d.refereeConfidence >= 1 && d.refereeConfidence <= 5 &&
@@ -154,7 +163,8 @@ service cloud.firestore {
              next.updatedAt is timestamp &&
              next.updatedAt <= request.time &&
              ((changed.hasOnly(['bookmarked', 'updatedAt']) && next.bookmarked is bool) ||
-              (changed.hasOnly(['personalNotes', 'updatedAt']) && next.personalNotes is string && next.personalNotes.size() <= 5000));
+              (changed.hasOnly(['personalNotes', 'updatedAt']) && next.personalNotes is string && next.personalNotes.size() <= 5000) ||
+              (changed.hasOnly(['rebuttalsJson', 'updatedAt']) && next.rebuttalsJson is string && next.rebuttalsJson.size() <= 60000 && (next.rebuttalsJson == '' || next.rebuttalsJson.matches('(?s)^\\[.*\\]$'))));
     }
 
     function isValidFindingsChunk(d) {
@@ -184,6 +194,8 @@ service cloud.firestore {
         'artifactStoragePath', 'objectGeneration', 'etag', 'byteSize',
         'sha256Hex', 'chunkCount', 'codeStoragePath', 'codeObjectGeneration',
         'codeObjectEtag', 'codeByteSize', 'codeSha256Hex', 'codeChunkCount',
+        'supplementStoragePath', 'supplementObjectGeneration',
+        'supplementObjectEtag', 'supplementByteSize', 'supplementSha256Hex', 'supplementChunkCount',
         'status', 'createdAt', 'completedAt', 'retentionDeleteAfter'
       ]) &&
       d.keys().hasAll([
@@ -208,6 +220,12 @@ service cloud.firestore {
       (!('codeByteSize' in d) || (d.codeByteSize is int && d.codeByteSize >= 0 && d.codeByteSize <= 5242880)) &&
       (!('codeSha256Hex' in d) || (d.codeSha256Hex is string && (d.codeSha256Hex == '' || isValidSha256Hex(d.codeSha256Hex)))) &&
       (!('codeChunkCount' in d) || (d.codeChunkCount is int && d.codeChunkCount >= 0 && d.codeChunkCount <= 160)) &&
+      (!('supplementStoragePath' in d) || d.supplementStoragePath == '' || isValidPrivateArtifactPath(userId, d.supplementStoragePath)) &&
+      (!('supplementObjectGeneration' in d) || (d.supplementObjectGeneration is int && d.supplementObjectGeneration >= 0)) &&
+      (!('supplementObjectEtag' in d) || (d.supplementObjectEtag is string && d.supplementObjectEtag.size() <= 128)) &&
+      (!('supplementByteSize' in d) || (d.supplementByteSize is int && d.supplementByteSize >= 0 && d.supplementByteSize <= 10485760)) &&
+      (!('supplementSha256Hex' in d) || (d.supplementSha256Hex is string && (d.supplementSha256Hex == '' || isValidSha256Hex(d.supplementSha256Hex)))) &&
+      (!('supplementChunkCount' in d) || (d.supplementChunkCount is int && d.supplementChunkCount >= 0 && d.supplementChunkCount <= 320)) &&
       d.createdAt is timestamp && d.createdAt <= request.time &&
       d.completedAt is timestamp && d.completedAt <= request.time &&
       (!('retentionDeleteAfter' in d) || (d.retentionDeleteAfter is timestamp && d.retentionDeleteAfter > d.createdAt));
@@ -244,13 +262,14 @@ service cloud.firestore {
       let d = request.resource.data;
       let isObjectStore = ('storageMode' in d) && d.storageMode == 'PRIVATE_OBJECT_STORE';
       return d.keys().hasOnly([
-        'userId', 'uploadId', 'storageMode', 'manuscriptText', 'replicationCodeText',
+        'userId', 'uploadId', 'storageMode', 'manuscriptText', 'replicationCodeText', 'supplementText',
         'storageProfileId', 'uploadSessionId', 'artifactStoragePath',
         'manuscriptObjectGeneration', 'manuscriptObjectEtag', 'artifactEncryptionMode',
         'codeStoragePath', 'codeObjectGeneration', 'codeObjectEtag',
-        'manuscriptByteSize', 'codeByteSize',
+        'supplementStoragePath', 'supplementObjectGeneration', 'supplementObjectEtag',
+        'manuscriptByteSize', 'codeByteSize', 'supplementByteSize',
         'pdfVisionManifestJson', 'declaredManuscriptSha256', 'declaredReplicationCodeSha256',
-        'declaredPdfVisionDigestSha256', 'title', 'authors', 'publicationYear',
+        'declaredSupplementSha256', 'declaredPdfVisionDigestSha256', 'title', 'authors', 'publicationYear',
         'venueOrCitation', 'createdAt', 'retentionDeleteAfter'
       ]) &&
       d.keys().hasAll([
@@ -276,19 +295,27 @@ service cloud.firestore {
           d.manuscriptByteSize is int && d.manuscriptByteSize >= 20 && d.manuscriptByteSize <= 20971520 &&
           (!('manuscriptText' in d) || d.manuscriptText == '') &&
           (!('replicationCodeText' in d) || d.replicationCodeText == '') &&
+          (!('supplementText' in d) || d.supplementText == '') &&
           (!('codeStoragePath' in d) || d.codeStoragePath == '' || isValidPrivateArtifactPath(userId, d.codeStoragePath)) &&
           (!('codeObjectGeneration' in d) || (d.codeObjectGeneration is int && d.codeObjectGeneration >= 0)) &&
           (!('codeObjectEtag' in d) || (d.codeObjectEtag is string && d.codeObjectEtag.size() <= 128)) &&
-          (!('codeByteSize' in d) || (d.codeByteSize is int && d.codeByteSize >= 0 && d.codeByteSize <= 5242880))) ||
+          (!('codeByteSize' in d) || (d.codeByteSize is int && d.codeByteSize >= 0 && d.codeByteSize <= 5242880)) &&
+          (!('supplementStoragePath' in d) || d.supplementStoragePath == '' || isValidPrivateArtifactPath(userId, d.supplementStoragePath)) &&
+          (!('supplementObjectGeneration' in d) || (d.supplementObjectGeneration is int && d.supplementObjectGeneration >= 0)) &&
+          (!('supplementObjectEtag' in d) || (d.supplementObjectEtag is string && d.supplementObjectEtag.size() <= 128)) &&
+          (!('supplementByteSize' in d) || (d.supplementByteSize is int && d.supplementByteSize >= 0 && d.supplementByteSize <= 10485760))) ||
         (!isObjectStore &&
           d.keys().hasAll(['manuscriptText']) &&
           d.manuscriptText is string && d.manuscriptText.size() >= 20 && d.manuscriptText.size() <= 65536 &&
           (!('replicationCodeText' in d) || (d.replicationCodeText is string && d.replicationCodeText.size() <= 32768)) &&
+          (!('supplementText' in d) || (d.supplementText is string && d.supplementText.size() <= 65536)) &&
           (!('artifactStoragePath' in d) || d.artifactStoragePath == '') &&
-          (!('codeStoragePath' in d) || d.codeStoragePath == ''))
+          (!('codeStoragePath' in d) || d.codeStoragePath == '') &&
+          (!('supplementStoragePath' in d) || d.supplementStoragePath == ''))
       ) &&
       (!('pdfVisionManifestJson' in d) || (d.pdfVisionManifestJson is string && d.pdfVisionManifestJson.size() <= 40000)) &&
       (!('declaredReplicationCodeSha256' in d) || (d.declaredReplicationCodeSha256 is string && (d.declaredReplicationCodeSha256 == '' || isValidSha256Hex(d.declaredReplicationCodeSha256)))) &&
+      (!('declaredSupplementSha256' in d) || (d.declaredSupplementSha256 is string && (d.declaredSupplementSha256 == '' || isValidSha256Hex(d.declaredSupplementSha256)))) &&
       (!('declaredPdfVisionDigestSha256' in d) || (d.declaredPdfVisionDigestSha256 is string && (d.declaredPdfVisionDigestSha256 == '' || isValidSha256Hex(d.declaredPdfVisionDigestSha256)))) &&
       (!('title' in d) || (d.title is string && d.title.size() <= 500)) &&
       (!('authors' in d) || (d.authors is string && d.authors.size() <= 500)) &&
@@ -302,7 +329,7 @@ service cloud.firestore {
       let d = request.resource.data;
       return d.keys().hasOnly([
         'userId', 'consentId', 'uploadId', 'manuscriptUploadPath',
-        'manuscriptSha256', 'replicationCodeSha256', 'pdfVisionDigestSha256',
+        'manuscriptSha256', 'replicationCodeSha256', 'supplementSha256', 'pdfVisionDigestSha256',
         'manuscriptObjectGeneration', 'manuscriptObjectEtag',
         'reviewMode', 'purpose', 'providerRoute', 'modelId', 'policyVersion', 'termsVersion',
         'approvedAtMs', 'approvedAt', 'canonicalConsentDigestSha256',
@@ -320,6 +347,7 @@ service cloud.firestore {
       d.manuscriptUploadPath == ('users/' + userId + '/manuscript_uploads/' + d.uploadId) &&
       isValidSha256Hex(d.manuscriptSha256) &&
       (!('replicationCodeSha256' in d) || (d.replicationCodeSha256 is string && (d.replicationCodeSha256 == '' || isValidSha256Hex(d.replicationCodeSha256)))) &&
+      (!('supplementSha256' in d) || (d.supplementSha256 is string && (d.supplementSha256 == '' || isValidSha256Hex(d.supplementSha256)))) &&
       (!('pdfVisionDigestSha256' in d) || (d.pdfVisionDigestSha256 is string && (d.pdfVisionDigestSha256 == '' || isValidSha256Hex(d.pdfVisionDigestSha256)))) &&
       (!('manuscriptObjectGeneration' in d) || (d.manuscriptObjectGeneration is int && d.manuscriptObjectGeneration >= 0)) &&
       (!('manuscriptObjectEtag' in d) || (d.manuscriptObjectEtag is string && d.manuscriptObjectEtag.size() <= 128)) &&
@@ -344,7 +372,7 @@ service cloud.firestore {
       return d.keys().hasOnly([
         'userId', 'jobId', 'status', 'manuscriptSha256', 'manuscriptUploadPath',
         'manuscriptObjectGeneration', 'manuscriptObjectEtag',
-        'consentRecordPath', 'replicationCodeSha256', 'pdfVisionDigestSha256',
+        'consentRecordPath', 'replicationCodeSha256', 'supplementSha256', 'pdfVisionDigestSha256',
         'consentDigestAtApproval', 'reviewMode', 'nonce', 'idempotencyKey',
         'attemptCount', 'createdAt', 'consentApprovedAt',
         'expiresAt', 'retentionDeleteAfter', 'revalidationOfReviewId'
@@ -365,6 +393,7 @@ service cloud.firestore {
       d.consentRecordPath is string &&
       d.consentRecordPath.matches('^users/' + userId + '/consent_records/[a-zA-Z0-9_\\-]{1,128}$') &&
       (!('replicationCodeSha256' in d) || (d.replicationCodeSha256 is string && (d.replicationCodeSha256 == '' || isValidSha256Hex(d.replicationCodeSha256)))) &&
+      (!('supplementSha256' in d) || (d.supplementSha256 is string && (d.supplementSha256 == '' || isValidSha256Hex(d.supplementSha256)))) &&
       (!('pdfVisionDigestSha256' in d) || (d.pdfVisionDigestSha256 is string && (d.pdfVisionDigestSha256 == '' || isValidSha256Hex(d.pdfVisionDigestSha256)))) &&
       (!('revalidationOfReviewId' in d) || isValidId(d.revalidationOfReviewId)) &&
       (!('idempotencyKey' in d) || (d.idempotencyKey is string && d.idempotencyKey.matches('^[a-zA-Z0-9_\\-]{8,128}$'))) &&

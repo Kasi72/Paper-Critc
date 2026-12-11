@@ -814,6 +814,9 @@ class Reviewer2PipelineService {
     venueOrCitation: String,
     manuscriptText: String,
     replicationCodeText: String = "",
+    supplementText: String = "",
+    supplementFileName: String = "",
+    supplementSha256: String = "",
     pdfPageBitmaps: List<Bitmap> = emptyList(),
     coverageReport: DocumentCoverageReport? = null,
     reviewStrictness: String = "BALANCED_AREA_CHAIR",
@@ -856,7 +859,8 @@ class Reviewer2PipelineService {
           text = manuscriptText,
           isEmpiricalTrack = options.isEmpirical,
           replicationCode = replicationCodeText,
-          coverageReport = effectiveCoverageReport
+          coverageReport = effectiveCoverageReport,
+          supplementText = supplementText
         )
       }
       val liveBitmaps = pdfPageBitmaps.filter { !it.isRecycled }
@@ -881,6 +885,7 @@ class Reviewer2PipelineService {
         attachedBitmapCount = liveBitmaps.size,
         pdfVisionDigestSha256 = pdfVisionDigestSha256,
         useExternalTextOnlyProvider = useExternalProvider,
+        supplementAttachedText = supplementText,
         recomputedVisionDigestSha256 = liveBitmapVisionDigest,
         recomputedVisionManifest = liveBitmapVisionManifest
       )
@@ -1024,7 +1029,9 @@ class Reviewer2PipelineService {
           engineManifestSha256 = boundedMedicalAudit.engineManifestSha256,
           medicalAuditDossierJson = boundedMedicalAudit.toJson().toString(),
           seniorClinicianSummary = boundedMedicalAudit.seniorClinicianSummary,
-          codeReproducibilityState = boundedMedicalAudit.codeReproducibilityState.name
+          codeReproducibilityState = boundedMedicalAudit.codeReproducibilityState.name,
+          supplementFileName = supplementFileName,
+          supplementSha256 = supplementSha256
         )
       }
 
@@ -1075,7 +1082,9 @@ class Reviewer2PipelineService {
       forensicContext = forensicContext,
       reviewStrictness = reviewStrictness,
       attachedPageCount = if (useExternalProvider) 0 else pass1Bitmaps.count { !it.isRecycled }.coerceAtMost(4),
-      options = options
+      options = options,
+      supplementText = supplementText.take(24_000),
+      supplementFileName = supplementFileName
     )
     val pass1CompactPrompt = buildPass1RedTeamPrompt(
       title = title,
@@ -1086,7 +1095,9 @@ class Reviewer2PipelineService {
       forensicContext = forensicContext.take(4_500),
       reviewStrictness = reviewStrictness,
       attachedPageCount = if (useExternalProvider) 0 else pass1Bitmaps.take(2).count { !it.isRecycled },
-      options = options
+      options = options,
+      supplementText = supplementText.take(10_000),
+      supplementFileName = supplementFileName
     )
     val pass1KeysSpec = "Return ONLY a valid JSON object with exact string keys: extractedTitle, extractedAuthors, extractedYear, studyDesignType, abstractSummary, researchQuestion, keyMethodology, coreContributions, stage01aBreaker, stage01bButcher, stage01cShredder, stage01dCollector, stage01gTheVoid."
 
@@ -1217,7 +1228,9 @@ class Reviewer2PipelineService {
       coreContributions = coreContributions,
       compiledRedTeamReport = compiledRedTeamReport.take(6_500),
       reviewStrictness = reviewStrictness,
-      options = options
+      options = options,
+      supplementText = supplementText.take(24_000),
+      supplementFileName = supplementFileName
     )
     val pass2CompactPrompt = buildPass2VerificationPrompt(
       title = resolvedTitle,
@@ -1231,7 +1244,9 @@ class Reviewer2PipelineService {
       coreContributions = coreContributions.take(1_800),
       compiledRedTeamReport = compiledRedTeamReport.take(4_500),
       reviewStrictness = reviewStrictness,
-      options = options
+      options = options,
+      supplementText = supplementText.take(10_000),
+      supplementFileName = supplementFileName
     )
     val pass2KeysSpec = "Return ONLY a valid JSON object with exact keys: credibilityScore (int 0-100), refereeConfidence (int 1-5), noveltyScore (int 1-10), methodologyScore (int 1-10), mathRigorScore (int 1-10), reproducibilityScore (int 1-10), clarityScore (int 1-10), significanceScore (int 1-10), verdict, rubricRationaleSummary, structuredFindings (array of objects with id, title, allegation, severity, status, pageNumber, section, supportingQuote, counterEvidenceQuote, methodologicalJustification, recommendedCorrection), stage01eTo01fdMathAudit, stage01iTo01nCodeAndDataAudit, stage02aNumbersCheck, stage02cBlueTeamDefense, stage02eTo03cVerifiedListV2, stage04aIsItCredibleEssay, stage08aTo08bAlchemistEditorNote, stage09aTo09cCopyeditReport, fortifyReviewerQuestions."
 
@@ -1249,7 +1264,8 @@ class Reviewer2PipelineService {
               replicationCodeText = replicationCodeText.take(8_000),
               forensicReport = forensicReport,
               redTeamExcerpt = compiledRedTeamReport.take(3_500),
-              reviewStrictness = reviewStrictness
+              reviewStrictness = reviewStrictness,
+              supplementText = supplementText.take(16_000)
             )
             val quantCompactPrompt = buildPass2QuantAuditPrompt(
               title = resolvedTitle,
@@ -1259,7 +1275,8 @@ class Reviewer2PipelineService {
               replicationCodeText = replicationCodeText.take(4_000),
               forensicReport = forensicReport,
               redTeamExcerpt = compiledRedTeamReport.take(2_400),
-              reviewStrictness = reviewStrictness
+              reviewStrictness = reviewStrictness,
+              supplementText = supplementText.take(8_000)
             )
             executeResilientJsonPass(
               primaryModel = pass2QuantModel,
@@ -1404,7 +1421,9 @@ class Reviewer2PipelineService {
       wasPromptTrimmed = primaryPrepared.wasTrimmed,
       adjudicatedFindings = adjudicated.adjudicatedFindings,
       statisticalAudit = forensicReport.quantForensics.statisticalAudit,
-      scientificConfidence = refereeConfidence
+      scientificConfidence = refereeConfidence,
+      supplementAttached = supplementText.isNotBlank(),
+      supplementReadable = supplementText.trim().length >= 20
     )
     val extractionConfidence = confidenceSummary.extractionConfidence
     val finalEpistemic = forensicReport.quantForensics.statisticalAudit?.let { statAudit ->
@@ -1991,10 +2010,95 @@ class Reviewer2PipelineService {
       engineManifestSha256 = boundedMedicalAudit.engineManifestSha256,
       medicalAuditDossierJson = boundedMedicalAudit.toJson().toString(),
       seniorClinicianSummary = boundedMedicalAudit.seniorClinicianSummary,
-      codeReproducibilityState = boundedMedicalAudit.codeReproducibilityState.name
+      codeReproducibilityState = boundedMedicalAudit.codeReproducibilityState.name,
+      supplementFileName = supplementFileName,
+      supplementSha256 = supplementSha256
     )
     } finally {
       remotePayloadCleanupHook?.cleanupAll("pipeline_finished")
+    }
+  }
+
+  /**
+   * Drafts a scholarly, evidence-grounded Response-to-Reviewers rebuttal and manuscript revision
+   * text tailored to a specific [ReviewFinding], using either BYOK HTTPS provider or Firebase AI Logic.
+   */
+  suspend fun draftFindingRebuttal(
+    review: PaperReview,
+    finding: ReviewFinding,
+    authorNotes: String = "",
+    manuscriptChangeLocation: String = "",
+    externalProvider: com.example.data.model.AiApiProviderEntry? = null
+  ): Result<String> = withContext(Dispatchers.IO) {
+    try {
+      val anchor = finding.supportingEvidence.firstOrNull()
+      val anchorLine = anchor?.let {
+        val loc = buildString {
+          if (it.pageNumber > 0) append("Page ${it.pageNumber}")
+          if (!it.section.isNullOrBlank()) {
+            if (isNotEmpty()) append(", ")
+            append(it.section)
+          }
+        }.ifBlank { "Manuscript body" }
+        "Evidence Anchor ($loc): \"${it.exactQuote.take(400)}\""
+      } ?: "No specific page anchor recorded."
+
+      val prompt = """
+        You are advising corresponding authors on writing a rigorous, collegial, publication-grade
+        Response-to-Reviewers point-by-point reply for the manuscript "${review.title}".
+
+        REVIEWER FINDING TO ADDRESS:
+        - ID: ${finding.id} (${finding.severity}, Status: ${finding.status.displayBadge})
+        - Title: ${finding.title}
+        - Critique: ${finding.allegation}
+        - Recommended Correction: ${finding.recommendedCorrection.ifBlank { "Clarify or verify with sensitivity check." }}
+        - Overturn Evidence: ${finding.overturnEvidence.ifBlank { "Provide source data or adjusted analysis." }}
+        - $anchorLine
+        ${if (manuscriptChangeLocation.isNotBlank()) "- Planned Manuscript Change Location: $manuscriptChangeLocation" else ""}
+        ${if (authorNotes.isNotBlank()) "- Author Verification Notes / Data Context: $authorNotes" else ""}
+
+        Write two clearly labeled plain-text sections:
+        1. Response to Reviewer: A concise, evidence-grounded, respectful point-by-point response stating clearly what was checked, verified, or revised without overclaiming. Use placeholders like [INSERT EXACT STATISTIC / TABLE NUMBER] only if specific author numbers were not yet supplied.
+        2. Suggested Manuscript Revision Text: Ready-to-insert revision wording specifying the exact clarification, sensitivity analysis, or limitation disclosure.
+      """.trimIndent()
+
+      val useExternal = externalProvider != null &&
+        externalProvider.protocolType != com.example.data.model.ApiProtocolType.FIREBASE_AI_LOGIC_KEYLESS &&
+        externalProvider.apiKey.isNotBlank()
+
+      val drafted = if (useExternal && externalProvider != null) {
+        withTimeout(45_000L) {
+          ExternalApiGatewayClient.executeCompletion(
+            provider = externalProvider,
+            systemPrompt = "You are a senior academic journal editor helping authors craft precise, honest, evidence-grounded rebuttals.",
+            userPrompt = prompt,
+            expectJsonObject = false
+          )
+        }
+      } else {
+        try {
+          val resp = withTimeout(45_000L) {
+            streamingFollowUpModel.generateContent(prompt)
+          }
+          resp.text?.trim().orEmpty()
+        } catch (e: CancellationException) {
+          if (e !is TimeoutCancellationException) throw e
+          val liteModel = Firebase.ai.generativeModel(modelName = "gemini-3.5-flash-lite")
+          withTimeout(35_000L) { liteModel.generateContent(prompt).text?.trim().orEmpty() }
+        } catch (_: Exception) {
+          val liteModel = Firebase.ai.generativeModel(modelName = "gemini-3.5-flash-lite")
+          withTimeout(35_000L) { liteModel.generateContent(prompt).text?.trim().orEmpty() }
+        }
+      }
+
+      if (drafted.isBlank()) {
+        throw IllegalStateException("AI returned an empty rebuttal draft.")
+      }
+      Result.success(com.example.util.DossierFormattingEngine.cleanAcademicProse(drafted))
+    } catch (e: CancellationException) {
+      throw e
+    } catch (e: Throwable) {
+      Result.failure(e)
     }
   }
 
@@ -2310,7 +2414,9 @@ class Reviewer2PipelineService {
     forensicContext: String,
     reviewStrictness: String,
     attachedPageCount: Int,
-    options: PipelineOptions
+    options: PipelineOptions,
+    supplementText: String = "",
+    supplementFileName: String = ""
   ): String {
     val trackDescription = if (options.isEmpirical) {
       "EMPIRICAL MANUSCRIPT — Execute Stage 01a (Conceptual Foundations), Stage 01b (Design, Identification & Construct Validity), Stage 01c (Procedural & Sample/Protocol Audit), Stage 01d (Tables, Figures & Cross-References), and Stage 01g (Unmeasured Confounds & External Validity)."
@@ -2352,7 +2458,7 @@ class Reviewer2PipelineService {
       $forensicContext
 
       CRITICAL EVIDENCE-GROUNDING RULES (NON-NEGOTIABLE):
-      1. NEVER CLAIM AN ABSENCE WITHOUT CHECKING THE FULL TEXT: Before claiming that random-effects pooling, I², meta-regression, quality appraisal, or independent extraction is "missing", verify across ALL [PAGE N] sections, tables, and figures. If the paper used a quality-scoring scheme rather than a validated RoB tool (e.g., RoB 2/NOS/JBI), critique the *choice of instrument* accurately—do NOT falsely claim quality appraisal was absent.
+      1. NEVER CLAIM AN ABSENCE WITHOUT CHECKING THE FULL TEXT: Before claiming that random-effects pooling, I², meta-regression, quality appraisal, or independent extraction is "missing", verify across ALL [PAGE N] sections, tables, and figures${if (supplementText.isNotBlank()) " AND the attached Supplementary Material below" else ""}. If the paper used a quality-scoring scheme rather than a validated RoB tool (e.g., RoB 2/NOS/JBI), critique the *choice of instrument* accurately—do NOT falsely claim quality appraisal was absent.
       2. DISTINGUISH REPORTING GUIDELINES vs. RISK-OF-BIAS TOOLS vs. CERTAINTY FRAMEWORKS (e.g., PRISMA is a reporting guideline, NOT a bias tool; GRADE assesses certainty of evidence).
       3. CITE EXACT [PAGE N] ANCHORS AND VERBATIM NUMBERS whenever flagging discrepancies (e.g., text-vs-figure confidence interval mismatches).
       4. CLEAN TYPOGRAPHY: NEVER wrap plain abbreviations or units (IQR, CI, SD, OR, RR, HIC, LMIC, PRISMA, PROSPERO) in LaTeX $ dollar signs. Use crisp Unicode symbols (≤, ≥, ±, ×, κ, I², τ², β) in prose.
@@ -2372,6 +2478,7 @@ class Reviewer2PipelineService {
 
       MANUSCRIPT TEXT (WITH [PAGE N] COORDINATES):
       $manuscriptText
+      ${if (supplementText.isNotBlank()) "\nATTACHED SUPPLEMENTARY MATERIAL (${supplementFileName.ifBlank { "Supplement" }}):\n$supplementText" else ""}
     """.trimIndent()
   }
 
@@ -2387,7 +2494,9 @@ class Reviewer2PipelineService {
     coreContributions: String,
     compiledRedTeamReport: String,
     reviewStrictness: String,
-    options: PipelineOptions
+    options: PipelineOptions,
+    supplementText: String = "",
+    supplementFileName: String = ""
   ): String {
     val verdictScaleGuidance = when (options.reviewMode) {
       ReviewMode.POST_PUBLICATION_APPRAISAL ->
@@ -2451,6 +2560,7 @@ class Reviewer2PipelineService {
 
       ORIGINAL MANUSCRIPT TEXT FOR VERBATIM SOURCE VERIFICATION (STAGE 03a):
       $manuscriptText
+      ${if (supplementText.isNotBlank()) "\nATTACHED SUPPLEMENTARY MATERIAL (${supplementFileName.ifBlank { "Supplement" }}):\n$supplementText" else ""}
       ${if (replicationCodeText.isNotBlank()) "\nATTACHED REPLICATION CODE PACKAGE:\n$replicationCodeText" else ""}
     """.trimIndent()
   }
@@ -2463,7 +2573,8 @@ class Reviewer2PipelineService {
     replicationCodeText: String,
     forensicReport: ForensicPreFlightReport,
     redTeamExcerpt: String,
-    reviewStrictness: String
+    reviewStrictness: String,
+    supplementText: String = ""
   ): String {
     val domainQuantitativeLens = when (studyDesignArchetype) {
       StudyDesignArchetype.SYSTEMATIC_REVIEW_META_ANALYSIS -> """
@@ -2542,6 +2653,7 @@ class Reviewer2PipelineService {
 
       MANUSCRIPT TEXT:
       $manuscriptText
+      ${if (supplementText.isNotBlank()) "\nATTACHED SUPPLEMENTARY MATERIAL:\n$supplementText" else ""}
       ${if (replicationCodeText.isNotBlank()) "\nATTACHED REPLICATION CODE:\n$replicationCodeText" else ""}
     """.trimIndent()
   }
@@ -4126,7 +4238,9 @@ class Reviewer2PipelineService {
       wasPromptTrimmed: Boolean = false,
       adjudicatedFindings: List<ReviewFinding> = emptyList(),
       statisticalAudit: StatisticalAuditReport? = null,
-      scientificConfidence: Int = 4
+      scientificConfidence: Int = 4,
+      supplementAttached: Boolean = false,
+      supplementReadable: Boolean = false
     ): ConfidenceSummary {
       val calibratedExtraction = computeCalibratedExtractionConfidence(
         manuscriptText = manuscriptText,
@@ -4143,7 +4257,9 @@ class Reviewer2PipelineService {
       val covSummary = coverageReport?.toCoverageSummary(
         unsupportedInputCount = statisticalAudit?.unsupportedAssessmentCount ?: 0,
         reconstructedClaimCount = statisticalAudit?.reconstructions?.size ?: 0,
-        hasSupplementReference = hasSupplementRef
+        hasSupplementReference = hasSupplementRef,
+        supplementSupplied = supplementAttached,
+        supplementReadable = supplementReadable
       )
       val reasons = buildList {
         if (coverageReport != null && coverageReport.omittedPages.isNotEmpty()) {

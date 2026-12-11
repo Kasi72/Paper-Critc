@@ -1050,6 +1050,107 @@ data class PaperReviewRubric(
   }
 }
 
+enum class FindingResolutionStatus(val label: String) {
+  OPEN("Open"),
+  IN_PROGRESS("In Progress"),
+  ADDRESSED_IN_REVISION("Addressed in v2"),
+  REBUTTAL_DRAFTED("Rebuttal Ready");
+
+  companion object {
+    fun fromNameOrDefault(raw: String?): FindingResolutionStatus =
+      entries.firstOrNull { it.name.equals(raw?.trim()?.replace(' ', '_'), ignoreCase = true) }
+        ?: OPEN
+  }
+}
+
+data class FindingRebuttalItem(
+  val findingId: String,
+  val resolutionStatus: FindingResolutionStatus = FindingResolutionStatus.OPEN,
+  val authorResponseText: String = "",
+  val aiDraftedRebuttalText: String = "",
+  val manuscriptChangeLocation: String = "",
+  val updatedAtMs: Long = 0L
+)
+
+object FindingRebuttalCodec {
+  fun encode(items: List<FindingRebuttalItem>): String {
+    if (items.isEmpty()) return ""
+    val arr = JSONArray()
+    items.forEach { item ->
+      val obj = JSONObject()
+      obj.put("findingId", item.findingId)
+      obj.put("resolutionStatus", item.resolutionStatus.name)
+      obj.put("authorResponseText", item.authorResponseText)
+      obj.put("aiDraftedRebuttalText", item.aiDraftedRebuttalText)
+      obj.put("manuscriptChangeLocation", item.manuscriptChangeLocation)
+      obj.put("updatedAtMs", item.updatedAtMs)
+      arr.put(obj)
+    }
+    return arr.toString()
+  }
+
+  fun decode(rawJson: String): List<FindingRebuttalItem> {
+    val trimmed = rawJson.trim()
+    if (trimmed.isEmpty()) return emptyList()
+    return runCatching {
+      val arr = JSONArray(trimmed)
+      buildList {
+        for (i in 0 until arr.length()) {
+          val obj = arr.optJSONObject(i) ?: continue
+          val fid = obj.optString("findingId", "").trim()
+          if (fid.isBlank()) continue
+          add(
+            FindingRebuttalItem(
+              findingId = fid,
+              resolutionStatus = FindingResolutionStatus.fromNameOrDefault(
+                obj.optString("resolutionStatus", "OPEN")
+              ),
+              authorResponseText = obj.optString("authorResponseText", ""),
+              aiDraftedRebuttalText = obj.optString("aiDraftedRebuttalText", ""),
+              manuscriptChangeLocation = obj.optString("manuscriptChangeLocation", ""),
+              updatedAtMs = obj.optLong("updatedAtMs", 0L)
+            )
+          )
+        }
+      }
+    }.getOrDefault(emptyList())
+  }
+}
+
+enum class RevisionMatchStatus(val label: String) {
+  RESOLVED("Resolved in v2"),
+  PERSISTING("Persisting"),
+  SEVERITY_CHANGED("Severity Shifted"),
+  NEWLY_FLAGGED("Newly Flagged in v2")
+}
+
+data class RevisionDiffItem(
+  val matchStatus: RevisionMatchStatus,
+  val v1Finding: ReviewFinding? = null,
+  val v2Finding: ReviewFinding? = null,
+  val matchConfidence: Double = 0.0,
+  val matchBasis: String = "",
+  val severityDelta: Int = 0
+)
+
+data class RevisionDiffReport(
+  val v1ReviewId: String,
+  val v2ReviewId: String,
+  val v1Title: String,
+  val v2Title: String,
+  val credibilityDelta: Long,
+  val axisDeltas: Map<String, Int>,
+  val coverageUpgradeNote: String,
+  val resolvedItems: List<RevisionDiffItem>,
+  val persistingItems: List<RevisionDiffItem>,
+  val severityChangedItems: List<RevisionDiffItem>,
+  val newlyFlaggedItems: List<RevisionDiffItem>
+) {
+  val totalV1Issues: Int get() = resolvedItems.size + persistingItems.size + severityChangedItems.size
+  val resolutionRatePercent: Int
+    get() = if (totalV1Issues == 0) 100 else ((resolvedItems.size * 100.0) / totalV1Issues).roundToInt()
+}
+
 data class RubricCriterionEvaluation(
   val criterion: String,
   val stageTag: String,
@@ -1115,6 +1216,14 @@ data class PaperReview(
   val medicalAuditDossierJson: String = "",
   val seniorClinicianSummary: String = "",
   val codeReproducibilityState: String = "CODE_NOT_SUPPLIED",
+  // Revision lineage, finding-linked rebuttal checklist, and supplement metadata
+  val supersedesReviewId: String = "",
+  val revisionNumber: Int = 1,
+  val priorAttestationSha256: String = "",
+  val lineageCommitment: String = "",
+  val rebuttalsJson: String = "",
+  val supplementFileName: String = "",
+  val supplementSha256: String = "",
   // Narrative dossier sections
   val abstractSummary: String = "",
   val researchQuestion: String = "",
@@ -1148,6 +1257,9 @@ data class PaperReview(
 
   @Exclude
   fun parsedFindingsResult(): Result<List<ReviewFinding>> = ReviewFindingCodec.decodeResult(structuredFindingsJson)
+
+  @Exclude
+  fun parsedRebuttals(): List<FindingRebuttalItem> = FindingRebuttalCodec.decode(rebuttalsJson)
 
   @Exclude
   fun resolvedReviewMode(): ReviewMode = ReviewMode.fromNameOrDefault(reviewMode)

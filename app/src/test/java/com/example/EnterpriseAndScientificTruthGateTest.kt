@@ -2077,7 +2077,7 @@ class EnterpriseAndScientificTruthGateTest {
         rawDb.close()
       }
 
-      // 2. Open with Room at v12 running real MIGRATION_5_6 -> ... -> MIGRATION_11_12
+      // 2. Open with Room at v13 running real MIGRATION_5_6 -> ... -> MIGRATION_12_13
       migratedDb = Room.databaseBuilder(context, PaperCriticSqlDatabase::class.java, dbName)
         .addMigrations(
           PaperCriticSqlDatabase.MIGRATION_5_6,
@@ -2086,7 +2086,8 @@ class EnterpriseAndScientificTruthGateTest {
           PaperCriticSqlDatabase.MIGRATION_8_9,
           PaperCriticSqlDatabase.MIGRATION_9_10,
           PaperCriticSqlDatabase.MIGRATION_10_11,
-          PaperCriticSqlDatabase.MIGRATION_11_12
+          PaperCriticSqlDatabase.MIGRATION_11_12,
+          PaperCriticSqlDatabase.MIGRATION_12_13
         )
         .allowMainThreadQueries()
         .build()

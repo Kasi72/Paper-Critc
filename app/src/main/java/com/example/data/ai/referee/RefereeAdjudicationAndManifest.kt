@@ -1,9 +1,16 @@
 package com.example.data.ai.referee
 
+import com.example.data.ai.ExternalApiGatewayClient
 import com.example.data.model.FindingStatus
 import com.example.data.model.ReviewFinding
+import com.google.firebase.FirebaseApp
+import java.io.ByteArrayOutputStream
 import java.security.MessageDigest
 import java.util.Locale
+import javax.net.ssl.HttpsURLConnection
+import javax.net.ssl.SSLSocketFactory
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.withContext
 import org.json.JSONArray
 import org.json.JSONObject
 
@@ -364,6 +371,26 @@ object AttestationKeyRegistryLoader {
       registry = registry.applyRotationAndRevocation(emptyList(), extraRevoked)
     }
 
+    val cachePrefs = runCatching {
+      context.applicationContext.getSharedPreferences(KEYRING_CACHE_PREFS, android.content.Context.MODE_PRIVATE)
+    }.getOrNull()
+    val cachedManifest = cachePrefs?.getString(KEYRING_CACHE_JSON_KEY, "").orEmpty()
+    if (cachedManifest.isNotBlank()) {
+      val rootTrustedSpkis = collectTrustedSpkiKeys(
+        registry = registry,
+        buildConfigPublicKeySpkiB64 = trimmedOverride
+      )
+      val cachedApplied = applyDynamicVerifiedManifest(
+        rawManifestJson = cachedManifest,
+        trustedSpkiKeys = rootTrustedSpkis,
+        nowMs = System.currentTimeMillis(),
+        baseRegistry = registry
+      )
+      if (cachedApplied != null) {
+        registry = cachedApplied
+      }
+    }
+
     AttestationKeyRegistry.configureDefault(registry.allKeys())
     productionInitialized = true
     return registry
@@ -386,6 +413,295 @@ object AttestationKeyRegistryLoader {
       buildConfigIssuer = buildConfigIssuer,
       buildConfigRevokedKeyIds = buildConfigRevokedKeyIds
     )
+  }
+
+  private const val KEYRING_CACHE_PREFS = "paper_critic_keyring_cache"
+  private const val KEYRING_CACHE_JSON_KEY = "verified_manifest_json"
+  private const val KEYRING_CACHE_ETAG_KEY = "verified_manifest_etag"
+  private const val MAX_KEYRING_RESPONSE_BYTES = 256 * 1024
+
+  data class KeyringRefreshOutcome(
+    val success: Boolean,
+    val manifestVersion: Int = 0,
+    val activeKeyId: String = "",
+    val etag: String = "",
+    val revokedKeyIds: Set<String> = emptySet(),
+    val keyCount: Int = 0,
+    val fromCache: Boolean = false,
+    val detail: String = ""
+  )
+
+  fun defaultKeyringEndpointUrl(): String? = runCatching {
+    val projectId = FirebaseApp.getInstance().options.projectId?.trim().orEmpty()
+    if (projectId.isBlank()) null
+    else "https://us-central1-$projectId.cloudfunctions.net/getAttestationPublicKeys"
+  }.getOrNull()
+
+  fun buildCanonicalManifestSigningPayload(root: JSONObject): String {
+    val keysArr = root.optJSONArray("keys") ?: JSONArray()
+    val normalizedKeys = buildList {
+      for (i in 0 until keysArr.length()) {
+        val ko = keysArr.optJSONObject(i) ?: continue
+        val keyId = ko.optString("keyId", "")
+        val status = ko.optString("status", "")
+        val revoked = ko.optBoolean("revoked", false)
+        val notBeforeMs = ko.optLong("notBeforeMs", 0L)
+        val notAfterMs = ko.optLong("notAfterMs", 0L)
+        val spki = ko.optString("spkiPublicKeyBase64", "")
+        add(keyId to "$keyId|$status|$revoked|$notBeforeMs|$notAfterMs|$spki")
+      }
+    }.sortedBy { it.first }.joinToString(";") { it.second }
+
+    val revokedArr = root.optJSONArray("revokedKeyIds") ?: JSONArray()
+    val sortedRevoked = buildList {
+      for (i in 0 until revokedArr.length()) {
+        revokedArr.optString(i).takeIf { it.isNotBlank() }?.let { add(it) }
+      }
+    }.sorted().joinToString(",")
+
+    return listOf(
+      "paper_critic_keyring_manifest_v2",
+      "schemaVersion=${root.optInt("schemaVersion", 0)}",
+      "manifestVersion=${root.optInt("manifestVersion", 0)}",
+      "issuer=${root.optString("issuer", "")}",
+      "activeKeyId=${root.optString("activeKeyId", "")}",
+      "publishedAtMs=${root.optLong("publishedAtMs", 0L)}",
+      "revokedKeyIds=$sortedRevoked",
+      "keys=$normalizedKeys"
+    ).joinToString("\n")
+  }
+
+  /**
+   * Matches Node `functions/index.js#verifyPublicKeyManifestSignature` byte-for-byte.
+   */
+  fun verifyPublicKeyManifestSignature(
+    rawManifestJson: String,
+    trustedSpkiBase64: String,
+    nowMs: Long = System.currentTimeMillis(),
+    expectedIssuer: String? = null,
+    expectedKeyId: String? = null
+  ): Boolean {
+    if (rawManifestJson.isBlank() || trustedSpkiBase64.isBlank()) return false
+    return runCatching {
+      val root = JSONObject(rawManifestJson)
+      val signatureHex = root.optString("manifestSignatureHex", "").trim()
+      val signingKeyId = root.optString("manifestSigningKeyId", "").trim()
+      val activeKeyId = root.optString("activeKeyId", "").trim()
+      val issuer = root.optString("issuer", "").trim()
+      val keysArr = root.optJSONArray("keys") ?: return false
+      if (signatureHex.isBlank() || signingKeyId.isBlank() || signingKeyId != activeKeyId) {
+        return false
+      }
+      if (!expectedKeyId.isNullOrBlank() && signingKeyId != expectedKeyId.trim()) return false
+      if (!expectedIssuer.isNullOrBlank() && issuer != expectedIssuer.trim()) return false
+
+      val revokedArr = root.optJSONArray("revokedKeyIds")
+      if (revokedArr != null) {
+        for (i in 0 until revokedArr.length()) {
+          if (revokedArr.optString(i).trim() == signingKeyId) return false
+        }
+      }
+
+      var signingKeyObj: JSONObject? = null
+      for (i in 0 until keysArr.length()) {
+        val k = keysArr.optJSONObject(i) ?: continue
+        if (k.optString("keyId", "").trim() == signingKeyId) {
+          signingKeyObj = k
+          break
+        }
+      }
+      if (signingKeyObj == null) return false
+      if (signingKeyObj.optBoolean("revoked", false)) return false
+      if (signingKeyObj.optString("status", "") != "ACTIVE") return false
+      if (signingKeyObj.optString("issuer", "").trim() != issuer) return false
+
+      val notBeforeMs = signingKeyObj.optLong("notBeforeMs", 0L)
+      val notAfterMs = signingKeyObj.optLong("notAfterMs", Long.MAX_VALUE)
+      if (nowMs < notBeforeMs || nowMs > notAfterMs) return false
+
+      val normalizedTrusted = trustedSpkiBase64.replace(Regex("""\s+"""), "")
+      val normalizedManifestSpki = signingKeyObj.optString("spkiPublicKeyBase64", "").replace(Regex("""\s+"""), "")
+      if (normalizedTrusted.isBlank() || normalizedTrusted != normalizedManifestSpki) return false
+
+      val canonicalPayload = buildCanonicalManifestSigningPayload(root)
+      val expectedEtag = TamperEvidentAuditLog.sha256Hex(canonicalPayload).take(32)
+      if (root.optString("etag", "").trim() != expectedEtag) return false
+
+      ServerAttestation.verifyEcdsaSignature(
+        canonicalPayload = canonicalPayload,
+        signatureHex = signatureHex,
+        spkiPublicKeyBase64 = normalizedTrusted
+      )
+    }.getOrDefault(false)
+  }
+
+  private fun collectTrustedSpkiKeys(
+    registry: AttestationKeyRegistry,
+    buildConfigPublicKeySpkiB64: String = ""
+  ): Set<String> = buildSet {
+    registry.allKeys()
+      .filter { !it.revoked && it.spkiPublicKeyBase64.isNotBlank() }
+      .forEach { add(it.spkiPublicKeyBase64.replace(Regex("""\s+"""), "")) }
+    buildConfigPublicKeySpkiB64
+      .trim()
+      .takeUnless { it.equals("NONE", ignoreCase = true) || it.isBlank() }
+      ?.replace(Regex("""\s+"""), "")
+      ?.takeIf { isValidEcSpkiPublicKey(it) }
+      ?.let { add(it) }
+  }
+
+  internal fun applyDynamicVerifiedManifest(
+    rawManifestJson: String,
+    trustedSpkiKeys: Set<String>,
+    nowMs: Long = System.currentTimeMillis(),
+    baseRegistry: AttestationKeyRegistry = AttestationKeyRegistry.DEFAULT
+  ): AttestationKeyRegistry? {
+    if (rawManifestJson.isBlank() || trustedSpkiKeys.isEmpty()) return null
+    val verifiedAgainstRoot = trustedSpkiKeys.any { rootSpki ->
+      verifyPublicKeyManifestSignature(
+        rawManifestJson = rawManifestJson,
+        trustedSpkiBase64 = rootSpki,
+        nowMs = nowMs
+      )
+    }
+    if (!verifiedAgainstRoot) return null
+
+    val root = runCatching { JSONObject(rawManifestJson) }.getOrNull() ?: return null
+    val revokedSet = buildSet {
+      val arr = root.optJSONArray("revokedKeyIds")
+      if (arr != null) {
+        for (i in 0 until arr.length()) {
+          arr.optString(i).trim().takeIf { it.isNotBlank() }?.let { add(it) }
+        }
+      }
+    }
+    val parsedKeys = parseKeyringJson(rawManifestJson, revokedSet)
+    if (parsedKeys.isEmpty()) return null
+    return baseRegistry.applyRotationAndRevocation(parsedKeys, revokedSet)
+  }
+
+  suspend fun fetchAndRefreshDynamicKeyring(
+    context: android.content.Context,
+    endpointUrl: String? = defaultKeyringEndpointUrl(),
+    buildConfigPublicKeySpkiB64: String = "",
+    buildConfigKeyId: String = "pc-attest-2026-p256-v1",
+    buildConfigIssuer: String = "paper-critic-backend",
+    buildConfigRevokedKeyIds: String = "",
+    nowMs: Long = System.currentTimeMillis()
+  ): KeyringRefreshOutcome = withContext(Dispatchers.IO) {
+    val currentRegistry = ensureProductionInitialized(
+      context = context,
+      buildConfigPublicKeySpkiB64 = buildConfigPublicKeySpkiB64,
+      buildConfigKeyId = buildConfigKeyId,
+      buildConfigIssuer = buildConfigIssuer,
+      buildConfigRevokedKeyIds = buildConfigRevokedKeyIds
+    )
+    val trustedSpkis = collectTrustedSpkiKeys(currentRegistry, buildConfigPublicKeySpkiB64)
+    val targetUrl = endpointUrl?.trim().orEmpty()
+    if (targetUrl.isBlank()) {
+      return@withContext KeyringRefreshOutcome(
+        success = false,
+        keyCount = currentRegistry.allKeys().size,
+        detail = "No attestation keyring endpoint configured; using pinned production keyring."
+      )
+    }
+    if (trustedSpkis.isEmpty()) {
+      return@withContext KeyringRefreshOutcome(
+        success = false,
+        detail = "No pinned root SPKI key available to verify dynamic keyring manifest."
+      )
+    }
+
+    runCatching {
+      val validated = ExternalApiGatewayClient.validateAndPinEndpoint(targetUrl, resolveDns = true)
+      val conn = (validated.url.openConnection() as HttpsURLConnection).apply {
+        requestMethod = "GET"
+        instanceFollowRedirects = false
+        connectTimeout = 10_000
+        readTimeout = 10_000
+        setRequestProperty("Accept", "application/json")
+        validated.pinnedAddress?.let { pinnedAddr ->
+          sslSocketFactory = ExternalApiGatewayClient.PinnedPublicSSLSocketFactory(
+            delegate = SSLSocketFactory.getDefault() as SSLSocketFactory,
+            expectedHost = validated.host,
+            pinnedAddress = pinnedAddr
+          )
+        }
+      }
+      try {
+        val code = conn.responseCode
+        val rawBody = (if (code in 200..299) conn.inputStream else conn.errorStream)?.use { stream ->
+          val baos = ByteArrayOutputStream()
+          val buf = ByteArray(4096)
+          var total = 0
+          while (true) {
+            val n = stream.read(buf)
+            if (n <= 0) break
+            total += n
+            require(total <= MAX_KEYRING_RESPONSE_BYTES) {
+              "Attestation keyring manifest exceeds $MAX_KEYRING_RESPONSE_BYTES bytes."
+            }
+            baos.write(buf, 0, n)
+          }
+          baos.toString(Charsets.UTF_8.name())
+        }.orEmpty()
+        if (code !in 200..299 || rawBody.isBlank()) {
+          return@withContext KeyringRefreshOutcome(
+            success = false,
+            keyCount = currentRegistry.allKeys().size,
+            detail = "Keyring endpoint HTTP $code; retaining pinned keyring."
+          )
+        }
+        val root = JSONObject(rawBody)
+        val updated = applyDynamicVerifiedManifest(
+          rawManifestJson = rawBody,
+          trustedSpkiKeys = trustedSpkis,
+          nowMs = nowMs,
+          baseRegistry = currentRegistry
+        ) ?: return@withContext KeyringRefreshOutcome(
+          success = false,
+          keyCount = currentRegistry.allKeys().size,
+          detail = "Dynamic keyring manifest failed ECDSA/ETag/root-key signature check; rejected."
+        )
+
+        AttestationKeyRegistry.configureDefault(updated.allKeys())
+        productionInitialized = true
+        val etag = root.optString("etag", "")
+        context.applicationContext
+          .getSharedPreferences(KEYRING_CACHE_PREFS, android.content.Context.MODE_PRIVATE)
+          .edit()
+          .putString(KEYRING_CACHE_JSON_KEY, rawBody)
+          .putString(KEYRING_CACHE_ETAG_KEY, etag)
+          .apply()
+
+        val revoked = buildSet {
+          val arr = root.optJSONArray("revokedKeyIds")
+          if (arr != null) {
+            for (i in 0 until arr.length()) {
+              arr.optString(i).trim().takeIf { it.isNotBlank() }?.let { add(it) }
+            }
+          }
+        }
+        KeyringRefreshOutcome(
+          success = true,
+          manifestVersion = root.optInt("manifestVersion", 0),
+          activeKeyId = root.optString("activeKeyId", ""),
+          etag = etag,
+          revokedKeyIds = revoked,
+          keyCount = updated.allKeys().size,
+          fromCache = false,
+          detail = "Verified keyring v${root.optInt("manifestVersion", 2)} (${updated.allKeys().size} keys, etag=${etag.take(10)})."
+        )
+      } finally {
+        conn.disconnect()
+      }
+    }.getOrElse { err ->
+      KeyringRefreshOutcome(
+        success = false,
+        keyCount = currentRegistry.allKeys().size,
+        detail = err.localizedMessage ?: "Dynamic keyring refresh failed."
+      )
+    }
   }
 
   fun resetForTesting() {

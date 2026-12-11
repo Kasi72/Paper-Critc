@@ -506,14 +506,14 @@ fun ArchiveScreen(
 
                   if (!isItemUnassessed) {
                     Spacer(modifier = Modifier.height(8.dp))
-                    Row(
+                    FlowRow(
                       modifier = Modifier
                         .fillMaxWidth()
                         .clip(SquircleShape(cornerRadius = 7.dp, smoothing = 0.88f))
                         .background(MaterialTheme.colorScheme.surfaceVariant.copy(alpha = 0.36f))
                         .padding(horizontal = 8.dp, vertical = 5.dp),
                       horizontalArrangement = Arrangement.SpaceBetween,
-                      verticalAlignment = Alignment.CenterVertically
+                      verticalArrangement = Arrangement.spacedBy(4.dp)
                     ) {
                       listOf(
                         "METH" to itemRubric.methodology,
@@ -531,7 +531,8 @@ fun ArchiveScreen(
                           fontWeight = FontWeight.Bold,
                           color = if (valScore >= 7) CupertinoGreen else if (valScore >= 5) CupertinoBlue else CupertinoAmber,
                           maxLines = 1,
-                          softWrap = false
+                          softWrap = false,
+                          modifier = Modifier.padding(end = 6.dp)
                         )
                       }
                     }

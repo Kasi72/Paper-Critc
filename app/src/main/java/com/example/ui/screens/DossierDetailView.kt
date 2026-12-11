@@ -42,7 +42,9 @@ import androidx.compose.material.icons.filled.AutoAwesome
 import androidx.compose.material.icons.filled.Bookmark
 import androidx.compose.material.icons.filled.BookmarkBorder
 import androidx.compose.material.icons.filled.CheckCircle
+import androidx.compose.material.icons.filled.Checklist
 import androidx.compose.material.icons.filled.Close
+import androidx.compose.material.icons.filled.CompareArrows
 import androidx.compose.material.icons.filled.ContentCopy
 import androidx.compose.material.icons.filled.DeleteOutline
 import androidx.compose.material.icons.filled.Description
@@ -63,6 +65,7 @@ import androidx.compose.material.icons.filled.Share
 import androidx.compose.material.icons.filled.Shield
 import androidx.compose.material.icons.filled.TravelExplore
 import androidx.compose.material.icons.filled.Verified
+import androidx.compose.material.icons.filled.ZoomIn
 import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.CircularProgressIndicator
 import androidx.compose.material3.HorizontalDivider
@@ -106,12 +109,17 @@ import com.example.data.ai.referee.RefereeCoverageMetrics
 import com.example.data.ai.referee.RefereeDecision
 import com.example.data.ai.referee.ServerAttestation
 import com.example.data.ai.referee.TamperEvidentAuditLog
+import com.example.data.model.FindingRebuttalItem
+import com.example.data.model.FindingResolutionStatus
 import com.example.data.model.FindingStatus
 import com.example.data.model.LedgerLoadState
 import com.example.data.model.PaperReview
 import com.example.data.model.PaperReviewRubric
 import com.example.data.model.ReviewFinding
+import com.example.data.model.RevisionDiffReport
 import com.example.data.model.ScoreStatus
+import com.example.data.repository.AdjudicationAuditEventItem
+import com.example.data.repository.RedactedAdjudicationSummary
 import com.example.ui.components.EditorialMetricPill
 import com.example.ui.components.IosCredibilityArcGauge
 import com.example.ui.components.IosGroupedCard
@@ -126,6 +134,9 @@ import com.example.ui.components.IosSubTabBar
 import com.example.ui.components.IosSubTabEntry
 import com.example.ui.components.LocalNeumorphicPalette
 import com.example.ui.components.NeuStackedLedgerBar
+import com.example.ui.components.PdfPageInspectorModal
+import com.example.ui.components.RebuttalChecklistSection
+import com.example.ui.components.RevisionDiffComparisonModal
 import com.example.ui.components.SquircleShape
 import com.example.ui.components.neuRaised
 import com.example.ui.components.neuRecessed
@@ -136,6 +147,7 @@ import com.example.ui.theme.CupertinoIndigo
 import com.example.ui.theme.CupertinoRed
 import com.example.ui.theme.JetBrainsMonoFamily
 import com.example.ui.theme.PlayfairDisplayFamily
+import com.example.ui.viewmodel.AttestationKeyringUiState
 import com.example.ui.viewmodel.FollowUpQaState
 import com.example.ui.viewmodel.RefereeChatMessageUi
 import com.example.ui.viewmodel.RefereeChatUiState
@@ -146,6 +158,7 @@ import com.example.util.PdfExportScope
 import com.example.util.PdfReportExporter
 import com.example.util.ReportBlock
 import com.example.util.SeverityLevel
+import java.io.File
 import java.util.Locale
 import kotlinx.coroutines.launch
 
@@ -175,7 +188,20 @@ fun OutputTabScreen(
   onRunGoogleSearchVerification: (PaperReview) -> Unit = {},
   isRetryingHydration: Boolean = false,
   onRetryHydration: (PaperReview) -> Unit = {},
-  onRequestServerRevalidation: ((PaperReview) -> Unit)? = null
+  onRequestServerRevalidation: ((PaperReview) -> Unit)? = null,
+  pdfSourceFile: File? = null,
+  rebuttals: List<FindingRebuttalItem> = emptyList(),
+  aiDraftingFindingIds: Set<String> = emptySet(),
+  attestationKeyringState: AttestationKeyringUiState = AttestationKeyringUiState(),
+  attestationRefreshEpoch: Int = 0,
+  redactedAdjudications: List<RedactedAdjudicationSummary> = emptyList(),
+  adjudicationAuditEvents: List<AdjudicationAuditEventItem> = emptyList(),
+  activeRevisionDiff: RevisionDiffReport? = null,
+  onRefreshAttestationKeyring: () -> Unit = {},
+  onUpdateFindingRebuttal: (PaperReview, FindingRebuttalItem) -> Unit = { _, _ -> },
+  onAiDraftFindingRebuttal: (PaperReview, ReviewFinding) -> Unit = { _, _ -> },
+  onOpenRevisionDiff: (PaperReview, String?) -> Unit = { _, _ -> },
+  onDismissRevisionDiff: () -> Unit = {}
 ) {
   val activeReview = review ?: allReviews.firstOrNull()
   var emptyModeTab by rememberSaveable { mutableIntStateOf(0) }
@@ -279,7 +305,20 @@ fun OutputTabScreen(
     onRunGoogleSearchVerification = { onRunGoogleSearchVerification(activeReview) },
     isRetryingHydration = isRetryingHydration,
     onRetryHydration = { onRetryHydration(activeReview) },
-    onRequestServerRevalidation = onRequestServerRevalidation?.let { cb -> { cb(activeReview) } }
+    onRequestServerRevalidation = onRequestServerRevalidation?.let { cb -> { cb(activeReview) } },
+    pdfSourceFile = pdfSourceFile,
+    rebuttals = rebuttals,
+    aiDraftingFindingIds = aiDraftingFindingIds,
+    attestationKeyringState = attestationKeyringState,
+    attestationRefreshEpoch = attestationRefreshEpoch,
+    redactedAdjudications = redactedAdjudications,
+    adjudicationAuditEvents = adjudicationAuditEvents,
+    activeRevisionDiff = activeRevisionDiff,
+    onRefreshAttestationKeyring = onRefreshAttestationKeyring,
+    onUpdateFindingRebuttal = { item -> onUpdateFindingRebuttal(activeReview, item) },
+    onAiDraftFindingRebuttal = { finding -> onAiDraftFindingRebuttal(activeReview, finding) },
+    onOpenRevisionDiff = { priorId -> onOpenRevisionDiff(activeReview, priorId) },
+    onDismissRevisionDiff = onDismissRevisionDiff
   )
 }
 
@@ -308,7 +347,20 @@ fun DossierDetailView(
   onRunGoogleSearchVerification: () -> Unit = {},
   isRetryingHydration: Boolean = false,
   onRetryHydration: () -> Unit = {},
-  onRequestServerRevalidation: (() -> Unit)? = null
+  onRequestServerRevalidation: (() -> Unit)? = null,
+  pdfSourceFile: File? = null,
+  rebuttals: List<FindingRebuttalItem> = emptyList(),
+  aiDraftingFindingIds: Set<String> = emptySet(),
+  attestationKeyringState: AttestationKeyringUiState = AttestationKeyringUiState(),
+  attestationRefreshEpoch: Int = 0,
+  redactedAdjudications: List<RedactedAdjudicationSummary> = emptyList(),
+  adjudicationAuditEvents: List<AdjudicationAuditEventItem> = emptyList(),
+  activeRevisionDiff: RevisionDiffReport? = null,
+  onRefreshAttestationKeyring: () -> Unit = {},
+  onUpdateFindingRebuttal: (FindingRebuttalItem) -> Unit = {},
+  onAiDraftFindingRebuttal: (ReviewFinding) -> Unit = {},
+  onOpenRevisionDiff: (String?) -> Unit = {},
+  onDismissRevisionDiff: () -> Unit = {}
 ) {
   BackHandler { onBackToAnalyze() }
 
@@ -365,6 +417,13 @@ fun DossierDetailView(
     )
   }
 
+  if (activeRevisionDiff != null) {
+    RevisionDiffComparisonModal(
+      report = activeRevisionDiff,
+      onDismiss = onDismissRevisionDiff
+    )
+  }
+
   val tabRubric = remember(
     review.id,
     review.credibilityScore,
@@ -379,11 +438,26 @@ fun DossierDetailView(
   ) {
     review.toRubric()
   }
+  val structuredFindingsForTabs = remember(review.id, review.structuredFindingsJson) {
+    review.parsedFindings()
+  }
+  val addressedRebuttalsCount = remember(structuredFindingsForTabs, rebuttals) {
+    val byId = rebuttals.associateBy { it.findingId }
+    structuredFindingsForTabs.count { f ->
+      val st = byId[f.id]?.resolutionStatus
+      st == FindingResolutionStatus.ADDRESSED_IN_REVISION || st == FindingResolutionStatus.REBUTTAL_DRAFTED
+    }
+  }
   val sectionTabs = listOf(
     IosSubTabEntry("Rubric", Icons.Default.Gavel, if (!tabRubric.isAssessed) "N/A" else "${tabRubric.overallCredibilityScore}%"),
     IosSubTabEntry("Red/Blue", Icons.Default.Security, "01a–03c"),
     IosSubTabEntry("Quant", Icons.Default.Functions, "01e/02a"),
     IosSubTabEntry("Editor", Icons.Default.EditNote, "08b/09c"),
+    IosSubTabEntry(
+      "Rebuttal",
+      Icons.Default.Checklist,
+      if (structuredFindingsForTabs.isNotEmpty()) "$addressedRebuttalsCount/${structuredFindingsForTabs.size}" else "0"
+    ),
     IosSubTabEntry(
       "Chat",
       Icons.Default.Forum,
@@ -697,7 +771,8 @@ fun DossierDetailView(
           review.refereeDecision,
           review.verdict,
           review.validationStatus,
-          review.schemaVersion
+          review.schemaVersion,
+          attestationRefreshEpoch
         ) {
           ServerAttestation.evaluateVerificationStateForReview(review)
         }
@@ -858,6 +933,109 @@ fun DossierDetailView(
                 color = MaterialTheme.colorScheme.onSurface
               )
             }
+          }
+        }
+
+        // Dynamic Keyring Refresh, Server Revalidation & Revision Comparison Action Row
+        FlowRow(
+          modifier = Modifier
+            .fillMaxWidth()
+            .padding(top = 6.dp),
+          horizontalArrangement = Arrangement.spacedBy(6.dp),
+          verticalArrangement = Arrangement.spacedBy(6.dp)
+        ) {
+          val actionShape = SquircleShape(cornerRadius = 7.dp, smoothing = 0.86f)
+          Box(
+            contentAlignment = Alignment.Center,
+            modifier = Modifier
+              .heightIn(min = 48.dp)
+              .clip(actionShape)
+              .background(CupertinoIndigo.copy(alpha = 0.10f))
+              .border(0.6.dp, CupertinoIndigo.copy(alpha = 0.32f), actionShape)
+              .clickable(enabled = !attestationKeyringState.isRefreshing) { onRefreshAttestationKeyring() }
+              .padding(horizontal = 10.dp, vertical = 6.dp)
+              .testTag("refresh_attestation_keyring_button")
+          ) {
+            Text(
+              text = if (attestationKeyringState.isRefreshing) {
+                "Refreshing Keyring..."
+              } else if (attestationKeyringState.manifestVersion > 0) {
+                "Keyring v${attestationKeyringState.manifestVersion} ↻"
+              } else {
+                "Refresh Keyring ↻"
+              },
+              style = MaterialTheme.typography.labelSmall,
+              fontFamily = JetBrainsMonoFamily,
+              fontWeight = FontWeight.Bold,
+              color = CupertinoIndigo
+            )
+          }
+
+          if (onRequestServerRevalidation != null &&
+            attestationResult.state == AttestationVerificationState.UNVERIFIED_OR_PROVISIONAL
+          ) {
+            Box(
+              contentAlignment = Alignment.Center,
+              modifier = Modifier
+                .heightIn(min = 48.dp)
+                .clip(actionShape)
+                .background(CupertinoGreen.copy(alpha = 0.10f))
+                .border(0.6.dp, CupertinoGreen.copy(alpha = 0.35f), actionShape)
+                .clickable { onRequestServerRevalidation() }
+                .padding(horizontal = 10.dp, vertical = 6.dp)
+                .testTag("revalidate_attestation_action_button")
+            ) {
+              Text(
+                text = "Attest on Server ↗",
+                style = MaterialTheme.typography.labelSmall,
+                fontFamily = JetBrainsMonoFamily,
+                fontWeight = FontWeight.Bold,
+                color = CupertinoGreen
+              )
+            }
+          }
+
+          val hasPriorVersion = review.supersedesReviewId.isNotBlank() ||
+            recentReviews.any { it.id != review.id && it.id.isNotBlank() }
+          if (hasPriorVersion) {
+            Box(
+              contentAlignment = Alignment.Center,
+              modifier = Modifier
+                .heightIn(min = 48.dp)
+                .clip(actionShape)
+                .background(CupertinoBlue.copy(alpha = 0.12f))
+                .border(0.6.dp, CupertinoBlue.copy(alpha = 0.38f), actionShape)
+                .clickable { onOpenRevisionDiff(review.supersedesReviewId.ifBlank { null }) }
+                .padding(horizontal = 10.dp, vertical = 6.dp)
+                .testTag("compare_revision_diff_button")
+            ) {
+              Row(
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.spacedBy(5.dp)
+              ) {
+                Icon(
+                  imageVector = Icons.Default.CompareArrows,
+                  contentDescription = null,
+                  tint = CupertinoBlue,
+                  modifier = Modifier.size(14.dp)
+                )
+                Text(
+                  text = "Compare v1 → v${review.revisionNumber}",
+                  style = MaterialTheme.typography.labelSmall,
+                  fontFamily = JetBrainsMonoFamily,
+                  fontWeight = FontWeight.Bold,
+                  color = CupertinoBlue
+                )
+              }
+            }
+          }
+
+          if (review.supplementSha256.isNotBlank()) {
+            EditorialMetricPill(
+              label = "SUPPLEMENT",
+              value = review.supplementFileName.ifBlank { "ATTACHED" }.take(20),
+              accentColor = CupertinoBlue
+            )
           }
         }
 
@@ -1154,6 +1332,68 @@ fun DossierDetailView(
           }
         }
 
+        if (redactedAdjudications.isNotEmpty() || adjudicationAuditEvents.isNotEmpty()) {
+          Spacer(modifier = Modifier.height(6.dp))
+          var showAdjudicationTimeline by rememberSaveable(review.id) { mutableStateOf(false) }
+          val adjShape = SquircleShape(cornerRadius = 8.dp, smoothing = 0.88f)
+          Column(
+            modifier = Modifier
+              .fillMaxWidth()
+              .clip(adjShape)
+              .background(CupertinoGreen.copy(alpha = 0.07f))
+              .border(0.6.dp, CupertinoGreen.copy(alpha = 0.30f), adjShape)
+              .padding(horizontal = 10.dp, vertical = 7.dp)
+              .testTag("blinded_adjudication_timeline_card"),
+            verticalArrangement = Arrangement.spacedBy(4.dp)
+          ) {
+            Row(
+              modifier = Modifier
+                .fillMaxWidth()
+                .heightIn(min = 48.dp)
+                .clickable { showAdjudicationTimeline = !showAdjudicationTimeline }
+                .testTag("toggle_blinded_adjudication_button"),
+              horizontalArrangement = Arrangement.SpaceBetween,
+              verticalAlignment = Alignment.CenterVertically
+            ) {
+              Text(
+                text = "BLINDED ADJUDICATION & AUDIT (${redactedAdjudications.size} • ${adjudicationAuditEvents.size} events)",
+                style = MaterialTheme.typography.labelSmall,
+                fontFamily = JetBrainsMonoFamily,
+                fontSize = 9.sp,
+                fontWeight = FontWeight.Bold,
+                color = CupertinoGreen,
+                modifier = Modifier.weight(1f)
+              )
+              Text(
+                text = if (showAdjudicationTimeline) "Hide ▲" else "Inspect ▼",
+                style = MaterialTheme.typography.labelSmall,
+                fontWeight = FontWeight.Bold,
+                color = CupertinoBlue
+              )
+            }
+            if (showAdjudicationTimeline) {
+              redactedAdjudications.forEach { adj ->
+                Text(
+                  text = "• ${adj.status} → ${adj.promotedEvidenceState} (v${adj.revisionVersion}) • ${adj.primaryReviewerPseudonym}" +
+                    if (adj.redactedRationale.isNotBlank()) " — ${adj.redactedRationale}" else "",
+                  style = MaterialTheme.typography.labelSmall,
+                  fontSize = 10.sp,
+                  color = MaterialTheme.colorScheme.onSurface
+                )
+              }
+              adjudicationAuditEvents.take(8).forEach { ev ->
+                Text(
+                  text = "• [${ev.eventType}] ${ev.findingId.ifBlank { "dossier" }}: ${ev.outcome} ${ev.detail}".trim(),
+                  style = MaterialTheme.typography.labelSmall,
+                  fontFamily = JetBrainsMonoFamily,
+                  fontSize = 9.5.sp,
+                  color = MaterialTheme.colorScheme.onSurfaceVariant
+                )
+              }
+            }
+          }
+        }
+
         if (review.coverageDisclosure.contains("Quantitative Coverage Partial", ignoreCase = true) ||
           review.coverageDisclosure.contains("omitted by cap", ignoreCase = true)
         ) {
@@ -1273,14 +1513,14 @@ fun DossierDetailView(
         Spacer(modifier = Modifier.height(8.dp))
 
         // 4-Phase 30-Stage Pipeline Architecture Ribbon
-        Row(
+        FlowRow(
           modifier = Modifier
             .fillMaxWidth()
             .clip(SquircleShape(cornerRadius = 8.dp, smoothing = 0.88f))
             .background(MaterialTheme.colorScheme.surfaceVariant.copy(alpha = 0.35f))
             .padding(horizontal = 9.dp, vertical = 5.dp),
           horizontalArrangement = Arrangement.SpaceBetween,
-          verticalAlignment = Alignment.CenterVertically
+          verticalArrangement = Arrangement.spacedBy(4.dp)
         ) {
           listOf(
             "I. DECONSTRUCT" to CupertinoBlue,
@@ -1663,14 +1903,6 @@ fun DossierDetailView(
                       )
                     }
                   }
-                  Spacer(modifier = Modifier.height(6.dp))
-                  Text(
-                    text = "CODE REPRODUCIBILITY: ${codeState.replace('_', ' ')}",
-                    style = MaterialTheme.typography.labelSmall,
-                    fontFamily = JetBrainsMonoFamily,
-                    fontWeight = FontWeight.Bold,
-                    color = CupertinoIndigo
-                  )
                   if (review.seniorClinicianSummary.isNotBlank()) {
                     Spacer(modifier = Modifier.height(6.dp))
                     Text(
@@ -1696,48 +1928,53 @@ fun DossierDetailView(
               if (structuredFindings.isNotEmpty()) {
                 EvidenceLedgerCard(
                   findings = structuredFindings,
+                  pdfFile = pdfSourceFile,
+                  documentTitle = DossierFormattingEngine.normalizeTitle(review.title),
                   textScale = reportTextScale
                 )
+              } else {
+                IosGroupedCard(
+                  header = "Source-Anchored Evidence Ledger (0 Findings)",
+                  modifier = Modifier.testTag("evidence_ledger_card")
+                ) {
+                  val resolvedStatusForLedger = PaperReviewRubric.resolveScoreStatus(review)
+                  Text(
+                    text = if (resolvedStatusForLedger == ScoreStatus.NOT_ASSESSED) {
+                      "Evidence ledger extraction was paused because manuscript readiness checks blocked full scoring. Re-run with full readable text or supplemental files to populate claim anchors."
+                    } else {
+                      "No discrete claim-level discrepancies were isolated in the structured findings ledger for this screening pass. Review the Quantitative and Verification tabs for full gate diagnostics."
+                    },
+                    style = MaterialTheme.typography.bodySmall,
+                    color = MaterialTheme.colorScheme.onSurfaceVariant
+                  )
+                }
               }
             }
           }
           1 -> {
             item {
+              val summaryBody = remember(review.id, review.abstractSummary, review.researchQuestion, review.keyMethodology, review.coreContributions, review.seniorClinicianSummary) {
+                buildSummaryAndRqFallback(review)
+              }
               DossierSectionCard(
                 stageNumber = "STAGE 00a–00c",
                 title = "Executive Summary, Research Question & Contributions",
                 badgeColor = CupertinoBlue,
-                body = buildString {
-                  if (review.abstractSummary.isNotBlank()) {
-                    appendLine("Executive Assessment: ${review.abstractSummary.trim()}")
-                  }
-                  if (review.researchQuestion.isNotBlank()) {
-                    appendLine()
-                    appendLine("[STAGE 00b — RESEARCH QUESTION]")
-                    appendLine(review.researchQuestion.trim())
-                  }
-                  if (review.keyMethodology.isNotBlank()) {
-                    appendLine()
-                    appendLine("[STAGE 00b — KEY METHODOLOGY]")
-                    appendLine(review.keyMethodology.trim())
-                  }
-                  if (review.coreContributions.isNotBlank()) {
-                    appendLine()
-                    appendLine("[STAGE 00c — CLAIMED CONTRIBUTIONS]")
-                    appendLine(review.coreContributions.trim())
-                  }
-                }.trim(),
+                body = summaryBody,
                 textScale = reportTextScale
               )
             }
           }
           2 -> {
             item {
+              val editorMemoBody = remember(review.id, review.editorNote, review.verdict, review.seniorClinicianSummary, structuredFindingsForTabs) {
+                buildEditorMemoFallback(review, structuredFindingsForTabs)
+              }
               DossierSectionCard(
                 stageNumber = "STAGE 04a–08b",
                 title = "Senior Editor Verdict & Decision Memo",
                 badgeColor = CupertinoIndigo,
-                body = review.editorNote,
+                body = editorMemoBody,
                 textScale = reportTextScale
               )
             }
@@ -1772,22 +2009,28 @@ fun DossierDetailView(
         when (redBlueSubSegment) {
           0 -> {
             item {
+              val redTeamBody = remember(review.id, review.redTeamCritique, structuredFindingsForTabs) {
+                buildRedTeamFallback(review, structuredFindingsForTabs)
+              }
               DossierSectionCard(
                 stageNumber = "STAGE 01a–01g • RED TEAM",
                 title = "Adversarial Breaker / Butcher / Shredder / Void Critique",
                 badgeColor = CupertinoRed,
-                body = review.redTeamCritique,
+                body = redTeamBody,
                 textScale = reportTextScale
               )
             }
           }
           1 -> {
             item {
+              val blueTeamBody = remember(review.id, review.blueTeamVerification, structuredFindingsForTabs) {
+                buildBlueTeamFallback(review, structuredFindingsForTabs)
+              }
               DossierSectionCard(
                 stageNumber = "STAGE 02c–03c • BLUE TEAM & CHECKER",
                 title = "Verification Cascade, Rebuttal Defense & Verified List v2",
                 badgeColor = CupertinoGreen,
-                body = review.blueTeamVerification,
+                body = blueTeamBody,
                 textScale = reportTextScale
               )
             }
@@ -1819,22 +2062,28 @@ fun DossierDetailView(
         when (mathCodeSubSegment) {
           0 -> {
             item {
+              val quantBody = remember(review.id, review.mathAuditReport, review.coverageDisclosure, review.medicalAuditDossierJson) {
+                buildQuantAuditFallback(review, structuredFindingsForTabs)
+              }
               DossierSectionCard(
                 stageNumber = "STAGE 01e–01fd & 02a • QUANTITATIVE AUDIT",
                 title = "Quantitative, Statistical & Mathematical Audit",
                 badgeColor = CupertinoIndigo,
-                body = review.mathAuditReport,
+                body = quantBody,
                 textScale = reportTextScale
               )
             }
           }
           1 -> {
             item {
+              val codeBody = remember(review.id, review.codeAuditReport, review.codeReproducibilityState, review.medicalAuditDossierJson) {
+                buildCodeReproFallback(review)
+              }
               DossierSectionCard(
                 stageNumber = "STAGE 01i–01n • CODE & LEAKAGE",
                 title = "Reproducibility, Data Leakage & GRIM Statistics",
                 badgeColor = CupertinoAmber,
-                body = review.codeAuditReport,
+                body = codeBody,
                 textScale = reportTextScale
               )
             }
@@ -1856,22 +2105,28 @@ fun DossierDetailView(
         when (editorCopySubSegment) {
           0 -> {
             item {
+              val copyeditBody = remember(review.id, review.copyeditSuggestions, review.clarityJustification, structuredFindingsForTabs) {
+                buildCopyeditFallback(review, structuredFindingsForTabs)
+              }
               DossierSectionCard(
                 stageNumber = "STAGE 08a–09c • PHD-SKILLS",
                 title = "Academic Copyedit, De-Fluffing & Revision Actions",
                 badgeColor = CupertinoBlue,
-                body = review.copyeditSuggestions,
+                body = copyeditBody,
                 textScale = reportTextScale
               )
             }
           }
           1 -> {
             item {
+              val questionsBody = remember(review.id, review.reviewerQuestions, review.abstentionSummaryJson, structuredFindingsForTabs) {
+                buildReviewerQuestionsFallback(review, structuredFindingsForTabs)
+              }
               DossierSectionCard(
                 stageNumber = "REFEREE INTERROGATION",
                 title = "Mandatory Questions for the Authors",
                 badgeColor = CupertinoIndigo,
-                body = review.reviewerQuestions.ifBlank { "No additional author interrogation questions recorded." },
+                body = questionsBody,
                 textScale = reportTextScale
               )
             }
@@ -1880,6 +2135,19 @@ fun DossierDetailView(
       }
 
       4 -> {
+        item {
+          RebuttalChecklistSection(
+            review = review,
+            findings = structuredFindingsForTabs,
+            rebuttals = rebuttals,
+            aiDraftingFindingIds = aiDraftingFindingIds,
+            onUpdateRebuttal = onUpdateFindingRebuttal,
+            onAiDraftRebuttal = onAiDraftFindingRebuttal
+          )
+        }
+      }
+
+      5 -> {
         item {
           MultiTurnGeminiChatbotCard(
             chatState = refereeChatState,
@@ -1899,7 +2167,7 @@ fun DossierDetailView(
         }
       }
 
-      5 -> {
+      6 -> {
         item {
           PdfAndOfflineExportCard(
             review = review,
@@ -2438,9 +2706,11 @@ private fun ChatTurnBubble(
         style = MaterialTheme.typography.labelSmall,
         fontFamily = JetBrainsMonoFamily,
         fontWeight = FontWeight.Bold,
-        color = if (isUser) CupertinoBlue else CupertinoIndigo
+        color = if (isUser) CupertinoBlue else CupertinoIndigo,
+        modifier = Modifier.weight(1f)
       )
       if (isStreaming) {
+        Spacer(modifier = Modifier.width(8.dp))
         CircularProgressIndicator(
           modifier = Modifier.size(14.dp),
           strokeWidth = 2.dp,
@@ -2610,6 +2880,7 @@ private fun IosScorePill(
   }
 }
 
+@OptIn(ExperimentalLayoutApi::class)
 @Composable
 private fun RefereeDimensionBreakdownCard(review: PaperReview) {
   val rubric = remember(
@@ -2632,20 +2903,20 @@ private fun RefereeDimensionBreakdownCard(review: PaperReview) {
   IosGroupedCard(
     header = "Structured Appraisal Rubric (6-Axis Weighted Composite)"
   ) {
-    Row(
+    val rubricStatusLabel = when {
+      rubric.isAssessed && resolvedScoreStatus == ScoreStatus.CLIENT_DRAFT ->
+        "CLIENT DRAFT ${rubric.overallCredibilityScore}/100"
+      rubric.isAssessed && resolvedScoreStatus.isProvisionalOrDraft() ->
+        "AI PROVISIONAL ${rubric.overallCredibilityScore}/100"
+      rubric.isAssessed -> "WEIGHTED ${rubric.overallCredibilityScore}/100"
+      resolvedScoreStatus == ScoreStatus.SCREENING_SIGNAL -> "SCREENING SIGNAL (SCORE WITHHELD)"
+      else -> "NOT ASSESSED (READINESS BLOCKED)"
+    }
+    FlowRow(
       modifier = Modifier.fillMaxWidth(),
       horizontalArrangement = Arrangement.SpaceBetween,
-      verticalAlignment = Alignment.CenterVertically
+      verticalArrangement = Arrangement.spacedBy(6.dp)
     ) {
-      val rubricStatusLabel = when {
-        rubric.isAssessed && resolvedScoreStatus == ScoreStatus.CLIENT_DRAFT ->
-          "CLIENT DRAFT ${rubric.overallCredibilityScore}/100"
-        rubric.isAssessed && resolvedScoreStatus.isProvisionalOrDraft() ->
-          "AI PROVISIONAL ${rubric.overallCredibilityScore}/100"
-        rubric.isAssessed -> "WEIGHTED ${rubric.overallCredibilityScore}/100"
-        resolvedScoreStatus == ScoreStatus.SCREENING_SIGNAL -> "SCREENING SIGNAL (SCORE WITHHELD)"
-        else -> "NOT ASSESSED (READINESS BLOCKED)"
-      }
       Text(
         text = rubricStatusLabel,
         style = MaterialTheme.typography.labelSmall,
@@ -2653,11 +2924,14 @@ private fun RefereeDimensionBreakdownCard(review: PaperReview) {
         fontWeight = FontWeight.Bold,
         color = if (rubric.isAssessed) CupertinoBlue else CupertinoAmber,
         modifier = Modifier
-          .weight(1f)
+          .align(Alignment.CenterVertically)
+          .padding(end = 8.dp)
           .testTag("rubric_score_status_label")
       )
-      Spacer(modifier = Modifier.width(8.dp))
-      Row(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+      Row(
+        modifier = Modifier.align(Alignment.CenterVertically),
+        horizontalArrangement = Arrangement.spacedBy(6.dp)
+      ) {
         Box(
           modifier = Modifier
             .clip(SquircleShape(cornerRadius = 6.dp, smoothing = 0.88f))
@@ -2795,6 +3069,7 @@ private fun RefereeDimensionBreakdownCard(review: PaperReview) {
   }
 }
 
+@OptIn(ExperimentalLayoutApi::class)
 @Composable
 private fun DossierSectionCard(
   stageNumber: String,
@@ -2808,6 +3083,13 @@ private fun DossierSectionCard(
   val parsedBlocks = remember(body) {
     DossierFormattingEngine.parseStructuredBlocks(body, stripInternalTags = true)
   }
+  val unstrippedProseFallback = remember(body, parsedBlocks) {
+    if (parsedBlocks.isEmpty() && body.isNotBlank()) {
+      DossierFormattingEngine.cleanAcademicProse(body, stripInternalTags = false)
+    } else {
+      ""
+    }
+  }
 
   IosGroupedCard {
     Row(
@@ -2818,6 +3100,7 @@ private fun DossierSectionCard(
       val badgeShape = SquircleShape(cornerRadius = 6.dp, smoothing = 0.88f)
       Box(
         modifier = Modifier
+          .weight(1f, fill = false)
           .clip(badgeShape)
           .background(badgeColor.copy(alpha = 0.14f))
           .border(0.6.dp, badgeColor.copy(alpha = 0.30f), badgeShape)
@@ -2831,6 +3114,8 @@ private fun DossierSectionCard(
           color = badgeColor
         )
       }
+
+      Spacer(modifier = Modifier.width(6.dp))
 
       IconButton(
         onClick = {
@@ -2872,23 +3157,50 @@ private fun DossierSectionCard(
         ),
         color = MaterialTheme.colorScheme.onSurface
       )
-    } else if (parsedBlocks.isEmpty()) {
-      Text(
-        text = "No findings recorded for this stage.",
-        style = MaterialTheme.typography.bodyMedium,
-        color = MaterialTheme.colorScheme.onSurfaceVariant
-      )
-    } else {
+    } else if (parsedBlocks.isNotEmpty()) {
       StructuredReportBlocksColumn(
         blocks = parsedBlocks,
         textScale = textScale
       )
+    } else if (unstrippedProseFallback.isNotBlank()) {
+      Text(
+        text = unstrippedProseFallback,
+        style = MaterialTheme.typography.bodyMedium.copy(
+          fontSize = (14.2f * textScale).sp,
+          lineHeight = (21.5f * textScale).sp
+        ),
+        color = MaterialTheme.colorScheme.onSurface
+      )
+    } else {
+      val infoShape = SquircleShape(cornerRadius = 9.dp, smoothing = 0.88f)
+      Row(
+        modifier = Modifier
+          .fillMaxWidth()
+          .clip(infoShape)
+          .background(MaterialTheme.colorScheme.surfaceVariant.copy(alpha = 0.45f))
+          .padding(horizontal = 12.dp, vertical = 10.dp),
+        horizontalArrangement = Arrangement.spacedBy(8.dp),
+        verticalAlignment = Alignment.CenterVertically
+      ) {
+        Icon(
+          imageVector = Icons.Default.Checklist,
+          contentDescription = null,
+          tint = badgeColor,
+          modifier = Modifier.size(18.dp)
+        )
+        Text(
+          text = "No stage-specific remarks were recorded in this section. Inspect the Rubric Scorecard, Evidence Ledger, or Rebuttal Checklist for active findings.",
+          style = MaterialTheme.typography.bodySmall,
+          color = MaterialTheme.colorScheme.onSurfaceVariant
+        )
+      }
     }
   }
 }
 
+@OptIn(ExperimentalLayoutApi::class)
 @Composable
-private fun StructuredReportBlocksColumn(
+internal fun StructuredReportBlocksColumn(
   blocks: List<ReportBlock>,
   textScale: Float
 ) {
@@ -3063,20 +3375,21 @@ private fun StructuredReportBlocksColumn(
 
         is ReportBlock.AuditTable -> {
           val tableShape = SquircleShape(cornerRadius = 10.dp, smoothing = 0.88f)
+          val checkCount = block.rows.size
           Column(
             modifier = Modifier
               .fillMaxWidth()
               .clip(tableShape)
               .border(0.75.dp, MaterialTheme.colorScheme.outlineVariant.copy(alpha = 0.5f), tableShape)
           ) {
-            // Compact table header strip
-            Row(
+            // Wrap-safe table header strip
+            FlowRow(
               modifier = Modifier
                 .fillMaxWidth()
                 .background(CupertinoIndigo.copy(alpha = 0.12f))
                 .padding(horizontal = 10.dp, vertical = 7.dp),
               horizontalArrangement = Arrangement.SpaceBetween,
-              verticalAlignment = Alignment.CenterVertically
+              verticalArrangement = Arrangement.spacedBy(3.dp)
             ) {
               Text(
                 text = block.headers.joinToString(" • ").uppercase(Locale.US),
@@ -3085,13 +3398,12 @@ private fun StructuredReportBlocksColumn(
                 fontSize = (9.5f * textScale).sp,
                 fontWeight = FontWeight.Bold,
                 color = CupertinoIndigo,
-                modifier = Modifier.weight(1f),
-                maxLines = 1,
-                overflow = TextOverflow.Ellipsis
+                maxLines = 2,
+                overflow = TextOverflow.Ellipsis,
+                modifier = Modifier.padding(end = 8.dp)
               )
-              Spacer(modifier = Modifier.width(8.dp))
               Text(
-                text = "${block.rows.size} DIAGNOSTIC CHECKS",
+                text = "$checkCount DIAGNOSTIC ${if (checkCount == 1) "CHECK" else "CHECKS"}",
                 style = MaterialTheme.typography.labelSmall,
                 fontFamily = JetBrainsMonoFamily,
                 fontSize = (9f * textScale).sp,
@@ -3102,31 +3414,47 @@ private fun StructuredReportBlocksColumn(
               )
             }
 
+            if (block.rows.isEmpty()) {
+              Text(
+                text = "No diagnostic rows recorded for this table.",
+                style = MaterialTheme.typography.bodySmall,
+                color = MaterialTheme.colorScheme.onSurfaceVariant,
+                modifier = Modifier.padding(horizontal = 11.dp, vertical = 9.dp)
+              )
+            }
+
             block.rows.forEachIndexed { rowIdx, cells ->
               if (rowIdx > 0) {
                 HorizontalDivider(color = MaterialTheme.colorScheme.outlineVariant.copy(alpha = 0.35f))
               }
-              val dimText = cells.getOrElse(0) { "" }
-              val evidenceText = if (cells.size >= 4) cells[1] else ""
-              val statusRaw = when {
-                cells.size >= 4 -> cells[2]
-                cells.size == 3 -> cells[1]
-                else -> ""
-              }.trim()
-              val statusUpper = statusRaw.uppercase(Locale.US)
-              val detailText = when {
-                cells.size >= 4 -> cells[3]
-                cells.size == 3 -> cells[2]
-                cells.size == 2 -> cells[1]
-                else -> ""
+              val resolved = remember(block.headers, cells) {
+                resolveAuditTableRow(block.headers, cells)
               }
+              val statusRaw = resolved.statusText
+              val statusUpper = statusRaw.uppercase(Locale.US)
               val badgeColor = when {
-                statusUpper == "PASS" || statusUpper.contains("LOW RISK") || statusUpper.contains("DIRECTLY APPLICABLE") -> CupertinoGreen
-                statusUpper in setOf("WARN", "MAJOR") || statusUpper.contains("CONCERNS") || statusUpper.contains("PARTIALLY") || statusUpper.contains("UNDETERMINED") -> CupertinoAmber
-                statusUpper in setOf("FAIL", "CRITICAL") || statusUpper.contains("HIGH RISK") -> CupertinoRed
+                statusUpper == "PASS" ||
+                  statusUpper.contains("LOW RISK") ||
+                  statusUpper.contains("DIRECTLY APPLICABLE") ||
+                  statusUpper.contains("REPORTED AND ADEQUATE") ||
+                  statusUpper.contains("ROBUST") ||
+                  statusUpper.contains("RECONSTRUCTED") -> CupertinoGreen
+                statusUpper in setOf("WARN", "MAJOR") ||
+                  statusUpper.contains("CONCERNS") ||
+                  statusUpper.contains("PARTIAL") ||
+                  statusUpper.contains("UNDETERMINED") ||
+                  statusUpper.contains("SENSITIVE") ||
+                  statusUpper.contains("NOT APPLICABLE") ||
+                  statusUpper.contains("INSUFFICIENT") ||
+                  statusUpper.contains("CAVEAT") -> CupertinoAmber
+                statusUpper in setOf("FAIL", "CRITICAL") ||
+                  statusUpper.contains("HIGH RISK") ||
+                  statusUpper.contains("FRAGILE") ||
+                  statusUpper.contains("NOT REPORTED") ||
+                  statusUpper.contains("DISCREPANCY") -> CupertinoRed
                 else -> CupertinoIndigo
               }
-              val isCompactPill = statusRaw.isNotBlank() && statusRaw.length <= 24
+              val showCompactStatusPill = statusRaw.isNotBlank() && statusRaw.length <= 38
               val rowBg = if (rowIdx % 2 == 0) {
                 MaterialTheme.colorScheme.surface
               } else {
@@ -3137,76 +3465,101 @@ private fun StructuredReportBlocksColumn(
                 modifier = Modifier
                   .fillMaxWidth()
                   .background(rowBg)
-                  .padding(horizontal = 11.dp, vertical = 8.dp),
-                verticalArrangement = Arrangement.spacedBy(3.5.dp)
+                  .padding(horizontal = 11.dp, vertical = 9.dp),
+                verticalArrangement = Arrangement.spacedBy(5.dp)
               ) {
-                Row(
-                  modifier = Modifier.fillMaxWidth(),
-                  horizontalArrangement = Arrangement.SpaceBetween,
-                  verticalAlignment = Alignment.CenterVertically
-                ) {
-                  Text(
-                    text = dimText,
-                    style = MaterialTheme.typography.labelMedium.copy(
-                      fontSize = (12.5f * textScale).sp
-                    ),
-                    fontWeight = FontWeight.Bold,
-                    color = MaterialTheme.colorScheme.onSurface,
-                    modifier = Modifier.weight(1f)
-                  )
-                  if (isCompactPill) {
-                    Spacer(modifier = Modifier.width(8.dp))
-                    val statusPill = SquircleShape(cornerRadius = 4.dp, smoothing = 0.88f)
-                    Box(
-                      modifier = Modifier
-                        .clip(statusPill)
-                        .background(badgeColor)
-                        .padding(horizontal = 7.dp, vertical = 2.dp)
-                    ) {
+                if (resolved.primaryTitle.isNotBlank() || showCompactStatusPill) {
+                  FlowRow(
+                    modifier = Modifier.fillMaxWidth(),
+                    horizontalArrangement = Arrangement.SpaceBetween,
+                    verticalArrangement = Arrangement.spacedBy(5.dp)
+                  ) {
+                    if (resolved.primaryTitle.isNotBlank()) {
                       Text(
-                        text = statusUpper,
+                        text = resolved.primaryTitle,
+                        style = MaterialTheme.typography.labelMedium.copy(
+                          fontSize = (12.8f * textScale).sp,
+                          lineHeight = (18f * textScale).sp
+                        ),
+                        fontWeight = FontWeight.Bold,
+                        color = MaterialTheme.colorScheme.onSurface,
+                        modifier = Modifier
+                          .align(Alignment.CenterVertically)
+                          .padding(end = 8.dp)
+                      )
+                    }
+                    if (showCompactStatusPill) {
+                      val statusPill = SquircleShape(cornerRadius = 5.dp, smoothing = 0.88f)
+                      Box(
+                        modifier = Modifier
+                          .align(Alignment.CenterVertically)
+                          .clip(statusPill)
+                          .background(badgeColor)
+                          .padding(horizontal = 7.dp, vertical = 3.dp)
+                      ) {
+                        Text(
+                          text = statusUpper,
+                          style = MaterialTheme.typography.labelSmall.copy(
+                            fontSize = (9.2f * textScale).sp,
+                            lineHeight = (13f * textScale).sp
+                          ),
+                          fontFamily = JetBrainsMonoFamily,
+                          fontWeight = FontWeight.Bold,
+                          color = Color.White,
+                          maxLines = 2,
+                          overflow = TextOverflow.Ellipsis
+                        )
+                      }
+                    }
+                  }
+                }
+
+                if (statusRaw.isNotBlank() && !showCompactStatusPill) {
+                  Column(verticalArrangement = Arrangement.spacedBy(1.5.dp)) {
+                    if (resolved.statusHeader.isNotBlank()) {
+                      Text(
+                        text = resolved.statusHeader.uppercase(Locale.US),
                         style = MaterialTheme.typography.labelSmall,
                         fontFamily = JetBrainsMonoFamily,
                         fontSize = (9f * textScale).sp,
                         fontWeight = FontWeight.Bold,
-                        color = Color.White,
-                        maxLines = 1,
-                        softWrap = false
+                        color = badgeColor
                       )
                     }
+                    Text(
+                      text = statusRaw,
+                      style = MaterialTheme.typography.labelMedium.copy(
+                        fontFamily = JetBrainsMonoFamily,
+                        fontSize = (10.8f * textScale).sp,
+                        lineHeight = (15.5f * textScale).sp
+                      ),
+                      fontWeight = FontWeight.SemiBold,
+                      color = badgeColor
+                    )
                   }
                 }
-                if (statusRaw.isNotBlank() && !isCompactPill) {
-                  Text(
-                    text = statusRaw,
-                    style = MaterialTheme.typography.labelSmall.copy(
-                      fontFamily = JetBrainsMonoFamily,
-                      fontSize = (10.5f * textScale).sp
-                    ),
-                    fontWeight = FontWeight.SemiBold,
-                    color = badgeColor
-                  )
-                }
-                if (evidenceText.isNotBlank()) {
-                  Text(
-                    text = evidenceText,
-                    style = MaterialTheme.typography.labelSmall.copy(
-                      fontFamily = JetBrainsMonoFamily,
-                      fontSize = (10.5f * textScale).sp,
-                      lineHeight = (15f * textScale).sp
-                    ),
-                    color = CupertinoBlue
-                  )
-                }
-                if (detailText.isNotBlank()) {
-                  Text(
-                    text = detailText,
-                    style = MaterialTheme.typography.bodySmall.copy(
-                      fontSize = (12.8f * textScale).sp,
-                      lineHeight = (18.5f * textScale).sp
-                    ),
-                    color = MaterialTheme.colorScheme.onSurface
-                  )
+
+                resolved.detailCells.forEach { detail ->
+                  Column(verticalArrangement = Arrangement.spacedBy(1.5.dp)) {
+                    if (detail.headerLabel.isNotBlank() && resolved.showHeaderLabels) {
+                      Text(
+                        text = detail.headerLabel.uppercase(Locale.US),
+                        style = MaterialTheme.typography.labelSmall,
+                        fontFamily = JetBrainsMonoFamily,
+                        fontSize = (8.8f * textScale).sp,
+                        fontWeight = FontWeight.Bold,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant
+                      )
+                    }
+                    Text(
+                      text = detail.valueText,
+                      style = MaterialTheme.typography.bodySmall.copy(
+                        fontSize = (12.6f * textScale).sp,
+                        lineHeight = (18.2f * textScale).sp
+                      ),
+                      color = if (detail.isHighlight) CupertinoBlue else MaterialTheme.colorScheme.onSurface
+                    )
+                  }
                 }
               }
             }
@@ -3272,10 +3625,13 @@ private fun AuthorRevisionNotesCard(
 @Composable
 private fun EvidenceLedgerCard(
   findings: List<ReviewFinding>,
+  pdfFile: File? = null,
+  documentTitle: String = "",
   textScale: Float = 1.0f
 ) {
   val context = LocalContext.current
   var inspectedFinding by remember { mutableStateOf<ReviewFinding?>(null) }
+  var zoomPdfRequest by remember { mutableStateOf<Pair<Int, ReviewFinding>?>(null) }
   var selectedLedgerFilter by remember { mutableIntStateOf(0) }
   val verifiedCount = findings.count { it.status == FindingStatus.VERIFIED }
   val partialCount = findings.count { it.status == FindingStatus.PARTIALLY_SUPPORTED }
@@ -3769,17 +4125,39 @@ private fun EvidenceLedgerCard(
         }
       },
       confirmButton = {
-        val primaryQuote = activeFinding.supportingEvidence.firstOrNull()?.exactQuote.orEmpty()
-        if (primaryQuote.isNotBlank()) {
-          TextButton(
-            onClick = {
-              val cm = context.getSystemService(Context.CLIPBOARD_SERVICE) as? ClipboardManager
-              cm?.setPrimaryClip(ClipData.newPlainText("Evidence Quote", primaryQuote))
-              Toast.makeText(context, "Evidence quote copied", Toast.LENGTH_SHORT).show()
-            },
-            modifier = Modifier.testTag("copy_evidence_anchor_quote_button")
-          ) {
-            Text("Copy Quote")
+        val primaryAnchor = activeFinding.supportingEvidence.firstOrNull()
+        val primaryQuote = primaryAnchor?.exactQuote.orEmpty()
+        Row(horizontalArrangement = Arrangement.spacedBy(4.dp)) {
+          val targetPage = (primaryAnchor?.pageNumber ?: 0).coerceAtLeast(1)
+          if (pdfFile != null && pdfFile.exists()) {
+            TextButton(
+              onClick = {
+                val req = targetPage to activeFinding
+                inspectedFinding = null
+                zoomPdfRequest = req
+              },
+              modifier = Modifier.testTag("open_visual_pdf_zoom_button")
+            ) {
+              Icon(
+                imageVector = Icons.Default.ZoomIn,
+                contentDescription = null,
+                modifier = Modifier.size(16.dp)
+              )
+              Spacer(modifier = Modifier.width(4.dp))
+              Text("Inspect Page $targetPage")
+            }
+          }
+          if (primaryQuote.isNotBlank()) {
+            TextButton(
+              onClick = {
+                val cm = context.getSystemService(Context.CLIPBOARD_SERVICE) as? ClipboardManager
+                cm?.setPrimaryClip(ClipData.newPlainText("Evidence Quote", primaryQuote))
+                Toast.makeText(context, "Evidence quote copied", Toast.LENGTH_SHORT).show()
+              },
+              modifier = Modifier.testTag("copy_evidence_anchor_quote_button")
+            ) {
+              Text("Copy Quote")
+            }
           }
         }
       },
@@ -3791,6 +4169,19 @@ private fun EvidenceLedgerCard(
           Text("Close")
         }
       }
+    )
+  }
+
+  val activeZoom = zoomPdfRequest
+  if (activeZoom != null && pdfFile != null && pdfFile.exists()) {
+    val anchor = activeZoom.second.supportingEvidence.firstOrNull()
+    PdfPageInspectorModal(
+      pdfFile = pdfFile,
+      initialPage = activeZoom.first,
+      documentTitle = documentTitle.ifBlank { activeZoom.second.title },
+      highlightQuote = anchor?.exactQuote.orEmpty(),
+      explicitBoundingBox = anchor?.boundingBox,
+      onDismiss = { zoomPdfRequest = null }
     )
   }
 }
@@ -3999,3 +4390,291 @@ private fun PlainTextExportCard(
     }
   }
 }
+
+internal data class ResolvedAuditTableCell(
+  val headerLabel: String,
+  val valueText: String,
+  val isHighlight: Boolean = false
+)
+
+internal data class ResolvedAuditTableRow(
+  val primaryTitle: String,
+  val statusHeader: String,
+  val statusText: String,
+  val detailCells: List<ResolvedAuditTableCell>,
+  val showHeaderLabels: Boolean
+)
+
+/**
+ * Resolves table cells using header semantics rather than brittle hardcoded column indices.
+ * Keeps `Extracted Identity` out of status pill slots, preserves all 4-6+ columns
+ * (such as "What Would Change the Conclusion?"), and avoids squeezing primary titles.
+ */
+internal fun resolveAuditTableRow(
+  headers: List<String>,
+  cells: List<String>
+): ResolvedAuditTableRow {
+  val primaryTitle = cells.getOrElse(0) { "" }.trim()
+  val normalizedHeaders = headers.map { it.trim().lowercase(Locale.US) }
+
+  fun isStatusHeader(h: String): Boolean =
+    h.contains("reporting status") ||
+      h.contains("status") ||
+      h.contains("headline survival") ||
+      h.contains("survival") ||
+      h.contains("judgment") ||
+      h.contains("verdict") ||
+      h.contains("classification") ||
+      h.contains("outcome") ||
+      h.contains("risk")
+
+  fun isCanonicalShortStatus(raw: String): Boolean {
+    val u = raw.trim().uppercase(Locale.US)
+    if (u.isBlank() || u.length > 36) return false
+    return u in setOf(
+      "PASS", "FAIL", "WARN", "CRITICAL", "MAJOR", "MINOR", "INFO",
+      "LOW RISK", "HIGH RISK", "SOME CONCERNS", "MODERATE",
+      "REPORTED AND ADEQUATE", "REPORTED WITH CAVEATS", "NOT REPORTED",
+      "INSUFFICIENT INFORMATION", "NOT APPLICABLE TO THIS STUDY DESIGN",
+      "CODE NOT SUPPLIED", "FRAGILE", "ROBUST"
+    )
+  }
+
+  val statusColIdx: Int? = (1 until cells.size).firstOrNull { idx ->
+    val h = normalizedHeaders.getOrNull(idx).orEmpty()
+    isStatusHeader(h) && cells[idx].isNotBlank()
+  } ?: (1 until cells.size).firstOrNull { idx ->
+    isCanonicalShortStatus(cells[idx])
+  }
+
+  val statusHeader = statusColIdx?.let { headers.getOrNull(it)?.trim().orEmpty() }.orEmpty()
+  val statusText = statusColIdx?.let { cells[it].trim() }.orEmpty()
+
+  val remaining = (1 until cells.size).mapNotNull { idx ->
+    if (idx == statusColIdx) return@mapNotNull null
+    val value = cells[idx].trim()
+    if (value.isBlank()) return@mapNotNull null
+    val header = headers.getOrNull(idx)?.trim().orEmpty()
+    val hLower = header.lowercase(Locale.US)
+    val isHighlight = hLower.contains("count") ||
+      hLower.contains("section") ||
+      hLower.contains("level") ||
+      hLower.contains("sensitivity")
+    ResolvedAuditTableCell(
+      headerLabel = header,
+      valueText = value,
+      isHighlight = isHighlight
+    )
+  }
+
+  val showLabels = cells.size >= 3
+  return ResolvedAuditTableRow(
+    primaryTitle = primaryTitle,
+    statusHeader = statusHeader,
+    statusText = statusText,
+    detailCells = remaining,
+    showHeaderLabels = showLabels
+  )
+}
+
+private fun buildSummaryAndRqFallback(review: PaperReview): String {
+  val base = buildString {
+    if (review.abstractSummary.isNotBlank()) {
+      appendLine("Executive Assessment: ${review.abstractSummary.trim()}")
+    } else if (review.seniorClinicianSummary.isNotBlank()) {
+      appendLine("Executive Assessment: ${review.seniorClinicianSummary.trim()}")
+    } else {
+      appendLine("Executive Assessment: Screening record for \"${DossierFormattingEngine.normalizeTitle(review.title)}\" (Verdict: ${review.verdict.replace('_', ' ')}).")
+    }
+    if (review.researchQuestion.isNotBlank()) {
+      appendLine()
+      appendLine("[STAGE 00b — RESEARCH QUESTION]")
+      appendLine(review.researchQuestion.trim())
+    }
+    if (review.keyMethodology.isNotBlank()) {
+      appendLine()
+      appendLine("[STAGE 00b — KEY METHODOLOGY]")
+      appendLine(review.keyMethodology.trim())
+    }
+    if (review.coreContributions.isNotBlank()) {
+      appendLine()
+      appendLine("[STAGE 00c — CLAIMED CONTRIBUTIONS]")
+      appendLine(review.coreContributions.trim())
+    } else if (review.coverageDisclosure.isNotBlank()) {
+      appendLine()
+      appendLine("[STAGE 00c — SCREENING COVERAGE DISCLOSURE]")
+      appendLine(review.coverageDisclosure.trim())
+    }
+  }.trim()
+  return base
+}
+
+private fun buildEditorMemoFallback(
+  review: PaperReview,
+  findings: List<ReviewFinding>
+): String {
+  if (review.editorNote.isNotBlank()) return review.editorNote
+  return buildString {
+    appendLine("Editorial Determination: ${review.verdict.replace('_', ' ')}")
+    if (review.seniorClinicianSummary.isNotBlank()) {
+      appendLine()
+      appendLine(review.seniorClinicianSummary.trim())
+    }
+    if (findings.isNotEmpty()) {
+      appendLine()
+      appendLine("[PRIORITIZED ACTION ITEMS]")
+      findings.take(6).forEachIndexed { i, f ->
+        val action = f.recommendedCorrection.ifBlank { f.allegation }
+        appendLine("${i + 1}. [${f.id}] ${f.title}: $action")
+      }
+    } else if (review.coverageDisclosure.isNotBlank()) {
+      appendLine()
+      appendLine(review.coverageDisclosure.trim())
+    }
+  }.trim()
+}
+
+private fun buildRedTeamFallback(
+  review: PaperReview,
+  findings: List<ReviewFinding>
+): String {
+  if (review.redTeamCritique.isNotBlank()) return review.redTeamCritique
+  return buildString {
+    if (findings.isNotEmpty()) {
+      findings.forEach { f ->
+        val sevTag = when (f.severity.uppercase(Locale.US)) {
+          "CRITICAL" -> "[CRITICAL]"
+          "MAJOR" -> "[MAJOR]"
+          else -> "[MINOR]"
+        }
+        appendLine("$sevTag ${f.id} ${f.title}: ${f.allegation}")
+      }
+    } else {
+      appendLine("No standalone adversarial critique prose was supplied for Stage 01a–01g.")
+      if (review.coverageDisclosure.isNotBlank()) {
+        appendLine()
+        appendLine("Screening Scope: ${review.coverageDisclosure.trim()}")
+      }
+    }
+  }.trim()
+}
+
+private fun buildBlueTeamFallback(
+  review: PaperReview,
+  findings: List<ReviewFinding>
+): String {
+  if (review.blueTeamVerification.isNotBlank()) return review.blueTeamVerification
+  return buildString {
+    if (findings.isNotEmpty()) {
+      findings.forEach { f ->
+        val tag = when (f.status) {
+          FindingStatus.VERIFIED -> "[PASS]"
+          FindingStatus.CONTRADICTED -> "[DISMISSED]"
+          else -> "[WARN]"
+        }
+        val quote = f.supportingEvidence.firstOrNull()?.exactQuote?.takeIf { it.isNotBlank() }
+        appendLine(
+          "$tag ${f.id} (${f.status.displayBadge}): ${f.title}" +
+            if (quote != null) " — Evidence: \"$quote\"" else ""
+        )
+      }
+    } else {
+      appendLine("Verification cascade completed with ${review.verdict.replace('_', ' ')} status.")
+      if (review.coverageDisclosure.isNotBlank()) {
+        appendLine("Coverage: ${review.coverageDisclosure.trim()}")
+      }
+    }
+  }.trim()
+}
+
+private fun buildQuantAuditFallback(
+  review: PaperReview,
+  findings: List<ReviewFinding>
+): String {
+  if (review.mathAuditReport.isNotBlank()) return review.mathAuditReport
+  return buildString {
+    if (review.coverageDisclosure.isNotBlank()) {
+      appendLine("Quantitative Screening Coverage: ${review.coverageDisclosure.trim()}")
+      appendLine()
+    }
+    val quantFindings = findings.filter {
+      it.id.startsWith("Q", ignoreCase = true) ||
+        it.id.startsWith("N", ignoreCase = true) ||
+        it.category.contains("ARITHMETIC", ignoreCase = true) ||
+        it.category.contains("STAT", ignoreCase = true)
+    }
+    if (quantFindings.isNotEmpty()) {
+      quantFindings.forEach { f ->
+        appendLine("• [${f.id} • ${f.severity}] ${f.title}: ${f.allegation}")
+      }
+    } else {
+      appendLine("No arithmetic discrepancies were flagged in the narrow quantitative consistency check.")
+    }
+  }.trim()
+}
+
+private fun buildCodeReproFallback(review: PaperReview): String {
+  if (review.codeAuditReport.isNotBlank()) return review.codeAuditReport
+  val codeState = review.codeReproducibilityState.ifBlank { "CODE_NOT_SUPPLIED" }
+  return buildString {
+    appendLine("Code Reproducibility Classification: ${codeState.replace('_', ' ')}")
+    if (review.codeReproducibilityState.contains("VERIFIED", ignoreCase = true) ||
+      review.codeReproducibilityState.contains("BOUND", ignoreCase = true)
+    ) {
+      appendLine("Replication Artifact Status: Code/replication metadata bound for verification.")
+    } else {
+      appendLine("Replication Artifact: None bound to this screening record (unexecuted code receives zero execution credit).")
+    }
+    if (review.supplementFileName.isNotBlank()) {
+      appendLine("Supplement File Bound: ${review.supplementFileName}")
+    }
+    if (review.supplementSha256.isNotBlank()) {
+      appendLine("Supplement SHA-256: ${review.supplementSha256}")
+    }
+  }.trim()
+}
+
+private fun buildCopyeditFallback(
+  review: PaperReview,
+  findings: List<ReviewFinding>
+): String {
+  if (review.copyeditSuggestions.isNotBlank()) return review.copyeditSuggestions
+  return buildString {
+    appendLine("Manuscript & Reporting Hygiene Actions for \"${DossierFormattingEngine.normalizeTitle(review.title)}\":")
+    appendLine()
+    if (review.clarityJustification.isNotBlank()) {
+      appendLine("• Clarity & Reporting Assessment: ${review.clarityJustification.trim()}")
+    }
+    val actionable = findings.filter { it.status != FindingStatus.CONTRADICTED }
+    if (actionable.isNotEmpty()) {
+      actionable.take(8).forEachIndexed { idx, f ->
+        val rec = f.recommendedCorrection.ifBlank { f.recommendedHumanAction }.ifBlank { f.allegation }
+        appendLine("${idx + 1}. [${f.id}] Clarify & reconcile \"${f.title}\": $rec")
+      }
+    } else {
+      appendLine("1. Ensure Methods, Results, and table denominators match exact sample counts across text, abstract, and supplement.")
+      appendLine("2. Align abstract causal strength with study design and state prespecified vs. exploratory outcomes explicitly.")
+      appendLine("3. Provide complete reporting checklist alignment (EQUATOR) and exact data/code availability details.")
+    }
+  }.trim()
+}
+
+private fun buildReviewerQuestionsFallback(
+  review: PaperReview,
+  findings: List<ReviewFinding>
+): String {
+  if (review.reviewerQuestions.isNotBlank()) return review.reviewerQuestions
+  val questions = mutableListOf<String>()
+  findings.filter { it.status != FindingStatus.CONTRADICTED }.take(8).forEachIndexed { idx, f ->
+    val prompt = f.overturnEvidence.ifBlank { f.recommendedCorrection }.ifBlank { f.allegation }
+    questions.add("${idx + 1}. [${f.id} • ${f.severity}] Regarding \"${f.title}\": $prompt")
+  }
+  if (questions.isEmpty()) {
+    if (review.codeReproducibilityState.isBlank() || review.codeReproducibilityState.contains("NOT_SUPPLIED", ignoreCase = true)) {
+      questions.add("1. Please clarify whether analysis scripts, locked dependency manifests, and minimal reproducible data can be supplied for independent execution.")
+    }
+    questions.add("${questions.size + 1}. Please verify all primary denominators, effect-size confidence bounds, and missing-data handling rules across Methods, Results, and supplementary tables.")
+  }
+  return questions.joinToString("\n")
+}
+

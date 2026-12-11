@@ -258,11 +258,17 @@ function validateCanonicalReviewBeforeSigning({
     ["auditLogJson", 24000],
     ["refereeCoverageJson", 4000],
     ["personalNotes", 5000],
+    ["supplementFileName", 256],
   ];
   for (const [field, maxLen] of sizeLimits) {
     const val = String(reviewDoc[field] ?? "");
     if (val.length > maxLen) {
       errors.push(`${field} exceeds max byte/char limit (${val.length} > ${maxLen}).`);
+    }
+  }
+  if (reviewDoc.supplementSha256 !== undefined && String(reviewDoc.supplementSha256 || "").trim() !== "") {
+    if (!HEX64_REGEX.test(String(reviewDoc.supplementSha256 || "").trim())) {
+      errors.push("supplementSha256 must be a 64-character hex SHA-256 digest.");
     }
   }
   if (!String(reviewDoc.formattedDossier || "").trim()) {

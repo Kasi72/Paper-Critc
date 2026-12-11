@@ -19,4 +19,19 @@
     <string name="label_manuscript_body">Manuscript Content (Abstract, Methodology, Equations, Results &amp; Code Notes)</string>
     <string name="empty_archive_title">No Saved Review Dossiers Yet</string>
     <string name="empty_archive_subtitle">Run an adversarial review in the Review Lab or load a benchmark paper to build your cloud-synced peer review portfolio.</string>
+    <string name="pdf_inspector_title">VISUAL PDF PAGE INSPECTOR</string>
+    <string name="cd_close_pdf_inspector">Close PDF Page Inspector</string>
+    <string name="cd_toggle_pdf_zoom">Toggle PDF zoom level</string>
+    <string name="label_doi_or_arxiv_input">DOI or arXiv ID / URL (e.g. 10.1038/..., 2301.12345)</string>
+    <string name="btn_fetch_doi_arxiv">Fetch Paper</string>
+    <string name="label_supplement_dock">Supplementary Material (Appendix / Tables)</string>
+    <string name="label_prior_revision_link">Link Prior Version (v1) for Flaw Diff</string>
+    <string name="btn_trusted_server_verify">Verify on Trusted Server (Attested)</string>
+    <string name="btn_quick_client_preview">Run Local Client Preview</string>
+    <string name="rebuttal_tab_title">Rebuttal &amp; Revision Checklist</string>
+    <string name="btn_ai_draft_rebuttal">AI Draft Response</string>
+    <string name="btn_export_rebuttal_md">Export .md</string>
+    <string name="btn_export_rebuttal_pdf">Export A4 PDF</string>
+    <string name="btn_copy_rebuttal">Copy</string>
+    <string name="revision_diff_title">v1 → v2 Flaw Resolution Comparison</string>
 </resources>

@@ -4,9 +4,12 @@ import com.example.data.local.ANONYMOUS_OWNER_SCOPE
 import com.example.data.local.PaperCriticSqlDao
 import com.example.data.local.SqlApiProviderEntity
 import com.example.data.local.SqlChatMessageEntity
+import com.example.data.local.SqlFindingRebuttalEntity
 import com.example.data.local.SqlReviewCacheEntity
 import com.example.data.local.normalizeOwnerScope
 import com.example.data.model.AiApiProviderEntry
+import com.example.data.model.FindingRebuttalCodec
+import com.example.data.model.FindingRebuttalItem
 import com.example.data.model.LedgerLoadState
 import com.example.data.model.PaperReview
 import kotlinx.coroutines.flow.Flow
@@ -116,8 +119,10 @@ class LocalReviewRepository(private val sqlDao: PaperCriticSqlDao) {
           searchGroundingReport = existing?.searchGroundingReport.orEmpty(),
           bookmarkDirty = markDirty,
           personalNotesDirty = existing?.personalNotesDirty ?: false,
+          rebuttalsDirty = existing?.rebuttalsDirty ?: false,
           bookmarkRevision = nextRevision,
           personalNotesRevision = existing?.personalNotesRevision ?: 0L,
+          rebuttalsRevision = existing?.rebuttalsRevision ?: 0L,
           localAnnotationUpdatedAtMs = updatedAtEpochMs
         )
       )
@@ -158,14 +163,103 @@ class LocalReviewRepository(private val sqlDao: PaperCriticSqlDao) {
           searchGroundingReport = existing?.searchGroundingReport.orEmpty(),
           bookmarkDirty = existing?.bookmarkDirty ?: false,
           personalNotesDirty = markDirty,
+          rebuttalsDirty = existing?.rebuttalsDirty ?: false,
           bookmarkRevision = existing?.bookmarkRevision ?: 0L,
           personalNotesRevision = nextRevision,
+          rebuttalsRevision = existing?.rebuttalsRevision ?: 0L,
           localAnnotationUpdatedAtMs = updatedAtEpochMs
         )
       )
       return nextRevision
     }
     return sqlDao.getReviewByIdForOwner(review.id, scope)?.personalNotesRevision ?: 1L
+  }
+
+  /**
+   * Field-level Room update for [rebuttalsJson] and mirrored [SqlFindingRebuttalEntity] rows
+   * with monotonic revision tracking so offline checklist edits never get overwritten by cloud sync.
+   */
+  suspend fun updateRebuttals(
+    review: PaperReview,
+    rebuttals: List<FindingRebuttalItem>,
+    ownerScope: String = normalizeOwnerScope(review.userId),
+    markDirty: Boolean = true,
+    updatedAtEpochMs: Long = System.currentTimeMillis()
+  ): Long {
+    val scope = normalizeOwnerScope(ownerScope)
+    val encoded = FindingRebuttalCodec.encode(rebuttals)
+    if (review.id.isNotBlank()) {
+      sqlDao.deleteFindingRebuttalsForReview(review.id, scope)
+      if (rebuttals.isNotEmpty()) {
+        sqlDao.upsertFindingRebuttals(
+          rebuttals.map { SqlFindingRebuttalEntity.fromDomain(scope, review.id, it) }
+        )
+      }
+    }
+    val updatedRows = sqlDao.updateRebuttalsForOwner(
+      reviewId = review.id,
+      ownerScope = scope,
+      rebuttalsJson = encoded,
+      dirty = markDirty,
+      updatedAtEpochMs = updatedAtEpochMs
+    )
+    if (updatedRows == 0) {
+      val existing = sqlDao.getReviewByIdForOwner(review.id, scope)
+      val nextRevision = (existing?.rebuttalsRevision ?: 0L) + 1L
+      sqlDao.upsertReview(
+        SqlReviewCacheEntity.fromPaperReview(
+          review = review.copy(rebuttalsJson = encoded),
+          ownerScope = scope,
+          searchGroundingReport = existing?.searchGroundingReport.orEmpty(),
+          bookmarkDirty = existing?.bookmarkDirty ?: false,
+          personalNotesDirty = existing?.personalNotesDirty ?: false,
+          rebuttalsDirty = markDirty,
+          bookmarkRevision = existing?.bookmarkRevision ?: 0L,
+          personalNotesRevision = existing?.personalNotesRevision ?: 0L,
+          rebuttalsRevision = nextRevision,
+          localAnnotationUpdatedAtMs = updatedAtEpochMs
+        )
+      )
+      return nextRevision
+    }
+    return sqlDao.getReviewByIdForOwner(review.id, scope)?.rebuttalsRevision ?: 1L
+  }
+
+  fun observeFindingRebuttals(reviewId: String, ownerScope: String): Flow<List<FindingRebuttalItem>> =
+    sqlDao.observeFindingRebuttalsForReview(reviewId, normalizeOwnerScope(ownerScope))
+      .map { rows -> rows.map { it.toDomain() } }
+
+  suspend fun getFindingRebuttalsOnce(reviewId: String, ownerScope: String): List<FindingRebuttalItem> =
+    sqlDao.getFindingRebuttalsOnceForReview(reviewId, normalizeOwnerScope(ownerScope))
+      .map { it.toDomain() }
+
+  suspend fun upsertFindingRebuttal(
+    review: PaperReview,
+    item: FindingRebuttalItem,
+    ownerScope: String = normalizeOwnerScope(review.userId),
+    markDirty: Boolean = true
+  ): Long {
+    val scope = normalizeOwnerScope(ownerScope)
+    val currentRows = sqlDao.getFindingRebuttalsOnceForReview(review.id, scope)
+      .map { it.toDomain() }
+      .ifEmpty { review.parsedRebuttals() }
+      .toMutableList()
+    val idx = currentRows.indexOfFirst { it.findingId == item.findingId }
+    val normalizedItem = item.copy(
+      updatedAtMs = if (item.updatedAtMs > 0L) item.updatedAtMs else System.currentTimeMillis()
+    )
+    if (idx >= 0) {
+      currentRows[idx] = normalizedItem
+    } else {
+      currentRows.add(normalizedItem)
+    }
+    return updateRebuttals(
+      review = review,
+      rebuttals = currentRows,
+      ownerScope = scope,
+      markDirty = markDirty,
+      updatedAtEpochMs = normalizedItem.updatedAtMs
+    )
   }
 
   /**
@@ -192,6 +286,16 @@ class LocalReviewRepository(private val sqlDao: PaperCriticSqlDao) {
     ownerScope: String,
     acknowledgedRevision: Long
   ): Boolean = sqlDao.clearPersonalNotesDirtyIfRevisionMatches(
+    reviewId = reviewId,
+    ownerScope = normalizeOwnerScope(ownerScope),
+    acknowledgedRevision = acknowledgedRevision
+  ) > 0
+
+  suspend fun clearRebuttalsDirtyIfRevisionMatches(
+    reviewId: String,
+    ownerScope: String,
+    acknowledgedRevision: Long
+  ): Boolean = sqlDao.clearRebuttalsDirtyIfRevisionMatches(
     reviewId = reviewId,
     ownerScope = normalizeOwnerScope(ownerScope),
     acknowledgedRevision = acknowledgedRevision
@@ -288,7 +392,7 @@ class LocalReviewRepository(private val sqlDao: PaperCriticSqlDao) {
       )
     }
 
-    // 3. Protect locally modified (dirty) or newer offline bookmark & personalNotes from stale cloud snapshots
+    // 3. Protect locally modified (dirty) or newer offline bookmark, personalNotes & rebuttals from stale cloud snapshots
     val keepLocalBookmark = existing != null && (
       existing.bookmarkDirty ||
         (existing.localAnnotationUpdatedAtMs > 0L && incomingUpdatedMs in 1L until existing.localAnnotationUpdatedAtMs)
@@ -297,12 +401,20 @@ class LocalReviewRepository(private val sqlDao: PaperCriticSqlDao) {
       existing.personalNotesDirty ||
         (existing.localAnnotationUpdatedAtMs > 0L && incomingUpdatedMs in 1L until existing.localAnnotationUpdatedAtMs)
       )
+    val keepLocalRebuttals = existing != null && (
+      existing.rebuttalsDirty ||
+        (existing.localAnnotationUpdatedAtMs > 0L && incomingUpdatedMs in 1L until existing.localAnnotationUpdatedAtMs) ||
+        (existing.rebuttalsJson.isNotBlank() && safeReview.rebuttalsJson.isBlank())
+      )
 
     if (keepLocalBookmark) {
       safeReview = safeReview.copy(bookmarked = existing!!.bookmarked)
     }
     if (keepLocalNotes) {
       safeReview = safeReview.copy(personalNotes = existing!!.personalNotes)
+    }
+    if (keepLocalRebuttals) {
+      safeReview = safeReview.copy(rebuttalsJson = existing!!.rebuttalsJson)
     }
 
     return SqlReviewCacheEntity.fromPaperReview(
@@ -311,9 +423,11 @@ class LocalReviewRepository(private val sqlDao: PaperCriticSqlDao) {
       searchGroundingReport = preservedGrounding,
       bookmarkDirty = if (keepLocalBookmark) existing?.bookmarkDirty ?: false else false,
       personalNotesDirty = if (keepLocalNotes) existing?.personalNotesDirty ?: false else false,
+      rebuttalsDirty = if (keepLocalRebuttals) existing?.rebuttalsDirty ?: false else false,
       bookmarkRevision = existing?.bookmarkRevision ?: 0L,
       personalNotesRevision = existing?.personalNotesRevision ?: 0L,
-      localAnnotationUpdatedAtMs = if (keepLocalBookmark || keepLocalNotes) {
+      rebuttalsRevision = existing?.rebuttalsRevision ?: 0L,
+      localAnnotationUpdatedAtMs = if (keepLocalBookmark || keepLocalNotes || keepLocalRebuttals) {
         existing?.localAnnotationUpdatedAtMs ?: 0L
       } else {
         0L
@@ -325,6 +439,7 @@ class LocalReviewRepository(private val sqlDao: PaperCriticSqlDao) {
     val scope = normalizeOwnerScope(ownerScope)
     sqlDao.deleteReviewByIdForOwner(reviewId, scope)
     sqlDao.clearChatHistoryForOwner(reviewId, scope)
+    sqlDao.deleteFindingRebuttalsForReview(reviewId, scope)
   }
 
   /**
@@ -343,6 +458,7 @@ class LocalReviewRepository(private val sqlDao: PaperCriticSqlDao) {
       val updated = sqlDao.adoptAnonymousReviewToOwner(id, cleanTarget)
       if (updated > 0) {
         sqlDao.adoptAnonymousChatHistoryToOwner(id, cleanTarget)
+        sqlDao.adoptAnonymousFindingRebuttalsToOwner(id, cleanTarget)
         adopted += updated
       }
     }

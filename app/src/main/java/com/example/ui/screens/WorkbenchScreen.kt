@@ -11,6 +11,8 @@ import androidx.compose.foundation.horizontalScroll
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.layout.ExperimentalLayoutApi
+import androidx.compose.foundation.layout.FlowRow
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.fillMaxSize
@@ -103,11 +105,24 @@ import com.example.ui.viewmodel.PipelineExecutionState
 import com.example.ui.viewmodel.WorkbenchFormState
 import com.example.util.DossierFormattingEngine
 
+import androidx.compose.material.icons.filled.Attachment
+import androidx.compose.material.icons.filled.CompareArrows
+import androidx.compose.material.icons.filled.Language
+import androidx.compose.material.icons.filled.Verified
+import androidx.compose.material.icons.filled.ZoomIn
+import androidx.compose.material3.CircularProgressIndicator
+import com.example.ui.components.PdfPageInspectorModal
+import com.example.ui.viewmodel.ExecutionEngineMode
+import com.example.ui.viewmodel.ServerVerificationJobState
+import java.io.File
+
 @Composable
 fun WorkbenchScreen(
   formState: WorkbenchFormState,
   preFlight: ForensicPreFlightReport? = null,
   pipelineState: PipelineExecutionState,
+  priorReviews: List<PaperReview> = emptyList(),
+  pdfSourceFile: File? = null,
   onInputModeChange: (Int) -> Unit,
   onTitleChange: (String) -> Unit,
   onAuthorsChange: (String) -> Unit,
@@ -120,15 +135,88 @@ fun WorkbenchScreen(
   onClearForm: () -> Unit,
   onImportDocumentUri: (Uri) -> Unit,
   onImportReplicationCodeUri: (Uri) -> Unit = {},
+  onImportSupplementUri: (Uri) -> Unit = {},
+  onClearSupplement: () -> Unit = {},
+  onDoiOrArxivQueryChange: (String) -> Unit = {},
+  onFetchScholarlyDocument: (String) -> Unit = {},
+  onLinkPriorReview: (String?) -> Unit = {},
   onRunPipeline: () -> Unit,
   onCancelPipeline: () -> Unit = {},
   onOpenCompletedDossier: (PaperReview) -> Unit,
   confidentialLocalOnly: Boolean = false,
   activeAiProviderSummary: String = "Firebase Gemini (Cloud AI)",
   hasValidRemoteConsent: Boolean = !confidentialLocalOnly,
-  onConfirmRemoteInferenceConsent: () -> Unit = {}
+  onConfirmRemoteInferenceConsent: () -> Unit = {},
+  executionEngineMode: ExecutionEngineMode = ExecutionEngineMode.CLIENT_PREVIEW,
+  serverVerificationState: ServerVerificationJobState = ServerVerificationJobState.Idle,
+  isSignedIn: Boolean = false,
+  onExecutionEngineModeChange: (ExecutionEngineMode) -> Unit = {},
+  onRunServerVerification: (Boolean) -> Unit = {},
+  onCancelServerVerification: () -> Unit = {},
+  onDismissServerPrompt: () -> Unit = {}
 ) {
   var showConfidentialProviderDialog by remember { mutableStateOf(false) }
+  var inspectPdfPageNumber by remember { mutableStateOf<Int?>(null) }
+
+  if (inspectPdfPageNumber != null && pdfSourceFile != null && pdfSourceFile.exists()) {
+    PdfPageInspectorModal(
+      pdfFile = pdfSourceFile,
+      initialPage = inspectPdfPageNumber!!,
+      documentTitle = formState.title.ifBlank { formState.importedFileName.orEmpty() },
+      onDismiss = { inspectPdfPageNumber = null }
+    )
+  }
+
+  val pendingServerConsent = serverVerificationState as? ServerVerificationJobState.AwaitingConsentConfirmation
+  if (pendingServerConsent != null) {
+    AlertDialog(
+      onDismissRequest = onDismissServerPrompt,
+      modifier = Modifier.testTag("server_verification_consent_dialog"),
+      title = {
+        Text(
+          text = "Confirm Trusted Server Verification",
+          style = MaterialTheme.typography.titleMedium,
+          fontWeight = FontWeight.Bold
+        )
+      },
+      text = {
+        Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
+          Text(
+            text = "Private artifacts will be uploaded for consented server screening (${pendingServerConsent.providerSummary}) and signed with ECDSA attestation:",
+            style = MaterialTheme.typography.bodySmall
+          )
+          Text(
+            text = "• Manuscript: ${pendingServerConsent.title}\n" +
+              "• Manuscript SHA-256: ${pendingServerConsent.manuscriptSha256.take(16)}…\n" +
+              (if (pendingServerConsent.supplementSha256.isNotBlank()) "• Supplement SHA-256: ${pendingServerConsent.supplementSha256.take(16)}…\n" else "") +
+              (if (pendingServerConsent.codeSha256.isNotBlank()) "• Code SHA-256: ${pendingServerConsent.codeSha256.take(16)}…\n" else "") +
+              (if (pendingServerConsent.visionDigestSha256.isNotBlank()) "• PDF Vision Digest: ${pendingServerConsent.visionDigestSha256.take(16)}…\n" else "") +
+              "• Framing Mode: ${pendingServerConsent.reviewMode.displayTitle}",
+            style = MaterialTheme.typography.labelSmall,
+            fontFamily = JetBrainsMonoFamily,
+            color = CupertinoBlue
+          )
+        }
+      },
+      confirmButton = {
+        Button(
+          onClick = { onRunServerVerification(true) },
+          modifier = Modifier.testTag("confirm_server_verification_button")
+        ) {
+          Text("Consent & Verify on Server")
+        }
+      },
+      dismissButton = {
+        TextButton(
+          onClick = onDismissServerPrompt,
+          modifier = Modifier.testTag("cancel_server_consent_button")
+        ) {
+          Text("Cancel")
+        }
+      }
+    )
+  }
+
   val triggerRunPipeline: () -> Unit = {
     if (confidentialLocalOnly && !hasValidRemoteConsent) {
       showConfidentialProviderDialog = true
@@ -197,6 +285,12 @@ fun WorkbenchScreen(
     contract = ActivityResultContracts.OpenDocument()
   ) { uri: Uri? ->
     if (uri != null) onImportReplicationCodeUri(uri)
+  }
+
+  val supplementPickerLauncher = rememberLauncherForActivityResult(
+    contract = ActivityResultContracts.OpenDocument()
+  ) { uri: Uri? ->
+    if (uri != null) onImportSupplementUri(uri)
   }
 
   // Active sub-tab on the Upload Workbench to eliminate long vertical scrolling:
@@ -458,8 +552,8 @@ fun WorkbenchScreen(
         ) {
           Column(verticalArrangement = Arrangement.spacedBy(14.dp)) {
             IosSegmentedControl(
-              items = listOf("Upload", "Paste", "Samples"),
-              selectedIndex = formState.inputModeIndex,
+              items = listOf("Upload", "Paste", "Samples", "DOI / arXiv"),
+              selectedIndex = formState.inputModeIndex.coerceIn(0, 3),
               onSelect = { modeIdx ->
                 onInputModeChange(modeIdx)
                 if (modeIdx == 1) {
@@ -685,6 +779,61 @@ fun WorkbenchScreen(
                   }
                 }
               }
+
+              3 -> {
+                Column(verticalArrangement = Arrangement.spacedBy(10.dp)) {
+                  Text(
+                    text = "Resolve open-access preprints or journal DOIs via SSRF-pinned Crossref & arXiv HTTPS APIs:",
+                    style = MaterialTheme.typography.bodySmall,
+                    color = MaterialTheme.colorScheme.onSurfaceVariant
+                  )
+                  OutlinedTextField(
+                    value = formState.doiOrArxivQuery,
+                    onValueChange = onDoiOrArxivQueryChange,
+                    label = { Text(stringResource(R.string.label_doi_or_arxiv_input)) },
+                    singleLine = true,
+                    shape = SquircleShape(cornerRadius = 10.dp, smoothing = 0.86f),
+                    colors = OutlinedTextFieldDefaults.colors(
+                      focusedBorderColor = CupertinoBlue,
+                      focusedContainerColor = MaterialTheme.colorScheme.surfaceVariant.copy(alpha = 0.30f),
+                      unfocusedContainerColor = MaterialTheme.colorScheme.surfaceVariant.copy(alpha = 0.20f)
+                    ),
+                    modifier = Modifier
+                      .fillMaxWidth()
+                      .testTag("doi_arxiv_input")
+                  )
+                  Row(
+                    horizontalArrangement = Arrangement.spacedBy(8.dp),
+                    modifier = Modifier
+                      .fillMaxWidth()
+                      .horizontalScroll(rememberScrollState())
+                  ) {
+                    listOf("arXiv:1706.03762", "10.1038/s41586-021-03819-2").forEach { presetId ->
+                      val chipShape = SquircleShape(cornerRadius = 8.dp, smoothing = 0.88f)
+                      Text(
+                        text = presetId,
+                        style = MaterialTheme.typography.labelSmall,
+                        fontFamily = JetBrainsMonoFamily,
+                        color = CupertinoBlue,
+                        modifier = Modifier
+                          .clip(chipShape)
+                          .background(CupertinoBlue.copy(alpha = 0.10f))
+                          .clickable { onDoiOrArxivQueryChange(presetId) }
+                          .padding(horizontal = 10.dp, vertical = 7.dp)
+                      )
+                    }
+                  }
+                  IosSquircleButton(
+                    text = if (formState.isFetchingScholarly) "Resolving Paper…" else stringResource(R.string.btn_fetch_doi_arxiv),
+                    icon = Icons.Default.Language,
+                    enabled = !formState.isFetchingScholarly && formState.doiOrArxivQuery.isNotBlank(),
+                    onClick = { onFetchScholarlyDocument(formState.doiOrArxivQuery) },
+                    modifier = Modifier
+                      .fillMaxWidth()
+                      .testTag("fetch_doi_arxiv_button")
+                  )
+                }
+              }
             }
 
             // Loaded Document Status Banner + PDF Page Thumbnails (Carved Clay Basin)
@@ -723,6 +872,16 @@ fun WorkbenchScreen(
                       fontFamily = JetBrainsMonoFamily,
                       color = MaterialTheme.colorScheme.onSurfaceVariant
                     )
+                  }
+                  if (pdfSourceFile != null && pdfSourceFile.exists()) {
+                    IosSecondarySquircleButton(
+                      text = "Zoom",
+                      icon = Icons.Default.ZoomIn,
+                      onClick = { inspectPdfPageNumber = 1 },
+                      tintColor = CupertinoIndigo,
+                      modifier = Modifier.testTag("workbench_inspect_pdf_pages_button")
+                    )
+                    Spacer(modifier = Modifier.width(4.dp))
                   }
                   IosSecondarySquircleButton(
                     text = "Edit",
@@ -773,16 +932,22 @@ fun WorkbenchScreen(
                         .horizontalScroll(rememberScrollState())
                     ) {
                       formState.pdfPageBitmaps.forEachIndexed { pageIndex, bmp ->
+                        val targetPageNum = (formState.coverageReport?.visionPageNumbers?.getOrNull(pageIndex)) ?: (pageIndex + 1)
+                        val canInspectPdf = pdfSourceFile != null && pdfSourceFile.exists()
                         val pageShape = SquircleShape(cornerRadius = 7.dp, smoothing = 0.88f)
                         Surface(
                           shape = pageShape,
                           shadowElevation = 2.dp,
-                          modifier = Modifier.size(width = 72.dp, height = 98.dp)
+                          modifier = Modifier
+                            .size(width = 72.dp, height = 98.dp)
+                            .clip(pageShape)
+                            .clickable(enabled = canInspectPdf) { inspectPdfPageNumber = targetPageNum }
+                            .testTag("pdf_preview_thumbnail_$pageIndex")
                         ) {
                           Box {
                             Image(
                               bitmap = bmp.asImageBitmap(),
-                              contentDescription = "PDF Page ${pageIndex + 1}",
+                              contentDescription = "PDF Page $targetPageNum",
                               contentScale = ContentScale.Crop,
                               modifier = Modifier.fillMaxSize()
                             )
@@ -794,7 +959,7 @@ fun WorkbenchScreen(
                                 .padding(4.dp)
                             ) {
                               Text(
-                                text = "P${pageIndex + 1}",
+                                text = "P$targetPageNum",
                                 style = MaterialTheme.typography.labelSmall,
                                 fontFamily = JetBrainsMonoFamily,
                                 color = Color.White,
@@ -853,6 +1018,156 @@ fun WorkbenchScreen(
                 },
                 modifier = Modifier.testTag("attach_replication_code_button")
               )
+            }
+
+            IosInsetDivider()
+
+            // Dedicated Supplement Attachment (Slot 2 of Multi-File Input Dock)
+            Row(
+              modifier = Modifier.fillMaxWidth(),
+              horizontalArrangement = Arrangement.SpaceBetween,
+              verticalAlignment = Alignment.CenterVertically
+            ) {
+              Row(
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.spacedBy(10.dp),
+                modifier = Modifier.weight(1f)
+              ) {
+                IosSquircleIconBadge(
+                  icon = Icons.Default.Attachment,
+                  tint = CupertinoAmber,
+                  size = 32.dp,
+                  cornerRadius = 7.dp
+                )
+                Column {
+                  Text(
+                    text = stringResource(R.string.label_supplement_dock),
+                    style = MaterialTheme.typography.bodyMedium,
+                    fontWeight = FontWeight.SemiBold
+                  )
+                  Text(
+                    text = if (formState.supplementFileName != null && formState.supplementBoundDraftId == formState.draftId) {
+                      "${formState.supplementFileName} • ${formState.supplementWordCount}w • ${formState.supplementSha256.take(8)}"
+                    } else {
+                      "Attach separate Appendix, PRISMA/CONSORT checklist, or eTables (.pdf, .docx, .csv, .txt)"
+                    },
+                    style = MaterialTheme.typography.bodySmall,
+                    fontSize = 12.sp,
+                    color = if (formState.supplementFileName != null) CupertinoAmber else MaterialTheme.colorScheme.onSurfaceVariant
+                  )
+                }
+              }
+              Spacer(modifier = Modifier.width(6.dp))
+              Row(
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.spacedBy(4.dp)
+              ) {
+                if (formState.supplementFileName != null && formState.supplementBoundDraftId == formState.draftId) {
+                  IosSecondarySquircleButton(
+                    text = "Clear",
+                    icon = Icons.Default.Clear,
+                    tintColor = CupertinoRed,
+                    onClick = onClearSupplement,
+                    modifier = Modifier.testTag("clear_supplement_button")
+                  )
+                }
+                IosSecondarySquircleButton(
+                  text = if (formState.supplementText.isNotBlank()) "Replace" else "Attach Supp",
+                  icon = Icons.Default.Attachment,
+                  tintColor = CupertinoAmber,
+                  onClick = {
+                    supplementPickerLauncher.launch(
+                      arrayOf(
+                        "application/pdf",
+                        "application/vnd.openxmlformats-officedocument.wordprocessingml.document",
+                        "text/plain",
+                        "text/csv",
+                        "text/markdown",
+                        "*/*"
+                      )
+                    )
+                  },
+                  modifier = Modifier.testTag("attach_supplement_button")
+                )
+              }
+            }
+
+            if (priorReviews.isNotEmpty()) {
+              IosInsetDivider()
+              Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
+                Row(
+                  verticalAlignment = Alignment.CenterVertically,
+                  horizontalArrangement = Arrangement.spacedBy(6.dp)
+                ) {
+                  Icon(
+                    imageVector = Icons.Default.CompareArrows,
+                    contentDescription = null,
+                    tint = CupertinoIndigo,
+                    modifier = Modifier.size(16.dp)
+                  )
+                  Text(
+                    text = stringResource(R.string.label_prior_revision_link),
+                    style = MaterialTheme.typography.labelMedium,
+                    fontWeight = FontWeight.SemiBold,
+                    color = MaterialTheme.colorScheme.onSurface
+                  )
+                }
+                Row(
+                  modifier = Modifier
+                    .fillMaxWidth()
+                    .horizontalScroll(rememberScrollState()),
+                  horizontalArrangement = Arrangement.spacedBy(8.dp)
+                ) {
+                  val noneSelected = formState.linkedPriorReviewId == null
+                  val chipShape = SquircleShape(cornerRadius = 9.dp, smoothing = 0.88f)
+                  Box(
+                    modifier = Modifier
+                      .then(
+                        if (noneSelected) {
+                          Modifier.neuRecessed(cornerRadius = 9.dp, depth = 3.dp, cavityColor = palette.surfaceRecessed, focusGlowColor = CupertinoIndigo)
+                        } else {
+                          Modifier.neuRaised(cornerRadius = 9.dp, elevation = 3.dp, surfaceColor = palette.surfaceRaised)
+                        }
+                      )
+                      .clip(chipShape)
+                      .clickable { onLinkPriorReview(null) }
+                      .padding(horizontal = 12.dp, vertical = 10.dp)
+                      .testTag("prior_revision_chip_none")
+                  ) {
+                    Text(
+                      text = "New Paper (v1)",
+                      style = MaterialTheme.typography.labelSmall,
+                      fontWeight = FontWeight.Bold,
+                      color = if (noneSelected) CupertinoIndigo else MaterialTheme.colorScheme.onSurfaceVariant
+                    )
+                  }
+                  priorReviews.take(6).forEach { prior ->
+                    val isLinked = formState.linkedPriorReviewId == prior.id
+                    Box(
+                      modifier = Modifier
+                        .then(
+                          if (isLinked) {
+                            Modifier.neuRecessed(cornerRadius = 9.dp, depth = 3.dp, cavityColor = palette.surfaceRecessed, focusGlowColor = CupertinoIndigo)
+                          } else {
+                            Modifier.neuRaised(cornerRadius = 9.dp, elevation = 3.dp, surfaceColor = palette.surfaceRaised)
+                          }
+                        )
+                        .clip(chipShape)
+                        .clickable { onLinkPriorReview(prior.id) }
+                        .padding(horizontal = 12.dp, vertical = 10.dp)
+                        .testTag("prior_revision_chip_${prior.id}")
+                    ) {
+                      Text(
+                        text = "v${prior.revisionNumber} • ${prior.title.take(24)}",
+                        style = MaterialTheme.typography.labelSmall,
+                        fontWeight = FontWeight.Bold,
+                        color = if (isLinked) CupertinoIndigo else MaterialTheme.colorScheme.onSurface,
+                        maxLines = 1
+                      )
+                    }
+                  }
+                }
+              }
             }
           }
         }
@@ -964,6 +1279,28 @@ fun WorkbenchScreen(
                 modifier = Modifier
                   .fillMaxWidth()
                   .testTag("replication_code_input")
+              )
+            }
+
+            if (formState.supplementText.isNotBlank() && formState.supplementBoundDraftId == formState.draftId) {
+              OutlinedTextField(
+                value = formState.supplementText.take(6000),
+                onValueChange = {},
+                readOnly = true,
+                label = {
+                  Text(
+                    "Supplementary Material Preview (${formState.supplementFileName ?: "Attachment"} • ${formState.supplementWordCount}w)"
+                  )
+                },
+                shape = fieldShape,
+                minLines = 3,
+                maxLines = 7,
+                colors = OutlinedTextFieldDefaults.colors(
+                  focusedBorderColor = CupertinoAmber
+                ),
+                modifier = Modifier
+                  .fillMaxWidth()
+                  .testTag("supplement_text_preview")
               )
             }
           }
@@ -1089,21 +1426,25 @@ fun WorkbenchScreen(
                           .padding(horizontal = 10.dp, vertical = 8.dp),
                         verticalArrangement = Arrangement.spacedBy(3.dp)
                       ) {
-                        Row(
+                        @OptIn(ExperimentalLayoutApi::class)
+                        FlowRow(
                           modifier = Modifier.fillMaxWidth(),
                           horizontalArrangement = Arrangement.SpaceBetween,
-                          verticalAlignment = Alignment.CenterVertically
+                          verticalArrangement = Arrangement.spacedBy(4.dp)
                         ) {
                           Text(
                             text = "${finding.category} • ${finding.metricOrCheck}",
                             style = MaterialTheme.typography.labelMedium,
                             fontWeight = FontWeight.Bold,
                             color = MaterialTheme.colorScheme.onSurface,
-                            modifier = Modifier.weight(1f)
+                            modifier = Modifier
+                              .align(Alignment.CenterVertically)
+                              .padding(end = 8.dp)
                           )
                           val pillShape = SquircleShape(cornerRadius = 4.dp, smoothing = 0.88f)
                           Box(
                             modifier = Modifier
+                              .align(Alignment.CenterVertically)
                               .clip(pillShape)
                               .background(accent)
                               .padding(horizontal = 6.dp, vertical = 2.dp)
@@ -1114,7 +1455,9 @@ fun WorkbenchScreen(
                               fontFamily = JetBrainsMonoFamily,
                               fontSize = 9.sp,
                               fontWeight = FontWeight.Bold,
-                              color = Color.White
+                              color = Color.White,
+                              maxLines = 1,
+                              softWrap = false
                             )
                           }
                         }
@@ -1515,6 +1858,155 @@ fun WorkbenchScreen(
           PipelineExecutionState.Idle -> Unit
         }
 
+        val engineModes = ExecutionEngineMode.entries
+        IosSegmentedControl(
+          items = engineModes.map { it.label },
+          selectedIndex = engineModes.indexOf(executionEngineMode).coerceAtLeast(0),
+          onSelect = { idx -> onExecutionEngineModeChange(engineModes[idx]) },
+          modifier = Modifier.testTag("execution_engine_mode_selector")
+        )
+        Text(
+          text = executionEngineMode.subtitle + if (!isSignedIn && executionEngineMode == ExecutionEngineMode.SERVER_VERIFIED) {
+            " • Sign in with Google required"
+          } else {
+            ""
+          },
+          style = MaterialTheme.typography.labelSmall,
+          color = if (!isSignedIn && executionEngineMode == ExecutionEngineMode.SERVER_VERIFIED) {
+            CupertinoAmber
+          } else {
+            MaterialTheme.colorScheme.onSurfaceVariant
+          }
+        )
+
+        when (val srv = serverVerificationState) {
+          is ServerVerificationJobState.UploadingArtifacts,
+          is ServerVerificationJobState.Queued,
+          is ServerVerificationJobState.Running -> {
+            val srvProgress = when (srv) {
+              is ServerVerificationJobState.UploadingArtifacts -> srv.progress
+              is ServerVerificationJobState.Queued -> 0.84f
+              is ServerVerificationJobState.Running -> 0.92f
+              else -> 0.5f
+            }
+            val srvLabel = when (srv) {
+              is ServerVerificationJobState.UploadingArtifacts -> srv.detail
+              is ServerVerificationJobState.Queued -> srv.detail
+              is ServerVerificationJobState.Running -> srv.detail
+              else -> ""
+            }
+            Column(
+              modifier = Modifier
+                .fillMaxWidth()
+                .neuRecessed(
+                  cornerRadius = 15.dp,
+                  depth = 3.dp,
+                  cavityColor = palette.surfaceRecessed,
+                  focusGlowColor = CupertinoGreen
+                )
+                .padding(14.dp)
+                .testTag("server_verification_progress_card"),
+              verticalArrangement = Arrangement.spacedBy(8.dp)
+            ) {
+              Row(
+                modifier = Modifier.fillMaxWidth(),
+                horizontalArrangement = Arrangement.SpaceBetween,
+                verticalAlignment = Alignment.CenterVertically
+              ) {
+                Text(
+                  text = "TRUSTED SERVER ATTESTATION",
+                  style = MaterialTheme.typography.labelMedium,
+                  fontFamily = JetBrainsMonoFamily,
+                  fontWeight = FontWeight.Bold,
+                  color = CupertinoGreen
+                )
+                TextButton(
+                  onClick = onCancelServerVerification,
+                  modifier = Modifier.testTag("cancel_server_verification_button")
+                ) {
+                  Text("Cancel", color = CupertinoRed, fontWeight = FontWeight.Bold)
+                }
+              }
+              Text(
+                text = srvLabel,
+                style = MaterialTheme.typography.bodySmall,
+                color = MaterialTheme.colorScheme.onSurface
+              )
+              com.example.ui.components.NeuProgressBar(
+                progress = srvProgress,
+                height = 10.dp,
+                fillColor = CupertinoGreen
+              )
+            }
+          }
+
+          is ServerVerificationJobState.Error -> {
+            Surface(
+              color = CupertinoRed.copy(alpha = 0.12f),
+              shape = SquircleShape(cornerRadius = 9.dp, smoothing = 0.86f),
+              modifier = Modifier
+                .fillMaxWidth()
+                .testTag("server_verification_error_banner")
+            ) {
+              Row(
+                modifier = Modifier.padding(12.dp),
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.SpaceBetween
+              ) {
+                Text(
+                  text = srv.message,
+                  style = MaterialTheme.typography.bodySmall,
+                  color = CupertinoRed,
+                  modifier = Modifier.weight(1f)
+                )
+                TextButton(onClick = onDismissServerPrompt) {
+                  Text("Dismiss", color = CupertinoRed)
+                }
+              }
+            }
+          }
+
+          is ServerVerificationJobState.Completed -> {
+            Surface(
+              color = CupertinoGreen.copy(alpha = 0.12f),
+              shape = SquircleShape(cornerRadius = 10.dp, smoothing = 0.86f),
+              modifier = Modifier.fillMaxWidth()
+            ) {
+              Row(
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.SpaceBetween,
+                modifier = Modifier.padding(12.dp)
+              ) {
+                Column(modifier = Modifier.weight(1f)) {
+                  Text(
+                    text = "SERVER ATTESTED DOSSIER READY",
+                    style = MaterialTheme.typography.labelSmall,
+                    fontFamily = JetBrainsMonoFamily,
+                    color = CupertinoGreen,
+                    fontWeight = FontWeight.Bold
+                  )
+                  Text(
+                    text = srv.review.title,
+                    style = MaterialTheme.typography.bodySmall,
+                    maxLines = 1,
+                    overflow = TextOverflow.Ellipsis
+                  )
+                }
+                Spacer(modifier = Modifier.width(8.dp))
+                IosSecondarySquircleButton(
+                  text = "View Attested",
+                  onClick = { onOpenCompletedDossier(srv.review) },
+                  tintColor = CupertinoGreen,
+                  modifier = Modifier.testTag("view_server_attested_dossier_button")
+                )
+              }
+            }
+          }
+
+          ServerVerificationJobState.Idle,
+          is ServerVerificationJobState.AwaitingConsentConfirmation -> Unit
+        }
+
         if (confidentialLocalOnly) {
           Surface(
             color = CupertinoAmber.copy(alpha = 0.12f),
@@ -1533,11 +2025,35 @@ fun WorkbenchScreen(
           }
         }
 
+        val isAnyPipelineRunning = pipelineState is PipelineExecutionState.Running ||
+          serverVerificationState is ServerVerificationJobState.UploadingArtifacts ||
+          serverVerificationState is ServerVerificationJobState.Queued ||
+          serverVerificationState is ServerVerificationJobState.Running
+
         IosSquircleButton(
-          text = "Analyze Paper & Generate Review",
-          icon = Icons.Default.Gavel,
-          enabled = pipelineState !is PipelineExecutionState.Running,
-          onClick = triggerRunPipeline,
+          text = if (executionEngineMode == ExecutionEngineMode.SERVER_VERIFIED) {
+            stringResource(R.string.btn_trusted_server_verify)
+          } else {
+            stringResource(R.string.btn_quick_client_preview)
+          },
+          icon = if (executionEngineMode == ExecutionEngineMode.SERVER_VERIFIED) {
+            Icons.Default.Verified
+          } else {
+            Icons.Default.Gavel
+          },
+          containerColor = if (executionEngineMode == ExecutionEngineMode.SERVER_VERIFIED) {
+            CupertinoGreen
+          } else {
+            MaterialTheme.colorScheme.primary
+          },
+          enabled = !isAnyPipelineRunning,
+          onClick = {
+            if (executionEngineMode == ExecutionEngineMode.SERVER_VERIFIED) {
+              onRunServerVerification(false)
+            } else {
+              triggerRunPipeline()
+            }
+          },
           cornerRadius = 10.dp,
           modifier = Modifier
             .fillMaxWidth()

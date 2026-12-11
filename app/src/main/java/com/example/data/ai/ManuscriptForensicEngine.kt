@@ -170,9 +170,11 @@ object ManuscriptForensicEngine {
     text: String,
     isEmpiricalTrack: Boolean,
     replicationCode: String = "",
-    coverageReport: DocumentCoverageReport? = null
+    coverageReport: DocumentCoverageReport? = null,
+    supplementText: String = ""
   ): ForensicPreFlightReport {
     val cleanText = text.trim()
+    val supplementLower = supplementText.trim().lowercase(Locale.US)
     val words = if (cleanText.isBlank()) emptyList() else cleanText.split(Regex("""\s+"""))
     val wordCount = words.size
     val estimatedPages = (wordCount / 350).coerceAtLeast(1)
@@ -306,6 +308,7 @@ object ManuscriptForensicEngine {
     val primaryDesignText = com.example.data.ai.semantic.SemanticValidityEngine.extractPrimaryDesignScopeText(cleanText)
     val activeBodyText = com.example.data.ai.semantic.SemanticValidityEngine.extractActiveDesignClassificationText(cleanText)
     val lower = activeBodyText.lowercase(Locale.US)
+    val protocolAndSupplementLower = if (supplementLower.isNotBlank()) "$lower\n$supplementLower" else lower
     val primaryLower = primaryDesignText.lowercase(Locale.US)
 
     val isPharmacovigilanceOrRegistry = primaryLower.contains("postmarketing") ||
@@ -371,36 +374,36 @@ object ManuscriptForensicEngine {
 
     when (studyDesign) {
       StudyDesignArchetype.SYSTEMATIC_REVIEW_META_ANALYSIS -> {
-        if (!lower.contains("prospero") && !lower.contains("pre-regist") && !lower.contains("preregist") && !lower.contains("osf.io") && !lower.contains("protocol")) {
+        if (!protocolAndSupplementLower.contains("prospero") && !protocolAndSupplementLower.contains("pre-regist") && !protocolAndSupplementLower.contains("preregist") && !protocolAndSupplementLower.contains("osf.io") && !protocolAndSupplementLower.contains("protocol")) {
           leakageAlerts.add(
             "[PROTOCOL REGISTRATION CHECK] No PROSPERO, OSF, or a priori protocol identifier matched in extracted text; confirm in Methods/Supplement."
           )
         }
-        val hasIndependentScreeningOrExtraction = lower.contains("kappa") ||
-          lower.contains("inter-rater") ||
-          lower.contains("interrater") ||
-          lower.contains("independent reviewer") ||
-          lower.contains("independently extracted") ||
-          lower.contains("independently screened") ||
-          lower.contains("two reviewers") ||
-          lower.contains("two authors") ||
-          lower.contains("three authors") ||
-          lower.contains("duplicate extraction")
+        val hasIndependentScreeningOrExtraction = protocolAndSupplementLower.contains("kappa") ||
+          protocolAndSupplementLower.contains("inter-rater") ||
+          protocolAndSupplementLower.contains("interrater") ||
+          protocolAndSupplementLower.contains("independent reviewer") ||
+          protocolAndSupplementLower.contains("independently extracted") ||
+          protocolAndSupplementLower.contains("independently screened") ||
+          protocolAndSupplementLower.contains("two reviewers") ||
+          protocolAndSupplementLower.contains("two authors") ||
+          protocolAndSupplementLower.contains("three authors") ||
+          protocolAndSupplementLower.contains("duplicate extraction")
         if (!hasIndependentScreeningOrExtraction) {
           leakageAlerts.add(
             "[SCREENING / EXTRACTION RELIABILITY CHECK] No explicit independent/duplicate screening or inter-rater reliability (Cohen's κ) statement matched; verify in Methods."
           )
         }
 
-        val hasValidatedRobTool = lower.contains("rob 2") || lower.contains("rob2") ||
-          lower.contains("robins-i") || lower.contains("newcastle-ottawa") ||
-          lower.contains("jbi") || lower.contains("amstar") || lower.contains("cochrane risk of bias")
-        val hasCustomQualityScore = lower.contains("quality score") ||
-          lower.contains("quality-scoring") ||
-          lower.contains("quality scoring") ||
-          lower.contains("quality assessment") ||
-          lower.contains("quality appraisal") ||
-          lower.contains("risk of bias")
+        val hasValidatedRobTool = protocolAndSupplementLower.contains("rob 2") || protocolAndSupplementLower.contains("rob2") ||
+          protocolAndSupplementLower.contains("robins-i") || protocolAndSupplementLower.contains("newcastle-ottawa") ||
+          protocolAndSupplementLower.contains("jbi") || protocolAndSupplementLower.contains("amstar") || protocolAndSupplementLower.contains("cochrane risk of bias")
+        val hasCustomQualityScore = protocolAndSupplementLower.contains("quality score") ||
+          protocolAndSupplementLower.contains("quality-scoring") ||
+          protocolAndSupplementLower.contains("quality scoring") ||
+          protocolAndSupplementLower.contains("quality assessment") ||
+          protocolAndSupplementLower.contains("quality appraisal") ||
+          protocolAndSupplementLower.contains("risk of bias")
         if (!hasValidatedRobTool && hasCustomQualityScore) {
           leakageAlerts.add(
             "[QUALITY APPRAISAL INSTRUMENT NOTE] A study quality-scoring approach is described, rather than a validated domain-based Risk-of-Bias instrument (e.g., RoB 2, ROBINS-I, NOS, JBI, AMSTAR-2); note limitations of composite quality scores without claiming appraisal was absent."
@@ -411,7 +414,7 @@ object ManuscriptForensicEngine {
           )
         }
 
-        if (!lower.contains("grade ") && !lower.contains("certainty of evidence")) {
+        if (!protocolAndSupplementLower.contains("grade ") && !protocolAndSupplementLower.contains("certainty of evidence")) {
           leakageAlerts.add(
             "[CERTAINTY OF EVIDENCE (GRADE)] No formal GRADE certainty-of-evidence rating detected (distinct from PRISMA reporting compliance and primary-study quality scoring)."
           )
@@ -419,12 +422,12 @@ object ManuscriptForensicEngine {
       }
 
       StudyDesignArchetype.CLINICAL_EPIDEMIOLOGICAL -> {
-        if (!lower.contains("confound") && !lower.contains("multivariable") && !lower.contains("propensity") && !lower.contains("randomiz")) {
+        if (!protocolAndSupplementLower.contains("confound") && !protocolAndSupplementLower.contains("multivariable") && !protocolAndSupplementLower.contains("propensity") && !protocolAndSupplementLower.contains("randomiz")) {
           leakageAlerts.add(
             "[CONFOUNDING RISK] Verify whether key clinical/demographic confounders and case-mix acuity differences are adequately controlled."
           )
         }
-        if (!lower.contains("ethics") && !lower.contains("irb") && !lower.contains("institutional review") && !lower.contains("consent")) {
+        if (!protocolAndSupplementLower.contains("ethics") && !protocolAndSupplementLower.contains("irb") && !protocolAndSupplementLower.contains("institutional review") && !protocolAndSupplementLower.contains("consent")) {
           leakageAlerts.add(
             "[REPORTING TRANSPARENCY] Confirm ethics/IRB approval, CONSORT/STROBE compliance, and sample attrition disclosures."
           )
@@ -446,7 +449,7 @@ object ManuscriptForensicEngine {
             "[CRITICAL ENTITY LEAKAGE] Instance/line-level random partitioning prior to patient/subject/clinic grouping allows the same subject's data to appear in both training and test sets."
           )
         }
-        if (!lower.contains("seed") && !lower.contains("reproducib") && !lower.contains("github.com") && !lower.contains("replication package") && replicationCode.isBlank()) {
+        if (!protocolAndSupplementLower.contains("seed") && !protocolAndSupplementLower.contains("reproducib") && !protocolAndSupplementLower.contains("github.com") && !protocolAndSupplementLower.contains("replication package") && replicationCode.isBlank()) {
           leakageAlerts.add(
             "[REPRODUCIBILITY GAP] No explicit random seed protocol, deterministic training configuration, or replication code repository specified."
           )
@@ -455,7 +458,7 @@ object ManuscriptForensicEngine {
 
       StudyDesignArchetype.ECONOMETRICS_CAUSAL -> {
         if ((lower.contains("rolling") || lower.contains("quantile") || lower.contains("percentile") || lower.contains("z-score") || lower.contains("normaliz")) &&
-          (lower.contains("full sample") || lower.contains("2016 to 2025") || lower.contains("entire period") || !lower.contains("expanding window"))
+          (lower.contains("full sample") || lower.contains("2016 to 2025") || lower.contains("entire period") || !protocolAndSupplementLower.contains("expanding window"))
         ) {
           if (lower.contains("return") || lower.contains("time series") || lower.contains("regime") || lower.contains("forecast") || lower.contains("breakout")) {
             leakageAlerts.add(
@@ -464,13 +467,13 @@ object ManuscriptForensicEngine {
           }
         }
         if (lower.contains("transaction cost") || lower.contains("basis points") || lower.contains("bps") || lower.contains("equity") || lower.contains("breakout")) {
-          if (!lower.contains("delist") && !lower.contains("survivorship")) {
+          if (!protocolAndSupplementLower.contains("delist") && !protocolAndSupplementLower.contains("survivorship")) {
             leakageAlerts.add(
               "[SURVIVORSHIP & EXECUTION BIAS] Financial universe evaluated without explicit survivorship-free constituent reconstruction or market-impact slippage modeling."
             )
           }
         }
-        if (!lower.contains("github.com") && !lower.contains("replication package") && replicationCode.isBlank()) {
+        if (!protocolAndSupplementLower.contains("github.com") && !protocolAndSupplementLower.contains("replication package") && replicationCode.isBlank()) {
           leakageAlerts.add(
             "[REPLICATION PACKAGE GAP] No econometric replication scripts or data-cleaning archive detected."
           )
@@ -478,7 +481,7 @@ object ManuscriptForensicEngine {
       }
 
       StudyDesignArchetype.THEORETICAL_FORMAL, StudyDesignArchetype.GENERAL_EMPIRICAL -> {
-        if (isEmpiricalTrack && !lower.contains("github.com") && !lower.contains("replication") && !lower.contains("supplementary") && replicationCode.isBlank()) {
+        if (isEmpiricalTrack && supplementLower.isBlank() && !protocolAndSupplementLower.contains("github.com") && !protocolAndSupplementLower.contains("replication") && !protocolAndSupplementLower.contains("supplementary") && replicationCode.isBlank()) {
           leakageAlerts.add(
             "[TRANSPARENCY GAP] No public replication materials, supplementary data archive, or code repository referenced."
           )
@@ -487,7 +490,7 @@ object ManuscriptForensicEngine {
     }
 
     if (isEmpiricalTrack && studyDesign != StudyDesignArchetype.SYSTEMATIC_REVIEW_META_ANALYSIS) {
-      if (!lower.contains("bonferroni") && !lower.contains("holm") && !lower.contains("benjamini") && !lower.contains("false discovery") && !lower.contains("multiple testing")) {
+      if (!protocolAndSupplementLower.contains("bonferroni") && !protocolAndSupplementLower.contains("holm") && !protocolAndSupplementLower.contains("benjamini") && !protocolAndSupplementLower.contains("false discovery") && !protocolAndSupplementLower.contains("multiple testing")) {
         if (statClaims.size >= 2) {
           leakageAlerts.add(
             "[MULTIPLE TESTING] Multiple hypothesis tests / horizons / metrics reported without family-wise error rate (FWER) or False Discovery Rate (FDR) adjustment."

@@ -172,7 +172,7 @@ class RoomMigrationAndPersistenceTest {
     v9Helper.writableDatabase.close()
     v9Helper.close()
 
-    // Open Room v12 with MIGRATION_9_10 + MIGRATION_10_11 + MIGRATION_11_12 and verify existing v9 row + revisions + new columns
+    // Open Room v13 with MIGRATION_9_10 .. MIGRATION_12_13 and verify existing v9 row + revisions + new columns
     roomDb = Room.databaseBuilder(context, PaperCriticSqlDatabase::class.java, dbName)
       .addMigrations(
         PaperCriticSqlDatabase.MIGRATION_3_4,
@@ -183,7 +183,8 @@ class RoomMigrationAndPersistenceTest {
         PaperCriticSqlDatabase.MIGRATION_8_9,
         PaperCriticSqlDatabase.MIGRATION_9_10,
         PaperCriticSqlDatabase.MIGRATION_10_11,
-        PaperCriticSqlDatabase.MIGRATION_11_12
+        PaperCriticSqlDatabase.MIGRATION_11_12,
+        PaperCriticSqlDatabase.MIGRATION_12_13
       )
       .allowMainThreadQueries()
       .build()
